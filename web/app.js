@@ -723,6 +723,9 @@
     const reply =
       "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
     try {
+      // The real engine takes a beat before its first token — hold the
+      // Thinking… state long enough to see it in the preview too.
+      await new Promise((resolve) => setTimeout(resolve, 450));
       for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
         await new Promise((resolve) => setTimeout(resolve, 26));
         view.append(reply.slice(0, upTo));

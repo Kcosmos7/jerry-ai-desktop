@@ -267,6 +267,9 @@ body.side-hidden #main { margin-left: 0; }
   font-size: 15.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
 }
 .bubble.typing { color: var(--muted); min-width: 40px; }
+/* Label + blinking ellipsis: a visible "waiting for the first token" state
+   (the bare "…" alone was too easy to miss). */
+.bubble.typing::before { content: "Thinking"; }
 .bubble.typing::after { content: "…"; animation: typing-blink 1.1s ease-in-out infinite; }
 @keyframes typing-blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
 .msg-row.user .bubble {
