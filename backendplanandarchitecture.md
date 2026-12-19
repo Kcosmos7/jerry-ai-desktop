@@ -1,5 +1,11 @@
 # Jerry AI Desktop - Backend Architecture Plan
 
+> **Status (Dec 2026):** historical plan — trust `AGENTS.md` and the code over this file. Since it
+> was written: inference v1 landed (`src-tauri/src/inference.rs` — llama-server over HTTP/SSE
+> through a Tauri `Channel`, not stdout/events), storage is encrypted JSON in the app data dir
+> (no SQLite), and the model catalog is 4 models (below). Sections 4–6 describe the original
+> design only.
+
 ## 1. Overview
 Jerry is designed to be a privacy-first, local-only AI chat client. It avoids cloud APIs and instead manages local inference via spawned CLI processes. The backend architecture focuses on simplicity, reliability, and a minimal resource footprint.
 
@@ -24,11 +30,11 @@ Jerry is designed to be a privacy-first, local-only AI chat client. It avoids cl
   - Manages model-specific CLI flags (e.g., temperature, top-p, context window) without exposing them to the user.
 
 ### B. Model Manager (Rust)
-- **Responsibility:** Handling the "closed catalog" of 3 models.
+- **Responsibility:** Handling the "closed catalog" of 4 models.
 - **Functionality:**
-  - On first run, Jerry asks the user to point it at their own GGUF model files (Ministral 3 3B is required; Gemma and Lunaris are optional and can be skipped).
+  - On first run, Jerry asks the user to point it at their own GGUF model files (LFM3-VL-2B Q4_K_M is required; Gemma, Lunaris and Ministral are optional and can be skipped).
   - Validates each picked file (`.gguf` extension + `GGUF` magic header) before saving the path.
-  - Maps model keys (`ministral`, `gemma`, `lunaris`) to local file paths stored in the encrypted-settings config.
+  - Maps model keys (`lfm3vl`, `ministral`, `gemma`, `lunaris`) to local file paths stored in the encrypted-settings config.
   - The `llama-server` engine binary itself is auto-downloaded from official llama.cpp GitHub releases (CPU builds; Metal on macOS) and extracted into the app data folder on first launch.
 
 ### C. Conversation Engine (Rust)
