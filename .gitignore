@@ -5,6 +5,11 @@ src-tauri/target/
 .playwright-mcp/
 *.log
 
+# Private planning docs — stay local (public repo carries AGENTS.md and
+# backendplanandarchitecture.md only)
+endgoal.md
+nextSteps.md
+
 # OS noise
 .DS_Store
 Thumbs.db

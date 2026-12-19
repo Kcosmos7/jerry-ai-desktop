@@ -16,15 +16,15 @@ jobs:
       matrix:
         include:
           - platform: 'macos-latest' # Apple Silicon
-            args: '--target aarch64-apple-darwin'
+            args: '--target aarch64-apple-darwin --bundles dmg'
           - platform: 'macos-latest' # Intel Macs
-            args: '--target x86_64-apple-darwin'
+            args: '--target x86_64-apple-darwin --bundles dmg'
           - platform: 'ubuntu-22.04'
-            args: ''
+            args: '--bundles deb,appimage,pacman'
           - platform: 'ubuntu-22.04-arm' # only in public repos
-            args: ''
+            args: '--bundles deb,appimage,pacman'
           - platform: 'windows-latest'
-            args: ''
+            args: '--bundles nsis,msi'
 
     runs-on: ${{ matrix.platform }}
     steps:
