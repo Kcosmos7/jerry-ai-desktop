@@ -84,6 +84,35 @@ pub struct Config {
     pub setup_complete: bool,
     pub models: ModelPaths,
     pub canary: String,
+    /// KV-cache quantization chosen in Advanced settings (`None` = Auto,
+    /// where the engine keeps its default). Added with `default` so configs
+    /// written before the Advanced panel still parse.
+    #[serde(default)]
+    pub kv_quant: Option<String>,
+    /// Target context (tokens) chosen in Advanced settings — the control
+    /// persists here; the dynamic-context logic reads it to size the engine.
+    #[serde(default)]
+    pub target_ctx: Option<u32>,
+}
+
+/// Cache-quantization values the engine accepts, plus `"auto"` meaning
+/// "don't pass the flags at all". Checked before anything is saved so a
+/// stray value can never reach the engine's command line.
+pub fn valid_kv_quant(value: &str) -> bool {
+    value == "auto"
+        || matches!(
+            value,
+            "f32"
+                | "f16"
+                | "bf16"
+                | "f8_e4m3"
+                | "q8_0"
+                | "q4_0"
+                | "q4_1"
+                | "iq4_nl"
+                | "q5_0"
+                | "q5_1"
+        )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -213,6 +242,8 @@ impl Store {
             setup_complete: false,
             models: ModelPaths::default(),
             canary,
+            kv_quant: None,
+            target_ctx: None,
         };
         self.save_config(&config)?;
         Ok((master, config))
@@ -568,6 +599,36 @@ mod tests {
         assert_eq!(reloaded.models.ministral.as_deref(), Some("/m/min.gguf"));
         assert_eq!(reloaded.models.gemma.as_deref(), Some("/m/g.gguf"));
         assert_eq!(reloaded.models.lunaris.as_deref(), Some("/m/l.gguf"));
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn advanced_settings_default_when_missing_and_values_are_validated() {
+        // A config written before the Advanced panel existed still parses,
+        // with both settings falling back to "not chosen".
+        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
+        let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
+        assert!(parsed.kv_quant.is_none());
+        assert!(parsed.target_ctx.is_none());
+
+        // And a config carrying them survives the save/load round trip.
+        let store = temp_store("advanced");
+        let (_master, mut config) = store.create_config("1234").expect("config");
+        config.kv_quant = Some("q8_0".to_string());
+        config.target_ctx = Some(8192);
+        store.save_config(&config).expect("save");
+        let reloaded = store.read_config().expect("read back");
+        assert_eq!(reloaded.kv_quant.as_deref(), Some("q8_0"));
+        assert_eq!(reloaded.target_ctx, Some(8192));
+
+        // Only known values may reach the engine's command line.
+        assert!(valid_kv_quant("auto"));
+        assert!(valid_kv_quant("f16"));
+        assert!(valid_kv_quant("q8_0"));
+        assert!(valid_kv_quant("q4_0"));
+        assert!(valid_kv_quant("iq4_nl"));
+        assert!(!valid_kv_quant("banana"));
+        assert!(!valid_kv_quant("--cache-type-k f32"));
         let _ = fs::remove_dir_all(&store.data_dir);
     }
 

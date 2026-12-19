@@ -5,6 +5,7 @@
 
 :root {
   --sidebar-w: 264px;
+  --stats-w: 252px;
 
   --paper: #f7f5f1;        /* app background          */
   --surface: #ffffff;      /* cards, composer         */
@@ -93,12 +94,14 @@ body.side-hidden #sidebar { transform: translateX(-102%); }
 
 #main {
   margin-left: var(--sidebar-w);
+  margin-right: 0;
   height: 100dvh;
   display: grid;
   grid-template-rows: 52px 1fr auto;
-  transition: margin-left .45s var(--ease-out);
+  transition: margin-left .45s var(--ease-out), margin-right .45s var(--ease-out);
 }
 body.side-hidden #main { margin-left: 0; }
+body.stats-on #main { margin-right: var(--stats-w); }
 
 /* ============ Sidebar ============ */
 
@@ -212,6 +215,7 @@ body.side-hidden #main { margin-left: 0; }
 /* ============ Top bar ============ */
 
 .topbar { display: flex; align-items: center; padding: 0 14px; }
+.topbar-spacer { flex: 1; }
 .icon-btn {
   width: 30px; height: 30px; border-radius: 8px;
   display: grid; place-items: center; color: var(--muted);
@@ -219,6 +223,74 @@ body.side-hidden #main { margin-left: 0; }
 }
 .icon-btn svg path { stroke: currentColor; fill: none; stroke-width: 1.5; }
 .icon-btn:hover { background: var(--hover); color: var(--ink); }
+
+/* ============ Stats sidebar (right) ============ */
+
+#stats {
+  position: fixed; inset: 0 0 0 auto;
+  width: var(--stats-w);
+  display: flex; flex-direction: column;
+  padding: 14px 14px 12px;
+  border-left: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper) 86%, var(--surface));
+  z-index: 30;
+  transform: translateX(0);
+  transition: transform .45s var(--ease-out);
+  overflow-y: auto;
+}
+body:not(.stats-on) #stats { transform: translateX(102%); }
+
+.stats-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 6px;
+}
+.stats-title {
+  font-size: 11.5px; font-weight: 680; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--muted);
+}
+.stats-head .icon-btn { width: 26px; height: 26px; font-size: 18px; }
+
+.stat-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 10px; padding: 10px 2px; border-bottom: 1px solid var(--line);
+}
+.stat-label { font-size: 13px; color: var(--muted); }
+.stat-value {
+  font-size: 13.5px; font-weight: 640; color: var(--ink);
+  font-variant-numeric: tabular-nums; text-align: right;
+}
+.stat-block { flex-direction: column; align-items: stretch; gap: 8px; }
+.stat-bar {
+  height: 6px; border-radius: 99px; overflow: hidden;
+  background: var(--active);
+}
+.stat-bar-fill {
+  height: 100%; width: 0%; border-radius: 99px;
+  background: var(--accent); transition: width .35s ease-out;
+}
+.stat-sub {
+  font-size: 12.5px; color: var(--muted); text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-processing {
+  display: flex; align-items: center; gap: 9px;
+  margin-top: 14px; padding: 10px 12px; border-radius: 10px;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 13px; font-weight: 560;
+}
+.stat-processing[hidden] { display: none; }
+.stat-spinner {
+  width: 12px; height: 12px; flex-shrink: 0; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-top-color: var(--accent);
+  animation: stat-spin .8s linear infinite;
+}
+@keyframes stat-spin { to { transform: rotate(360deg); } }
+.stat-note {
+  margin-top: 14px; font-size: 12.5px; line-height: 1.5; color: var(--faint);
+}
+.stat-note[hidden] { display: none; }
 
 /* ============ Chat ============ */
 
@@ -437,6 +509,50 @@ body.side-hidden #main { margin-left: 0; }
 .dl-x:hover { background: var(--hover); color: var(--ink); }
 .dl-x[hidden] { display: none; }
 
+/* ---- advanced settings ---- */
+.adv-card {
+  position: relative;
+  width: 100%; max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow-pop);
+  padding: 24px;
+  text-align: left;
+  animation: fade-in .18s ease-out;
+}
+.adv-sub { font-size: 13.5px; color: var(--muted); margin-bottom: 18px; }
+.adv-group { margin-bottom: 20px; }
+.adv-label {
+  display: block; font-size: 13.5px; font-weight: 640; margin-bottom: 9px;
+}
+.adv-hint {
+  font-size: 12.5px; line-height: 1.5; color: var(--faint); margin-top: 9px;
+}
+.seg {
+  display: flex; gap: 4px; padding: 4px;
+  background: var(--active); border-radius: 11px;
+}
+.seg button {
+  flex: 1; padding: 8px 4px; border-radius: 8px;
+  font-size: 13px; font-weight: 580; color: var(--muted);
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.seg button:hover { color: var(--ink); }
+.seg button[aria-checked="true"] {
+  background: var(--surface); color: var(--ink);
+  box-shadow: var(--shadow-card);
+}
+.adv-slider-row { display: flex; align-items: center; gap: 12px; }
+#advCtx { flex: 1; accent-color: var(--accent); }
+#advCtxOut {
+  min-width: 92px; text-align: right;
+  font-size: 13px; font-weight: 640; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.adv-card .btn-primary { width: 100%; margin-top: 4px; }
+.adv-card #advError { text-align: center; }
+
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 
 .gate-card {
@@ -602,4 +718,7 @@ body.side-hidden #main { margin-left: 0; }
 @media (max-width: 720px) {
   #main { margin-left: 0; }
   body:not(.side-hidden) #sidebar { box-shadow: var(--shadow-pop); border-right-color: transparent; background: var(--paper); }
+  /* The stats panel overlays the chat instead of squeezing it. */
+  body.stats-on #main { margin-right: 0; }
+  #stats { box-shadow: var(--shadow-pop); border-left-color: transparent; background: var(--paper); }
 }

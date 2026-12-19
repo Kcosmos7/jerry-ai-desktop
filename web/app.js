@@ -401,6 +401,7 @@
     if (app.current) renderConversation(app.current);
     else showEmpty();
     updateModelChip();
+    startStatsWatch();
     setTimeout(() => $("input").focus(), 120);
   }
 
@@ -681,6 +682,9 @@
     const conversation = app.current;
     const view = beginReplyBubble();
     let received = "";
+    stats.phase = "reading";
+    stats.live = null;
+    refreshStats();
     try {
       const ready = await invoke("engine_ready");
       if (!ready) {
@@ -693,6 +697,12 @@
       if (Core && typeof Core.Channel === "function") {
         const channel = new Core.Channel();
         channel.onmessage = (delta) => {
+          if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
+          stats.live.tokens += 1;
+          if (stats.phase !== "writing") {
+            stats.phase = "writing";
+            refreshStats();
+          }
           received += delta;
           view.append(received);
         };
@@ -705,11 +715,19 @@
           model: app.selectedModel,
         });
       }
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
       app.current = updated;
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
     } catch (error) {
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
       dropPendingReply();
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
@@ -722,12 +740,20 @@
     const view = beginReplyBubble();
     const reply =
       "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
+    stats.phase = "reading";
+    stats.live = null;
+    refreshStats();
     try {
       // The real engine takes a beat before its first token — hold the
-      // Thinking… state long enough to see it in the preview too.
-      await new Promise((resolve) => setTimeout(resolve, 450));
+      // Thinking… state long enough to see it in the preview too (and to
+      // outlast one stats tick, so "Reading your message…" is observable).
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      stats.phase = "writing";
+      refreshStats();
       for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
         await new Promise((resolve) => setTimeout(resolve, 26));
+        if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
+        stats.live.tokens += 1;
         view.append(reply.slice(0, upTo));
       }
       view.finish();
@@ -736,11 +762,19 @@
         role: "assistant",
         content: reply,
       });
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
       app.current = updated;
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
     } catch (error) {
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
       dropPendingReply();
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
@@ -772,6 +806,8 @@
       const dot = button.querySelector(".p-dot");
       if (dot) dot.classList.toggle("unset", !configured);
     }
+    // The stats panel names the selected model too.
+    if (stats.last) renderStats(stats.last);
   }
 
   async function addModel(model) {
@@ -1052,6 +1088,170 @@
     download = null;
   }
 
+  /* ---------------- stats sidebar ---------------- */
+
+  // `phase` is where a reply is from the UI's own point of view (the app
+  // knows when it sent a prompt and when the first token arrived);
+  // `live` counts streamed tokens so the in-flight speed is honest.
+  const stats = { watching: false, phase: null, live: null, last: null, lastTps: null };
+
+  // One stats channel for the app's lifetime; the backend starts its
+  // poller on the first call and pushes a snapshot every half second.
+  function startStatsWatch() {
+    if (stats.watching) return;
+    stats.watching = true;
+    const Core = window.__TAURI__ && window.__TAURI__.core;
+    const channel =
+      Core && typeof Core.Channel === "function"
+        ? new Core.Channel()
+        : { onmessage: null }; // browser preview: the mock ticks into this
+    channel.onmessage = (payload) => renderStats(payload);
+    invoke("watch_stats", { channel }).catch(() => {
+      stats.watching = false;
+    });
+  }
+
+  function renderStats(snapshot) {
+    stats.last = snapshot;
+    const model = MODELS.find((m) => m.key === app.selectedModel) || MODELS[0];
+    $("statModel").textContent = model.label;
+
+    if (!snapshot || !snapshot.running) {
+      $("statSpeed").textContent = "—";
+      $("statRoom").textContent = "—";
+      $("statUsed").textContent = "—";
+      $("statBarFill").style.width = "0%";
+      // A reply can be underway before the engine reports as running
+      // (it's still starting) — the busy strip still wins over the note.
+      $("statIdle").hidden = stats.phase !== null;
+      renderBusyStrip(snapshot);
+      return;
+    }
+    $("statIdle").hidden = true;
+
+    const ctx = snapshot.ctx || 0;
+    const used = snapshot.used || 0;
+    $("statRoom").textContent = `${ctx.toLocaleString()} tokens`;
+    $("statUsed").textContent =
+      `${used.toLocaleString()} of ${ctx.toLocaleString()} tokens`;
+    $("statBarFill").style.width =
+      ctx > 0 ? `${Math.min(100, Math.round((used / ctx) * 100))}%` : "0%";
+
+    // Speed: a live average while a reply streams, else the engine's own
+    // measured rate from /metrics.
+    let tps = null;
+    if (stats.live && stats.live.tokens > 0) {
+      const seconds = (Date.now() - stats.live.startedAt) / 1000;
+      if (seconds > 0.4) tps = stats.live.tokens / seconds;
+    } else if (typeof snapshot.gen_tps === "number" && snapshot.gen_tps > 0) {
+      tps = snapshot.gen_tps;
+    }
+    if (tps !== null) stats.lastTps = tps;
+    $("statSpeed").textContent =
+      stats.lastTps !== null ? `${stats.lastTps.toFixed(1)} t/s` : "—";
+
+    renderBusyStrip(snapshot);
+  }
+
+  // The busy strip: reading the prompt (with progress when the engine
+  // reports it) versus writing the reply.
+  function renderBusyStrip(snapshot) {
+    const box = $("statProcessing");
+    if (stats.phase === "reading") {
+      box.hidden = false;
+      const total = (snapshot && snapshot.prefill_total) || 0;
+      const done = (snapshot && snapshot.prefill_done) || 0;
+      $("statProcText").textContent =
+        total > 0 && done > 0 && done < total
+          ? `Reading your message… ${Math.min(99, Math.round((done / total) * 100))}%`
+          : "Reading your message…";
+    } else if (
+      stats.phase === "writing" ||
+      (stats.phase === null && snapshot && snapshot.processing)
+    ) {
+      box.hidden = false;
+      $("statProcText").textContent = "Writing a reply…";
+    } else {
+      box.hidden = true;
+    }
+  }
+
+  // Re-render as soon as a reply's phase changes — the strip must appear
+  // the moment you send, not up to half a second later on the next poll.
+  function refreshStats() {
+    if (stats.last) renderStats(stats.last);
+  }
+
+  // Fold the in-flight average into the shown speed just before the live
+  // counters are cleared, so the final number never depends on a tick.
+  function settleLiveSpeed() {
+    if (stats.live && stats.live.tokens > 0) {
+      const seconds = (Date.now() - stats.live.startedAt) / 1000;
+      if (seconds > 0.4) stats.lastTps = stats.live.tokens / seconds;
+    }
+  }
+
+  function setStatsVisible(visible) {
+    document.body.classList.toggle("stats-on", visible);
+    $("statsToggle").setAttribute("aria-expanded", String(visible));
+    $("statsToggle").setAttribute(
+      "aria-label",
+      visible ? "Hide model stats" : "Show model stats",
+    );
+    try {
+      localStorage.setItem("jerry.stats", visible ? "on" : "off");
+    } catch {
+      /* preview-only storage; ignore failures */
+    }
+  }
+
+  /* ---------------- advanced settings ---------------- */
+
+  let advanced = null; // last loaded Advanced-panel values
+
+  function formatTokens(value) {
+    return `${Number(value).toLocaleString()} tokens`;
+  }
+
+  async function openAdvanced() {
+    try {
+      advanced = await invoke("get_advanced");
+    } catch (error) {
+      toast(typeof error === "string" ? error : "Jerry couldn't read that setting.");
+      return;
+    }
+    const kv = advanced.kv_quant || "auto";
+    for (const button of document.querySelectorAll("#advOverlay .seg button")) {
+      button.setAttribute("aria-checked", String(button.dataset.kv === kv));
+    }
+    const ctx = advanced.target_ctx || 4096;
+    $("advCtx").value = String(ctx);
+    $("advCtxOut").textContent = formatTokens(ctx);
+    $("advError").hidden = true;
+    $("advOverlay").hidden = false;
+    $("advDone").focus();
+  }
+
+  function closeAdvanced() {
+    $("advOverlay").hidden = true;
+    $("advBtn").focus();
+  }
+
+  async function saveAdvanced() {
+    const checked = document.querySelector('#advOverlay .seg button[aria-checked="true"]');
+    const kvQuant = checked ? checked.dataset.kv : "auto";
+    const targetCtx = Number($("advCtx").value);
+    try {
+      advanced = await invoke("save_advanced", { kvQuant, targetCtx });
+      $("advError").hidden = true;
+      toast("Saved. The memory setting applies the next time the model starts.");
+    } catch (error) {
+      $("advError").hidden = false;
+      $("advError").textContent =
+        typeof error === "string" ? error : "Jerry couldn't save that setting.";
+    }
+  }
+
   /* ---------------- wiring ---------------- */
 
   function wireEvents() {
@@ -1111,6 +1311,30 @@
       document.body.classList.toggle("side-hidden");
     });
 
+    $("statsToggle").addEventListener("click", () => {
+      setStatsVisible(!document.body.classList.contains("stats-on"));
+    });
+    $("statsClose").addEventListener("click", () => setStatsVisible(false));
+
+    $("advBtn").addEventListener("click", openAdvanced);
+    $("advDone").addEventListener("click", closeAdvanced);
+    $("advClose").addEventListener("click", closeAdvanced);
+    $("advOverlay").addEventListener("click", (event) => {
+      if (event.target === $("advOverlay")) closeAdvanced();
+    });
+    for (const button of document.querySelectorAll("#advOverlay .seg button")) {
+      button.addEventListener("click", () => {
+        for (const other of document.querySelectorAll("#advOverlay .seg button")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        saveAdvanced();
+      });
+    }
+    $("advCtx").addEventListener("input", () => {
+      $("advCtxOut").textContent = formatTokens($("advCtx").value);
+    });
+    $("advCtx").addEventListener("change", saveAdvanced);
+
     $("conversationsBtn").addEventListener("click", createConversation);
 
     $("modelChip").addEventListener("click", (event) => {
@@ -1157,8 +1381,11 @@
       if (document.body.classList.contains("locked")) return;
       if ($("wizard").hidden === false) return;
       if (event.key === "Escape") {
-        // Esc backs out of the download popup — but never mid-download.
-        if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
+        // Esc closes the Advanced panel first, then backs out of the
+        // download popup — but never mid-download.
+        if (!$("advOverlay").hidden) {
+          closeAdvanced();
+        } else if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
           closeDownloadPopup();
         }
         return;
@@ -1176,6 +1403,14 @@
 
   async function boot() {
     wireEvents();
+    // The stats panel is on by default; respect an explicit opt-out.
+    let storedStats = null;
+    try {
+      storedStats = localStorage.getItem("jerry.stats");
+    } catch {
+      storedStats = null;
+    }
+    setStatsVisible(storedStats !== "off");
     try {
       const state = await invoke("get_app_state");
       showGate(state.first_run ? "create" : "unlock");
@@ -1254,6 +1489,38 @@
           .sort((a, b) => b.updated - a.updated),
         llama_ready: true,
       };
+    }
+
+    // ---- stats sidebar preview: a fake engine ticking into the UI ----
+    let statsChannel = null;
+    let statsTimer = null;
+    let mockStarted = false;
+    let mockUsed = 48;
+    let mockPhase = null;
+    let mockRead = 0;
+    const MOCK_CTX = 4096;
+
+    function tickStats() {
+      if (!statsChannel || !statsChannel.onmessage) return;
+      const reading = stats.phase === "reading";
+      const writing = stats.phase === "writing";
+      // Any reply activity means "the engine is up" — the first send
+      // flips this before a writing tick ever happens.
+      if (reading || writing) mockStarted = true;
+      if ((reading || writing) && !mockPhase) mockRead = 0; // fresh reply
+      if (reading) mockRead = Math.min(320, mockRead + 46);
+      if (writing) mockUsed = Math.min(MOCK_CTX - 240, mockUsed + 11);
+      mockPhase = stats.phase;
+      statsChannel.onmessage({
+        running: mockStarted,
+        ctx: MOCK_CTX,
+        used: mockStarted ? mockUsed : 0,
+        processing: reading || writing,
+        prefill_done: reading ? mockRead : writing ? 320 : 0,
+        prefill_total: reading || writing ? 320 : 0,
+        gen_tps: writing ? 36 + Math.random() * 7 : null,
+        prompt_tps: reading ? 138 + Math.random() * 22 : null,
+      });
     }
 
     return {
@@ -1364,6 +1631,29 @@
             return "/mock/llama-server";
           case "engine_ready":
             return true;
+          case "watch_stats": {
+            statsChannel = args.channel || null;
+            if (!statsTimer) statsTimer = setInterval(tickStats, 500);
+            tickStats();
+            return undefined;
+          }
+          case "get_advanced":
+            return {
+              kv_quant: (config && config.kv_quant) || "auto",
+              target_ctx: (config && config.target_ctx) || null,
+            };
+          case "save_advanced": {
+            if (config) {
+              config.kv_quant = args.kvQuant === "auto" ? null : args.kvQuant;
+              config.target_ctx =
+                typeof args.targetCtx === "number" ? args.targetCtx : null;
+              persist();
+            }
+            return {
+              kv_quant: (config && config.kv_quant) || "auto",
+              target_ctx: (config && config.target_ctx) || null,
+            };
+          }
           default:
             throw "Unknown mock command: " + command;
         }

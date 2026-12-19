@@ -7,7 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23c96442'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
-<body class="locked">
+<body class="locked stats-on">
 
 <!-- ============ Gate (create passcode / unlock) ============ -->
 <div id="gate" class="overlay" role="dialog" aria-modal="true" aria-labelledby="gateTitle" aria-describedby="gateSub">
@@ -84,6 +84,13 @@
     <button id="sideToggle" class="icon-btn" title="Toggle sidebar (Ctrl+B)">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 3v10h11V3zM6 3v10"/></svg>
     </button>
+    <div class="topbar-spacer"></div>
+    <button id="advBtn" class="icon-btn" title="Advanced settings" aria-label="Advanced settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10.5" cy="11.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+    </button>
+    <button id="statsToggle" class="icon-btn" title="Show model stats" aria-label="Show model stats" aria-expanded="true" aria-controls="stats">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3 13V8M8 13V3.5M13 13v-6.5"/></svg>
+    </button>
   </header>
 
   <div id="chatScroller">
@@ -123,6 +130,39 @@
   </footer>
 </main>
 
+<!-- ============ Stats sidebar (right) ============ -->
+<aside id="stats" aria-label="Model stats">
+  <div class="stats-head">
+    <span class="stats-title">Model stats</span>
+    <button id="statsClose" class="icon-btn" type="button" aria-label="Hide model stats">&times;</button>
+  </div>
+
+  <div class="stat-row">
+    <span class="stat-label">Model</span>
+    <span id="statModel" class="stat-value">&mdash;</span>
+  </div>
+  <div class="stat-row">
+    <span class="stat-label">Speed</span>
+    <span id="statSpeed" class="stat-value">&mdash;</span>
+  </div>
+  <div class="stat-row">
+    <span class="stat-label">Room</span>
+    <span id="statRoom" class="stat-value">&mdash;</span>
+  </div>
+  <div class="stat-row stat-block">
+    <span class="stat-label">In use</span>
+    <div class="stat-bar" aria-hidden="true"><div id="statBarFill" class="stat-bar-fill"></div></div>
+    <span id="statUsed" class="stat-sub">&mdash;</span>
+  </div>
+
+  <div id="statProcessing" class="stat-processing" role="status" hidden>
+    <span class="stat-spinner" aria-hidden="true"></span>
+    <span id="statProcText">Reading your message&hellip;</span>
+  </div>
+
+  <p id="statIdle" class="stat-note">Starts when you send your first message.</p>
+</aside>
+
 <!-- Model download popup -->
 <div id="dlOverlay" class="overlay dl-overlay" hidden>
   <div class="dl-card" role="dialog" aria-modal="true" aria-labelledby="dlTitle">
@@ -145,6 +185,38 @@
     </div>
 
     <button id="dlClose" class="dl-x" type="button" aria-label="Close">&times;</button>
+  </div>
+</div>
+
+<!-- Advanced settings -->
+<div id="advOverlay" class="overlay dl-overlay" hidden>
+  <div class="adv-card" role="dialog" aria-modal="true" aria-labelledby="advTitle">
+    <h2 id="advTitle" class="dl-title">Advanced settings</h2>
+    <p class="adv-sub">These only change how the model runs on your machine.</p>
+
+    <div class="adv-group">
+      <span class="adv-label" id="advKvLabel">Cache quality</span>
+      <div class="seg" role="radiogroup" aria-labelledby="advKvLabel">
+        <button type="button" role="radio" data-kv="auto" aria-checked="true">Auto</button>
+        <button type="button" role="radio" data-kv="f16" aria-checked="false">f16</button>
+        <button type="button" role="radio" data-kv="q8_0" aria-checked="false">q8_0</button>
+        <button type="button" role="radio" data-kv="q4_0" aria-checked="false">q4_0</button>
+      </div>
+      <p class="adv-hint">Auto is the safe choice. Lower settings save memory but can make replies slightly less accurate.</p>
+    </div>
+
+    <div class="adv-group">
+      <label class="adv-label" for="advCtx">How much conversation to keep in view</label>
+      <div class="adv-slider-row">
+        <input id="advCtx" type="range" min="2048" max="131072" step="1024" value="4096" />
+        <output id="advCtxOut" for="advCtx">4,096 tokens</output>
+      </div>
+      <p class="adv-hint">More means a longer memory for the chat and more memory used.</p>
+    </div>
+
+    <div id="advError" class="gate-error" role="alert" hidden></div>
+    <button id="advDone" class="btn-primary" type="button">Done</button>
+    <button id="advClose" class="dl-x" type="button" aria-label="Close">&times;</button>
   </div>
 </div>
 

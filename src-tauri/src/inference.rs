@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
@@ -43,9 +44,30 @@ impl Engine {
     }
 }
 
+/// How the engine is launched: the context window it gets and, when the
+/// user asked for it, a KV-cache quantization override. `kv_quant: None`
+/// means Auto — the flags aren't passed and the engine keeps its default.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub ctx_size: u32,
+    pub kv_quant: Option<String>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            ctx_size: CONTEXT_SIZE.parse().unwrap_or(4096),
+            kv_quant: None,
+        }
+    }
+}
+
 /// Arguments for `llama-server`: loopback only, given model, modest context.
-pub fn build_server_args(model_path: &str, port: u16) -> Vec<String> {
-    vec![
+///
+/// `--metrics` is always passed — the stats sidebar reads generation rates
+/// from `/metrics`, which only exists when the flag is present.
+pub fn build_server_args(model_path: &str, port: u16, cfg: &EngineConfig) -> Vec<String> {
+    let mut args = vec![
         "--host".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
@@ -53,8 +75,16 @@ pub fn build_server_args(model_path: &str, port: u16) -> Vec<String> {
         "--model".to_string(),
         model_path.to_string(),
         "--ctx-size".to_string(),
-        CONTEXT_SIZE.to_string(),
-    ]
+        cfg.ctx_size.to_string(),
+        "--metrics".to_string(),
+    ];
+    if let Some(quant) = &cfg.kv_quant {
+        args.push("--cache-type-k".to_string());
+        args.push(quant.clone());
+        args.push("--cache-type-v".to_string());
+        args.push(quant.clone());
+    }
+    args
 }
 
 /// Ask the OS for a free loopback port.
@@ -239,7 +269,12 @@ async fn log_tail(path: &Path) -> String {
 }
 
 /// Spawn `llama-server` for `model_path` and wait until `/health` answers.
-pub async fn start(binary: &LlamaBinary, model_path: &str, data_dir: &Path) -> Result<Engine, String> {
+pub async fn start(
+    binary: &LlamaBinary,
+    model_path: &str,
+    data_dir: &Path,
+    cfg: &EngineConfig,
+) -> Result<Engine, String> {
     let port = free_port()?;
     let log_path = data_dir.join("llama").join("server.log");
     if let Some(parent) = log_path.parent() {
@@ -260,7 +295,7 @@ pub async fn start(binary: &LlamaBinary, model_path: &str, data_dir: &Path) -> R
     let mut command = tokio::process::Command::new(&binary.path);
     command
         .current_dir(&binary.bin_dir)
-        .args(build_server_args(model_path, port))
+        .args(build_server_args(model_path, port, cfg))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true);
@@ -397,6 +432,139 @@ pub async fn stream_chat(
     Ok(text)
 }
 
+/* ---------------- live stats for the sidebar ---------------- */
+
+/// One snapshot of the running engine, polled twice a second and pushed to
+/// the stats sidebar. Every field is plain data the UI can render directly.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EngineStats {
+    /// False when no engine process is running (fresh app, before the
+    /// first reply).
+    pub running: bool,
+    /// Context window the engine was started with, in tokens.
+    pub ctx: u32,
+    /// Tokens in the current (or most recent) sequence — how much of the
+    /// window the conversation is using.
+    pub used: u32,
+    /// The engine is working on a request right now.
+    pub processing: bool,
+    /// Prompt-evaluation progress while `processing`: tokens done so far
+    /// and total to read. Both are 0 outside the reading phase.
+    pub prefill_done: u32,
+    pub prefill_total: u32,
+    /// Server-measured generation speed (tokens/s) from `/metrics`.
+    pub gen_tps: Option<f64>,
+    /// Server-measured prompt-reading speed (tokens/s) from `/metrics`.
+    pub prompt_tps: Option<f64>,
+}
+
+impl EngineStats {
+    /// The state to show when nothing is running.
+    pub fn idle() -> Self {
+        Self {
+            running: false,
+            ctx: 0,
+            used: 0,
+            processing: false,
+            prefill_done: 0,
+            prefill_total: 0,
+            gen_tps: None,
+            prompt_tps: None,
+        }
+    }
+}
+
+/// Read `/slots` (always on) and `/metrics` (needs `--metrics`) once.
+///
+/// Returns `None` when the engine can't be reached — the caller falls back
+/// to the idle state instead of showing a broken sidebar.
+pub async fn fetch_stats(port: u16) -> Option<EngineStats> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/slots"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.text().await.ok()?;
+    let mut stats = parse_slots(&body)?;
+
+    // Rates are a bonus: a missing or slow /metrics must never break the
+    // sidebar, so this leg is best-effort.
+    if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/metrics")).send().await {
+        if response.status().is_success() {
+            if let Ok(body) = response.text().await {
+                apply_metrics(&mut stats, &body);
+            }
+        }
+    }
+    Some(stats)
+}
+
+/// Pull the sidebar numbers out of a `/slots` JSON body.
+///
+/// The engine serves a slim shape for fresh slots (`n_ctx`,
+/// `is_processing`) and adds `n_prompt_tokens` / `n_prompt_tokens_processed`
+/// once a slot has seen a prompt — so the busiest slot wins, then any slot
+/// that has held a prompt, then the first one.
+fn parse_slots(body: &str) -> Option<EngineStats> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let slots = value.as_array()?;
+
+    let processing = slots
+        .iter()
+        .any(|slot| slot["is_processing"].as_bool() == Some(true));
+    let active = slots
+        .iter()
+        .find(|slot| slot["is_processing"].as_bool() == Some(true))
+        .or_else(|| slots.iter().find(|slot| !slot["n_prompt_tokens"].is_null()))
+        .or_else(|| slots.first())?;
+
+    let mut stats = EngineStats::idle();
+    stats.running = true;
+    stats.processing = processing;
+    stats.ctx = active["n_ctx"].as_u64().unwrap_or(0) as u32;
+    stats.used = active["n_prompt_tokens"].as_u64().unwrap_or(0) as u32;
+    if processing {
+        stats.prefill_total = stats.used;
+        stats.prefill_done = active["n_prompt_tokens_processed"].as_u64().unwrap_or(0) as u32;
+    }
+    Some(stats)
+}
+
+/// Fold Prometheus-style `/metrics` text into a stats snapshot: the
+/// generation rate (the sidebar's "Speed"), the prompt rate, and the
+/// engine-wide busy flag. Unknown lines are ignored.
+fn apply_metrics(stats: &mut EngineStats, body: &str) {
+    for line in body.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(raw)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(value) = raw.parse::<f64>() else {
+            continue;
+        };
+        match name {
+            "llamacpp:predicted_tokens_seconds" => stats.gen_tps = Some(value),
+            "llamacpp:prompt_tokens_seconds" => stats.prompt_tps = Some(value),
+            "llamacpp:requests_processing" => {
+                if value > 0.0 {
+                    stats.processing = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,14 +579,149 @@ mod tests {
     }
 
     #[test]
-    fn server_args_bind_loopback_with_model_and_context() {
-        let args = build_server_args("/models/ministral.gguf", 8947);
+    fn server_args_bind_loopback_with_model_and_metrics() {
+        let args = build_server_args("/models/ministral.gguf", 8947, &EngineConfig::default());
         assert_eq!(args[..4], ["--host", "127.0.0.1", "--port", "8947"]);
         assert_eq!(args[4], "--model");
         assert_eq!(args[5], "/models/ministral.gguf");
         assert_eq!(args[6], "--ctx-size");
         assert_eq!(args[7], "4096");
-        assert_eq!(args.len(), 8);
+        assert_eq!(args[8], "--metrics", "the stats sidebar needs /metrics");
+        assert_eq!(args.len(), 9);
+        assert!(
+            !args.iter().any(|arg| arg == "--cache-type-k"),
+            "Auto must not pass cache flags"
+        );
+    }
+
+    #[test]
+    fn server_args_apply_the_context_and_kv_cache_override() {
+        let cfg = EngineConfig {
+            ctx_size: 8192,
+            kv_quant: Some("q8_0".to_string()),
+        };
+        let args = build_server_args("/models/m.gguf", 9001, &cfg);
+        assert_eq!(args[6], "--ctx-size");
+        assert_eq!(args[7], "8192");
+        let k = args.iter().position(|arg| arg == "--cache-type-k").expect("k flag");
+        assert_eq!(args[k + 1], "q8_0");
+        let v = args.iter().position(|arg| arg == "--cache-type-v").expect("v flag");
+        assert_eq!(args[v + 1], "q8_0");
+    }
+
+    #[test]
+    fn slots_snapshot_reports_context_and_prompt_progress() {
+        // Shape captured from the real engine while a prompt was processing.
+        let busy = r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":true,"id_task":7,"n_prompt_tokens":120,"n_prompt_tokens_processed":45,"n_prompt_tokens_cache":0,"next_token":[{"has_next_token":true,"n_decoded":12}]},{"id":1,"n_ctx":4096,"speculative":false,"is_processing":false}]"#;
+        let stats = parse_slots(busy).expect("parses");
+        assert!(stats.running);
+        assert!(stats.processing);
+        assert_eq!(stats.ctx, 4096);
+        assert_eq!(stats.used, 120);
+        assert_eq!(stats.prefill_total, 120);
+        assert_eq!(stats.prefill_done, 45);
+    }
+
+    #[test]
+    fn slots_snapshot_handles_a_fresh_engine_and_garbage() {
+        // Fresh engine: every slot is a slim object with no prompt yet.
+        let idle = r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":false},{"id":1,"n_ctx":4096,"speculative":false,"is_processing":false}]"#;
+        let stats = parse_slots(idle).expect("parses");
+        assert!(stats.running);
+        assert!(!stats.processing);
+        assert_eq!(stats.ctx, 4096);
+        assert_eq!(stats.used, 0);
+        assert_eq!(stats.gen_tps, None);
+
+        assert!(parse_slots("not json at all").is_none());
+        assert!(parse_slots("{}").is_none());
+    }
+
+    #[test]
+    fn completed_slot_still_reports_its_sequence_length() {
+        // Captured right after a real reply: the slot keeps its token
+        // count around, which is exactly the "context used" number.
+        let done = r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":false,"n_prompt_tokens":55,"n_prompt_tokens_processed":0}]"#;
+        let stats = parse_slots(done).expect("parses");
+        assert!(!stats.processing);
+        assert_eq!(stats.used, 55);
+        assert_eq!(stats.ctx, 4096);
+    }
+
+    /// A minimal HTTP server that answers `/slots` then `/metrics` once
+    /// each, like the engine does for the stats poller.
+    #[test]
+    fn fetch_stats_reads_slots_and_metrics_from_a_local_engine() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                let body = if request.contains("/slots") {
+                    r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":false,"n_prompt_tokens":12}]"#
+                } else {
+                    "llamacpp:predicted_tokens_seconds 41.5\nllamacpp:prompt_tokens_seconds 140.2\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let stats = runtime
+            .block_on(fetch_stats(port))
+            .expect("stats from the fake engine");
+        assert!(stats.running);
+        assert_eq!(stats.ctx, 4096);
+        assert_eq!(stats.used, 12);
+        assert_eq!(stats.gen_tps, Some(41.5));
+        assert_eq!(stats.prompt_tps, Some(140.2));
+    }
+
+    #[test]
+    fn fetch_stats_reports_nothing_when_the_engine_is_gone() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // A port with nothing listening — the poller treats this as idle.
+        let port = free_port().expect("a port should be available");
+        assert!(runtime.block_on(fetch_stats(port)).is_none());
+    }
+
+    #[test]
+    fn metrics_rates_feed_speed_and_the_busy_flag() {
+        let body = "\
+# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s
+# TYPE llamacpp:prompt_tokens_seconds gauge
+llamacpp:prompt_tokens_seconds 150.818
+# TYPE llamacpp:predicted_tokens_seconds gauge
+llamacpp:predicted_tokens_seconds 40.8936
+# TYPE llamacpp:requests_processing gauge
+llamacpp:requests_processing 1
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 16
+";
+        let mut stats =
+            parse_slots(r#"[{"id":0,"n_ctx":4096,"is_processing":false}]"#).expect("parses");
+        apply_metrics(&mut stats, body);
+        assert_eq!(stats.gen_tps, Some(40.8936));
+        assert_eq!(stats.prompt_tps, Some(150.818));
+        assert!(stats.processing, "engine-wide busy flag must land");
+        // Counters must not leak into the rate fields.
+        assert_ne!(stats.gen_tps, Some(16.0));
     }
 
     #[test]
@@ -596,6 +899,7 @@ mod tests {
                 &binary,
                 model_path.to_str().expect("utf-8 path"),
                 &engine_root,
+                &EngineConfig::default(),
             )
             .await
             .expect("engine should reach healthy state");

@@ -4,8 +4,9 @@ mod inference;
 mod llama;
 mod store;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -28,6 +29,14 @@ pub struct AppState {
     download_active: AtomicBool,
     /// Flipped by `cancel_download` to abort the running download.
     download_cancel: AtomicBool,
+    /// Loopback port of the running engine (0 = none). Mirrored out of the
+    /// engine mutex so the stats poller can read it while a reply holds
+    /// that lock for its whole duration.
+    engine_port: AtomicU16,
+    /// Where live stats snapshots go — set once by `watch_stats`.
+    stats_tx: Mutex<Option<tauri::ipc::Channel<inference::EngineStats>>>,
+    /// Makes sure the stats poller task starts only once.
+    stats_started: AtomicBool,
 }
 
 impl AppState {
@@ -279,11 +288,21 @@ async fn chat_reply_inner(
         if let Some(mut old) = engine_guard.take() {
             old.stop().await;
         }
+        state.engine_port.store(0, Ordering::Relaxed);
         let binary = {
             let _download = state.ensure_lock.lock().await;
             llama::ensure_llama_server(&state.store.data_dir).await?
         };
-        let engine = inference::start(&binary, &model_path, &state.store.data_dir).await?;
+        // The Advanced panel's KV override rides along here; the context
+        // target it also stores is applied by the dynamic-context work and
+        // isn't read yet.
+        let engine_cfg = inference::EngineConfig {
+            kv_quant: config.kv_quant.clone(),
+            ..Default::default()
+        };
+        let engine =
+            inference::start(&binary, &model_path, &state.store.data_dir, &engine_cfg).await?;
+        state.engine_port.store(engine.port, Ordering::Relaxed);
         *engine_guard = Some(engine);
     }
     let port = engine_guard
@@ -327,6 +346,94 @@ async fn chat_reply_quiet(
 #[tauri::command]
 fn engine_ready(state: State<'_, AppState>) -> bool {
     state.llama_ready()
+}
+
+/// Push live engine stats to the stats sidebar. The channel is stored and
+/// one poller task starts (on the first call only) — it reads `/slots` and
+/// `/metrics` twice a second until the app closes, and reports the idle
+/// state whenever no engine is running.
+#[tauri::command]
+fn watch_stats(
+    app: AppHandle,
+    channel: tauri::ipc::Channel<inference::EngineStats>,
+    state: State<'_, AppState>,
+) {
+    if let Ok(mut slot) = state.stats_tx.lock() {
+        *slot = Some(channel);
+    }
+    if state.stats_started.swap(true, Ordering::Relaxed) {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let state = app.state::<AppState>();
+            let port = state.engine_port.load(Ordering::Relaxed);
+            let stats = if port == 0 {
+                inference::EngineStats::idle()
+            } else {
+                inference::fetch_stats(port)
+                    .await
+                    .unwrap_or_else(inference::EngineStats::idle)
+            };
+            let locked = state.stats_tx.lock();
+            if let Ok(guard) = locked {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(stats);
+                }
+            }
+        }
+    });
+}
+
+/// Settings shown in the Advanced panel.
+#[derive(Serialize)]
+pub struct AdvancedSettings {
+    kv_quant: String,
+    target_ctx: Option<u32>,
+}
+
+#[tauri::command]
+fn get_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> {
+    state.unlocked_key()?;
+    let config = state.store.read_config()?;
+    Ok(AdvancedSettings {
+        kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
+        target_ctx: config.target_ctx,
+    })
+}
+
+/// Persist the Advanced panel. The cache choice takes effect the next time
+/// the model engine starts; the context target is stored for the
+/// dynamic-context logic to apply.
+#[tauri::command]
+fn save_advanced(
+    kv_quant: String,
+    target_ctx: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.unlocked_key()?;
+    if !store::valid_kv_quant(&kv_quant) {
+        return Err(
+            "That memory setting isn't one Jerry knows — please pick another.".to_string(),
+        );
+    }
+    if let Some(ctx) = target_ctx {
+        if !(2048..=131_072).contains(&ctx) {
+            return Err(
+                "That conversation length is outside the range Jerry supports.".to_string(),
+            );
+        }
+    }
+    let mut config = state.store.read_config()?;
+    config.kv_quant = if kv_quant == "auto" {
+        None
+    } else {
+        Some(kv_quant)
+    };
+    config.target_ctx = target_ctx;
+    state.store.save_config(&config)
 }
 
 /// Bytes still free on the drive that holds Jerry's model folder — shown in
@@ -504,6 +611,9 @@ pub fn run() {
                 ensure_lock: tokio::sync::Mutex::new(()),
                 download_active: AtomicBool::new(false),
                 download_cancel: AtomicBool::new(false),
+                engine_port: AtomicU16::new(0),
+                stats_tx: Mutex::new(None),
+                stats_started: AtomicBool::new(false),
             });
             Ok(())
         })
@@ -521,6 +631,9 @@ pub fn run() {
             chat_reply,
             chat_reply_quiet,
             engine_ready,
+            watch_stats,
+            get_advanced,
+            save_advanced,
             get_free_space,
             download_model,
             cancel_download,
