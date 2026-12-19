@@ -1,0 +1,10 @@
+# Rust / Tauri build output
+src-tauri/target/
+
+# Local preview and test artifacts
+.playwright-mcp/
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db

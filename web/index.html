@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jerry</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23c96442'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body class="locked">
+
+<!-- ============ Gate (create passcode / unlock) ============ -->
+<div id="gate" class="overlay" role="dialog" aria-modal="true" aria-labelledby="gateTitle" aria-describedby="gateSub">
+  <div class="gate-card">
+    <div class="mark-lg" aria-hidden="true"></div>
+    <h1 id="gateTitle" class="gate-title">Unlock Jerry</h1>
+    <p id="gateSub" class="gate-sub">Enter your passcode to continue</p>
+    <form id="gateForm" class="gate-form" autocomplete="off">
+      <input id="passcode" class="gate-input" type="password" placeholder="Passcode" autocomplete="current-password" />
+      <input id="passcodeConfirm" class="gate-input" type="password" placeholder="Confirm passcode" autocomplete="new-password" hidden />
+      <button id="gateBtn" class="gate-btn" type="submit">Unlock</button>
+    </form>
+    <div id="gateError" class="gate-error" role="alert" hidden></div>
+    <p id="gateNote" class="gate-note">Your passcode protects your conversations and never leaves this computer.</p>
+  </div>
+</div>
+
+<!-- ============ First-run model setup wizard ============ -->
+<div id="wizard" class="overlay" role="dialog" aria-modal="true" aria-labelledby="wizardTitle" aria-describedby="wizardSub" hidden>
+  <div class="wizard-card">
+    <div class="wizard-progress">
+      <span id="wizardStep">Step 1 of 3</span>
+      <span id="engineStatus" class="engine-status" hidden></span>
+    </div>
+    <h1 id="wizardTitle" class="wizard-title" tabindex="-1">Set up your first model</h1>
+    <p id="wizardSub" class="wizard-sub"></p>
+
+    <div class="model-card">
+      <div class="model-card-head">
+        <span id="wizardDot" class="chip-dot"></span>
+        <span id="wizardModelName" class="model-card-name"></span>
+      </div>
+      <p id="wizardModelDesc" class="model-card-desc"></p>
+    </div>
+
+    <div id="pickedFile" class="picked-file" role="status" hidden></div>
+
+    <button id="chooseFileBtn" class="btn-primary" type="button">Choose model file…</button>
+    <a id="downloadLink" class="download-link" href="#" role="button">Don't have it downloaded? Download it here!</a>
+    <a id="mtpDownloadLink" class="download-link download-link-extra" href="#" role="button" hidden>Want faster replies? Download this optional extra file too!</a>
+
+    <div id="wizardError" class="gate-error" role="alert" hidden></div>
+
+    <div class="wizard-actions">
+      <button id="skipBtn" class="btn-ghost" type="button">Skip for now</button>
+      <button id="wizardNext" class="btn-primary" type="button" disabled>Continue</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Sidebar ============ -->
+<aside id="sidebar">
+  <div class="side-head">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <span class="brand-name">Jerry</span>
+    </div>
+    <button id="newChatBtn" class="btn-new" title="New conversation (Ctrl+N)">
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11"/></svg>
+      New conversation
+    </button>
+  </div>
+
+  <nav class="side-sec-label">Recent</nav>
+  <ul id="convList" class="side-list"></ul>
+
+  <div class="side-foot">
+    <span class="local-badge"><span class="pulse-dot"></span>Runs entirely on your machine</span>
+  </div>
+</aside>
+
+<!-- ============ Main window ============ -->
+<main id="main" class="sidebar-open">
+  <header class="topbar">
+    <button id="sideToggle" class="icon-btn" title="Toggle sidebar (Ctrl+B)">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 3v10h11V3zM6 3v10"/></svg>
+    </button>
+  </header>
+
+  <div id="chatScroller">
+    <!-- Empty / splash state -->
+    <section id="emptyState" class="empty" aria-hidden="false"></section>
+
+    <!-- Conversation view -->
+    <div id="chatView" class="chat-col" hidden></div>
+  </div>
+
+  <footer class="composer-wrap">
+    <form id="composer" autocomplete="off">
+      <textarea id="input" rows="1" placeholder="Message Jerry…"></textarea>
+      <button type="submit" id="sendBtn" title="Send (Enter)">
+        <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 15.5V5M5.6 9.4 10 5l4.4 4.4"/>
+        </svg>
+      </button>
+    </form>
+
+    <!-- meta row -->
+    <div class="meta-row">
+      <button id="modelChip" aria-haspopup="menu" aria-expanded="false">
+        <span id="chipDot" class="chip-dot"></span>
+        <span id="modelName">Ministral 3 3B</span>
+        <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1.2 5 4.8l4-3.6"/></svg>
+      </button>
+
+      <button id="conversationsBtn" aria-label="New conversation" title="New conversation" class="icon-btn-sm">
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path d="M10 4.5v11M4.5 10h11"/>
+        </svg>
+      </button>
+
+      <span class="hint">Enter to send · Shift+Enter for a new line</span>
+    </div>
+  </footer>
+</main>
+
+<!-- Model picker popover -->
+<div id="popover" role="menu" aria-label="Choose a model" hidden>
+  <button type="button" role="menuitemradio" data-model="ministral">
+    <span class="p-dot r"></span>
+    <span class="p-name">Ministral 3 3B</span>
+    <span class="p-desc">Reasoning &amp; step-by-step</span>
+  </button>
+  <button type="button" role="menuitemradio" data-model="gemma">
+    <span class="p-dot g"></span>
+    <span class="p-name">Gemma 12B QAT Q4</span>
+    <span class="p-desc">General purpose assistant</span>
+  </button>
+  <button type="button" role="menuitemradio" data-model="lunaris">
+    <span class="p-dot u"></span>
+    <span class="p-name">Lunaris 8B</span>
+    <span class="p-desc">Uncensored &amp; creative</span>
+  </button>
+</div>
+
+<!-- Hidden developer panel (Ctrl+Shift+Alt+D) -->
+<div id="devPanel" hidden></div>
+
+<!-- Toast -->
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

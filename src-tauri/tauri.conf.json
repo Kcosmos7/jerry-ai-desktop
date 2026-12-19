@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Jerry",
+  "version": "0.1.0",
+  "identifier": "com.jerryai.jerry",
+  "build": {
+    "frontendDist": "../web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Jerry",
+        "label": "main",
+        "width": 1000,
+        "height": 700,
+        "minWidth": 760,
+        "minHeight": 560,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Kcosmos7",
+    "copyright": "© 2026 Kcosmos7",
+    "license": "AGPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "category": "Utility",
+    "shortDescription": "A private, local AI companion",
+    "longDescription": "Jerry is a local AI chat client that runs entirely on your computer: no cloud APIs, no accounts, no telemetry. Conversations are encrypted at rest with your passcode, and models run through a bundled llama.cpp engine.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png"
+    ],
+    "linux": {
+      "pacman": {
+        "pkgname": "jerry-ai-desktop-bin",
+        "maintainer": "Kcosmos7 <Singhparvaan@gmail.com>",
+        "depends": [
+          "cairo",
+          "desktop-file-utils",
+          "gdk-pixbuf2",
+          "glib2",
+          "gtk3",
+          "hicolor-icon-theme",
+          "librsvg",
+          "libsoup",
+          "pango",
+          "webkit2gtk-4.1",
+          "xdg-utils"
+        ]
+      }
+    }
+  }
+}
