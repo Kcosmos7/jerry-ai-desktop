@@ -162,6 +162,7 @@ async fn pick_model_file(
     let path_string = path.to_string_lossy().to_string();
     let mut config = state.store.read_config()?;
     match model.as_str() {
+        "lfm3vl" => config.models.lfm3vl = Some(path_string.clone()),
         "ministral" => config.models.ministral = Some(path_string.clone()),
         "gemma" => config.models.gemma = Some(path_string.clone()),
         "lunaris" => config.models.lunaris = Some(path_string.clone()),
@@ -184,8 +185,8 @@ async fn pick_model_file(
 async fn complete_setup(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     let key = state.unlocked_key()?;
     let mut config = state.store.read_config()?;
-    if config.models.ministral.is_none() {
-        return Err("Please choose the Ministral model file first.".to_string());
+    if config.models.lfm3vl.is_none() {
+        return Err("Please choose the LFM3-VL model file first.".to_string());
     }
     state.store.ensure_welcome(&key)?;
     config.setup_complete = true;
@@ -245,6 +246,7 @@ async fn chat_reply_inner(
     let key = state.unlocked_key()?;
     let config = state.store.read_config()?;
     let model_path = match model.as_str() {
+        "lfm3vl" => config.models.lfm3vl.clone(),
         "ministral" => config.models.ministral.clone(),
         "gemma" => config.models.gemma.clone(),
         "lunaris" => config.models.lunaris.clone(),

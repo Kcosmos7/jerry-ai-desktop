@@ -17,6 +17,9 @@
 
   /* Direct .gguf downloads where available; empty = friendly notice instead of a button action. */
   const MODEL_DOWNLOAD_LINKS = {
+    // LFM3-VL-2B Q4_K_M — 1,099,627,104 B (~1.02 GiB), verified live.
+    lfm3vl:
+      "https://huggingface.co/lmstudio-community/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q4_K_M.gguf?download=true",
     // Ministral-3-3B-Instruct-2512 Q5_K_M — ~2.3 GiB, verified live (HF CDN attachment redirect).
     ministral:
       "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q5_K_M.gguf",
@@ -31,44 +34,47 @@
       "https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/resolve/main/mtp-gemma-4-12B-it.gguf",
   };
 
+  // Only LFM3-VL appears in the first-run wizard (flagged `wizard`); every
+  // other model is added later from the model menu.
   const MODELS = [
     {
-      key: "ministral",
-      label: "Ministral 3 3B",
-      dot: "var(--dot-ministral)",
-      desc: "Reasoning & step-by-step thinking",
+      key: "lfm3vl",
+      label: "LFM3-VL 2B Q4",
+      dot: "var(--dot-lfm3)",
+      desc: "Fast reasoning & step-by-step thinking",
       required: true,
+      wizard: true,
       stepTitle: "Set up your first model",
       stepSub:
-        "Jerry needs a model file to think with. Start with Ministral 3 3B — the reasoning model.",
+        "Jerry needs a model file to think with. Start with LFM3-VL 2B — the fast reasoning model.",
     },
     {
       key: "gemma",
       label: "Gemma 12B QAT Q4",
       dot: "var(--dot-gemma)",
       desc: "General purpose assistant",
-      required: false,
-      stepTitle: "Add a general model",
-      stepSub:
-        "Gemma is great for everyday questions. Add it now, or skip and add it later.",
     },
     {
       key: "lunaris",
       label: "Lunaris 8B",
       dot: "var(--dot-lunaris)",
       desc: "Uncensored & creative",
-      required: false,
-      stepTitle: "Add a creative model",
-      stepSub:
-        "Lunaris is for storytelling and open-ended writing. Optional — skip if you like.",
+    },
+    {
+      key: "ministral",
+      label: "Ministral 3 3B",
+      dot: "var(--dot-ministral)",
+      desc: "Reasoning & step-by-step",
     },
   ];
+
+  const WIZARD = MODELS.filter((model) => model.wizard);
 
   const app = {
     snapshot: null,
     current: null,
     conversations: [],
-    selectedModel: localStorage.getItem("jerry.model") || "ministral",
+    selectedModel: localStorage.getItem("jerry.model") || "lfm3vl",
     wizard: { step: 0, models: {} },
     busy: false,
     enginePoll: null,
@@ -227,17 +233,21 @@
   }
 
   function updateWizardNext() {
-    const model = MODELS[app.wizard.step];
+    const model = WIZARD[app.wizard.step];
     const picked = !!app.wizard.models[model.key];
     const btn = $("wizardNext");
     btn.disabled = model.required && !picked;
     btn.textContent =
-      app.wizard.step === MODELS.length - 1 ? "Finish setup" : "Continue";
+      app.wizard.step === WIZARD.length - 1 ? "Finish setup" : "Continue";
   }
 
   function renderWizardStep() {
-    const model = MODELS[app.wizard.step];
-    $("wizardStep").textContent = `Step ${app.wizard.step + 1} of ${MODELS.length}`;
+    const model = WIZARD[app.wizard.step];
+    const single = WIZARD.length === 1;
+    $("wizardStep").hidden = single;
+    if (!single) {
+      $("wizardStep").textContent = `Step ${app.wizard.step + 1} of ${WIZARD.length}`;
+    }
     $("wizardTitle").textContent = model.stepTitle;
     $("wizardSub").textContent = model.stepSub;
     $("wizardModelName").textContent = model.label;
@@ -269,18 +279,6 @@
       openDownload(MODEL_DOWNLOAD_LINKS[model.key]);
     };
 
-    // Gemma also ships a small MTP draft head that makes replies much faster.
-    const mtpLink = $("mtpDownloadLink");
-    if (model.key === "gemma") {
-      mtpLink.hidden = false;
-      mtpLink.onclick = (event) => {
-        event.preventDefault();
-        openDownload(MODEL_DOWNLOAD_LINKS.gemmaMtp);
-      };
-    } else {
-      mtpLink.hidden = true;
-    }
-
     updateWizardNext();
 
     // Move focus to the step title so screen readers announce the new step.
@@ -295,7 +293,7 @@
   }
 
   function advanceWizard() {
-    if (app.wizard.step < MODELS.length - 1) {
+    if (app.wizard.step < WIZARD.length - 1) {
       app.wizard.step += 1;
       renderWizardStep();
     } else {
@@ -322,7 +320,7 @@
   }
 
   async function chooseModelFile() {
-    const model = MODELS[app.wizard.step];
+    const model = WIZARD[app.wizard.step];
     const btn = $("chooseFileBtn");
     btn.disabled = true;
     try {

@@ -4,6 +4,7 @@
 //!   config.json              install salt, model paths, encrypted canary
 //!   conversations/<id>.jr    encrypted conversation payloads
 //!   llama/                   llama-server download + extracted engine
+//!   models/                  every adopted or downloaded .gguf
 
 use std::fs;
 use std::io::Read;
@@ -19,6 +20,8 @@ const CONVERSATIONS_DIR: &str = "conversations";
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct ModelPaths {
+    #[serde(default)]
+    pub lfm3vl: Option<String>,
     #[serde(default)]
     pub ministral: Option<String>,
     #[serde(default)]
@@ -397,6 +400,30 @@ mod tests {
         let (verified, _config) = store.verify_passcode("hunter2!").expect("verify");
         assert_eq!(master, verified);
         assert!(store.verify_passcode("wrong passcode").is_err());
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn config_reads_pre_lfm3_files_and_round_trips_all_four_models() {
+        // A config written before LFM3-VL existed must still deserialize.
+        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{"ministral":"/m/min.gguf","gemma":"/m/g.gguf","lunaris":"/m/l.gguf"},"canary":"c"}"#;
+        let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
+        assert!(parsed.models.lfm3vl.is_none());
+        assert_eq!(parsed.models.ministral.as_deref(), Some("/m/min.gguf"));
+
+        // And all four paths survive a save/load round trip.
+        let store = temp_store("models");
+        let (_master, mut config) = store.create_config("1234").expect("config");
+        config.models.lfm3vl = Some("/m/lfm3.gguf".to_string());
+        config.models.ministral = Some("/m/min.gguf".to_string());
+        config.models.gemma = Some("/m/g.gguf".to_string());
+        config.models.lunaris = Some("/m/l.gguf".to_string());
+        store.save_config(&config).expect("save");
+        let reloaded = store.read_config().expect("read back");
+        assert_eq!(reloaded.models.lfm3vl.as_deref(), Some("/m/lfm3.gguf"));
+        assert_eq!(reloaded.models.ministral.as_deref(), Some("/m/min.gguf"));
+        assert_eq!(reloaded.models.gemma.as_deref(), Some("/m/g.gguf"));
+        assert_eq!(reloaded.models.lunaris.as_deref(), Some("/m/l.gguf"));
         let _ = fs::remove_dir_all(&store.data_dir);
     }
 

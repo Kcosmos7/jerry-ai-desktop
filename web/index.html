@@ -29,7 +29,7 @@
 <div id="wizard" class="overlay" role="dialog" aria-modal="true" aria-labelledby="wizardTitle" aria-describedby="wizardSub" hidden>
   <div class="wizard-card">
     <div class="wizard-progress">
-      <span id="wizardStep">Step 1 of 3</span>
+      <span id="wizardStep">Step 1 of 1</span>
       <span id="engineStatus" class="engine-status" hidden></span>
     </div>
     <h1 id="wizardTitle" class="wizard-title" tabindex="-1">Set up your first model</h1>
@@ -47,7 +47,6 @@
 
     <button id="chooseFileBtn" class="btn-primary" type="button">Choose model file…</button>
     <a id="downloadLink" class="download-link" href="#" role="button">Don't have it downloaded? Download it here!</a>
-    <a id="mtpDownloadLink" class="download-link download-link-extra" href="#" role="button" hidden>Want faster replies? Download this optional extra file too!</a>
 
     <div id="wizardError" class="gate-error" role="alert" hidden></div>
 
@@ -126,10 +125,10 @@
 
 <!-- Model picker popover -->
 <div id="popover" role="menu" aria-label="Choose a model" hidden>
-  <button type="button" role="menuitemradio" data-model="ministral">
-    <span class="p-dot r"></span>
-    <span class="p-name">Ministral 3 3B</span>
-    <span class="p-desc">Reasoning &amp; step-by-step</span>
+  <button type="button" role="menuitemradio" data-model="lfm3vl">
+    <span class="p-dot t"></span>
+    <span class="p-name">LFM3-VL 2B Q4</span>
+    <span class="p-desc">Fast reasoning &amp; step-by-step</span>
   </button>
   <button type="button" role="menuitemradio" data-model="gemma">
     <span class="p-dot g"></span>
@@ -140,6 +139,11 @@
     <span class="p-dot u"></span>
     <span class="p-name">Lunaris 8B</span>
     <span class="p-desc">Uncensored &amp; creative</span>
+  </button>
+  <button type="button" role="menuitemradio" data-model="ministral">
+    <span class="p-dot r"></span>
+    <span class="p-name">Ministral 3 3B</span>
+    <span class="p-desc">Reasoning &amp; step-by-step</span>
   </button>
 </div>
 

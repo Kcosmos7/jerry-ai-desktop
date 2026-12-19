@@ -69,9 +69,16 @@ pub fn free_port() -> Result<u16, String> {
 }
 
 /// Per-model sampling, following each model's published guidance where we
-/// have it (Gemma's values come from its Hugging Face card).
+/// have it (Gemma's and LFM3's values come from their model cards).
 pub fn sampling_for(model_key: &str) -> Value {
     match model_key {
+        "lfm3vl" => json!({
+            "temperature": 0.1,
+            "top_k": 50,
+            "top_p": 1.0,
+            "min_p": 0.0,
+            "repeat_penalty": 1.1,
+        }),
         "gemma" => json!({
             "temperature": 0.6,
             "top_k": 64,
@@ -176,6 +183,16 @@ fn extract_delta(data: &str) -> Option<String> {
         .get("content")?
         .as_str()
         .map(str::to_string)
+}
+
+/// The engine log says the model's architecture is unknown to it. Either the
+/// cached engine predates the model (an old build without `lfm3` support) or
+/// the file is junk — and the fix is the same either way: drop the cached
+/// engine so the next attempt runs the current release. If the file really is
+/// broken, that second attempt fails again and `explain_failure` gives the
+/// honest "damaged file" answer instead.
+pub fn needs_engine_refresh(log_tail: &str) -> bool {
+    log_tail.to_lowercase().contains("unknown model architecture")
 }
 
 /// Turn the engine's log tail into the right plain-language explanation.
@@ -288,6 +305,12 @@ pub async fn start(binary: &LlamaBinary, model_path: &str, data_dir: &Path) -> R
         if let Ok(Some(exit_status)) = child.try_wait() {
             let tail = log_tail(&log_path).await;
             let _ = exit_status; // the log explains the failure
+            if needs_engine_refresh(&tail) {
+                // The engine itself is the problem — clear it so the next
+                // send downloads the current release, then ask for a retry.
+                let _ = tokio::fs::remove_dir_all(data_dir.join("llama")).await;
+                return Err("Jerry's model engine couldn't read that model, so it refreshed itself — please try sending again.".to_string());
+            }
             return Err(explain_failure(&tail));
         }
 
@@ -429,6 +452,24 @@ mod tests {
         assert_eq!(body["top_k"], 64);
         assert_eq!(body["min_p"], 0.05);
         assert_eq!(body["repeat_penalty"], 1.1);
+    }
+
+    #[test]
+    fn chat_request_uses_lfm3vl_sampling_from_its_model_card() {
+        let body = chat_request("lfm3vl", &[message("user", "hi")]);
+        assert_eq!(body["temperature"], 0.1);
+        assert_eq!(body["top_k"], 50);
+        assert_eq!(body["top_p"], 1.0);
+        assert_eq!(body["min_p"], 0.0);
+        assert_eq!(body["repeat_penalty"], 1.1);
+    }
+
+    #[test]
+    fn unknown_architecture_log_asks_for_an_engine_refresh() {
+        assert!(needs_engine_refresh("unknown model architecture: 'lfm3'"));
+        assert!(needs_engine_refresh("Unknown Model Architecture: 'LFM3'"));
+        assert!(!needs_engine_refresh("llama_model_loader: failed to allocate memory"));
+        assert!(!needs_engine_refresh(""));
     }
 
     #[test]

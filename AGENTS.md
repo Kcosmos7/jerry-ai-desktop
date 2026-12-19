@@ -46,7 +46,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd src-tauri
 cargo build          # builds the desktop binary at target/debug/jerry
 ./target/debug/jerry # runs the desktop app (needs a display)
-cargo test           # 28 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion), GGUF validation, llama asset matching, URL safety, inference (args, sampling, SSE parsing, failure messages)
+cargo test           # 31 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip), GGUF validation, llama asset matching, URL safety, inference (args, per-model sampling, SSE parsing, engine-refresh detection, failure messages)
 cargo test live_download -- --ignored   # opt-in: really downloads llama-server from GitHub
 cargo test live_chat -- --ignored       # opt-in: engine + ~470 MB test model into /tmp/opencode, real streamed reply
 ```
@@ -67,7 +67,7 @@ cd src-tauri && tauri build -b pacman # release build → target/release/bundle/
 
 `tauri build -b pacman` regenerates `PKGBUILD`/`.SRCINFO` from `tauri.conf.json` on every run (pkgname `jerry-ai-desktop-bin`, source URL + homepage included). To prove a generated PKGBUILD actually packages, copy it next to its tarball in a scratch dir and run `makepkg` — verified: produces `jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst` containing `usr/bin/jerry`, the `.desktop` file, hicolor icons and the AGPL LICENSE. All 11 `depends` were checked against the live Arch repos (note: the package is `libsoup3`, **not** `libsoup` — Tauri's doc template gets this wrong).
 
-Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → 3-step model wizard → finish → encrypted message send → model menu. The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
+Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → single-step model wizard → finish → encrypted message send → model menu. The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
 
 ## Releasing (AUR)
 
@@ -84,8 +84,8 @@ Per-release ritual (the upload step is the unverified one):
 
 ## Manual UI checks (run after UI changes)
 1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors.
-2. Create passcode → wizard step 1 requires a model file (Continue disabled until picked; "Skip for now" absent).
-3. Steps 2 and 3 can be skipped; step 2 (Gemma) also shows an optional second download link ("Want faster replies?…") for the MTP speed-up file — it must NOT appear on steps 1 or 3. Finishing lands on the home screen with a "Welcome to Jerry" conversation.
+2. Create passcode → the wizard shows a **single LFM3-VL step** with no step counter and no "Skip for now"; "Finish setup" stays disabled until a model file is picked.
+3. Finishing lands on the home screen with a "Welcome to Jerry" conversation; opening it shows the intro message. (The Gemma MTP second action lives in Gemma's model-menu popup once Task 5 lands — it must never reappear in the wizard.)
 4. The Welcome conversation shows the intro message; sending a message updates the sidebar title.
 5. Model menu opens above the chip, marks unconfigured models "Not set up yet — click to add it", and picking a file upgrades that entry.
 6. Relaunch: unlock screen appears; wrong passcode is rejected; correct passcode restores conversations.
