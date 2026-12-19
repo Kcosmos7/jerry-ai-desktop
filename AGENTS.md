@@ -29,6 +29,7 @@ A local AI chat client for non-computer-savvy users. Runs entirely on-device: no
 - `src-tauri/src/crypto.rs` — Triple Weave implementation + tests.
 - `src-tauri/src/llama.rs` — engine locate/download/extract + tests.
 - `src-tauri/src/inference.rs` — llama-server spawn, health gate, SSE token streaming + tests.
+- `src-tauri/src/download.rs` — streaming model downloads (`.part` file → rename, cancel, GGUF magic check) + tests.
 - `web/index.html`, `web/app.js`, `web/styles.css` — the whole UI. `app.js` includes a browser mock backend so the flow can be previewed without Tauri.
 - `LICENSE` (AGPL-3.0), `.github/workflows/release.yml` (tag → draft GitHub release), `AGENTS.md` (this file) + `backendplanandarchitecture.md` are the public docs; `endgoal.md` and `nextSteps.md` are private and gitignored.
 - App data dir (Linux): `~/.local/share/com.jerryai.jerry/` — `config.json`, `conversations/*.jr`, `llama/`, `models/` (every adopted or downloaded `.gguf`).
@@ -46,7 +47,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd src-tauri
 cargo build          # builds the desktop binary at target/debug/jerry
 ./target/debug/jerry # runs the desktop app (needs a display)
-cargo test           # 31 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip), GGUF validation, llama asset matching, URL safety, inference (args, per-model sampling, SSE parsing, engine-refresh detection, failure messages)
+cargo test           # 44 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip, model adoption + free space + .part sweep), GGUF validation, llama asset matching, URL safety, download streaming (progress, cancel, truncation, non-model refusal), inference (args, per-model sampling, SSE parsing, engine-refresh detection, failure messages), byte formatting
 cargo test live_download -- --ignored   # opt-in: really downloads llama-server from GitHub
 cargo test live_chat -- --ignored       # opt-in: engine + ~470 MB test model into /tmp/opencode, real streamed reply
 ```
@@ -67,7 +68,7 @@ cd src-tauri && tauri build -b pacman # release build → target/release/bundle/
 
 `tauri build -b pacman` regenerates `PKGBUILD`/`.SRCINFO` from `tauri.conf.json` on every run (pkgname `jerry-ai-desktop-bin`, source URL + homepage included). To prove a generated PKGBUILD actually packages, copy it next to its tarball in a scratch dir and run `makepkg` — verified: produces `jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst` containing `usr/bin/jerry`, the `.desktop` file, hicolor icons and the AGPL LICENSE. All 11 `depends` were checked against the live Arch repos (note: the package is `libsoup3`, **not** `libsoup` — Tauri's doc template gets this wrong).
 
-Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → single-step model wizard → finish → encrypted message send → model menu. The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
+Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → single-step model wizard → finish → encrypted message send → model menu, plus the download popup (size + free space → confirm → progress → configured; cancel; Gemma's second MTP action; "I already have the file"). The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
 
 ## Releasing (AUR)
 
@@ -85,10 +86,11 @@ Per-release ritual (the upload step is the unverified one):
 ## Manual UI checks (run after UI changes)
 1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors.
 2. Create passcode → the wizard shows a **single LFM3-VL step** with no step counter and no "Skip for now"; "Finish setup" stays disabled until a model file is picked.
-3. Finishing lands on the home screen with a "Welcome to Jerry" conversation; opening it shows the intro message. (The Gemma MTP second action lives in Gemma's model-menu popup once Task 5 lands — it must never reappear in the wizard.)
+3. Finishing lands on the home screen with a "Welcome to Jerry" conversation; opening it shows the intro message. (The Gemma MTP second action lives in Gemma's model-menu popup — it must never reappear in the wizard.)
 4. The Welcome conversation shows the intro message; sending a message updates the sidebar title.
 5. Model menu opens above the chip, marks unconfigured models "Not set up yet — click to add it", and picking a file upgrades that entry.
 6. Relaunch: unlock screen appears; wrong passcode is rejected; correct passcode restores conversations.
 7. `~/.local/share/com.jerryai.jerry/conversations/*.jr` contains no readable message text (encrypted at rest).
 8. Delete flow: create a chat, send a message, hover the row and click its delete icon → an inline "Delete this chat?" strip appears in the sidebar (no native dialog); Cancel dismisses it; Delete removes the chat with a toast. Deleting the currently open chat shows the empty state, and deleting every chat does not recreate "Welcome to Jerry".
 9. Chat flow (needs a real .gguf picked in the wizard): send a message → a typing bubble appears, tokens stream in live, the reply persists after relaunch. First send downloads the engine (~22 MB) and may take a moment — plain-language status shows. Switching the model chip and sending again restarts the engine. With no model file picked, sending shows "That model isn't set up yet…".
+10. Download popup: with a model not configured, the model menu entry (or the wizard's download link) opens "Ready to download?" showing the file size and your free storage. Download → progress with a Cancel button; cancelling mid-way leaves no file and no `.part` in `models/`; a finished download selects the model. "I already have the file — choose it…" opens the picker; Gemma's popup also offers the optional extra file; the fallback link opens the browser. A picked `.gguf` from Downloads ends up in `~/.local/share/com.jerryai.jerry/models/` with the Downloads copy gone; restarting clears any `.part` leftovers. Storage too small for the file shows the plain-language block before anything downloads (point `models/` at a tiny tmpfs to test).

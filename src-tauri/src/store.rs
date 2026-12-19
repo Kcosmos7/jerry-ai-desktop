@@ -17,6 +17,8 @@ use crate::crypto::{self, CANARY_CONFIG, CANARY_CONVERSATION};
 
 const CONFIG_FILE: &str = "config.json";
 const CONVERSATIONS_DIR: &str = "conversations";
+const MODELS_DIR: &str = "models";
+const PARTIAL_SUFFIX: &str = ".part";
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct ModelPaths {
@@ -28,6 +30,51 @@ pub struct ModelPaths {
     pub gemma: Option<String>,
     #[serde(default)]
     pub lunaris: Option<String>,
+}
+
+impl ModelPaths {
+    /// Point `key` at `path`; false for keys outside the catalog.
+    pub fn set(&mut self, key: &str, path: String) -> bool {
+        let slot = match key {
+            "lfm3vl" => &mut self.lfm3vl,
+            "ministral" => &mut self.ministral,
+            "gemma" => &mut self.gemma,
+            "lunaris" => &mut self.lunaris,
+            _ => return false,
+        };
+        *slot = Some(path);
+        true
+    }
+
+    /// The configured file for `key`, if any.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "lfm3vl" => self.lfm3vl.as_deref(),
+            "ministral" => self.ministral.as_deref(),
+            "gemma" => self.gemma.as_deref(),
+            "lunaris" => self.lunaris.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Keys that map to a configured model file.
+pub fn is_catalog_key(key: &str) -> bool {
+    matches!(key, "lfm3vl" | "ministral" | "gemma" | "lunaris")
+}
+
+/// Keys a download may target: the catalog plus Gemma's extra file.
+pub fn is_download_key(key: &str) -> bool {
+    is_catalog_key(key) || key == "gemma_mtp"
+}
+
+/// The outcome of taking a picked file into Jerry's storage.
+#[derive(Debug)]
+pub struct Adopted {
+    /// Where the model now lives (the original path when it had to stay).
+    pub path: PathBuf,
+    /// Plain-language warning when the original couldn't be moved.
+    pub notice: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -117,6 +164,9 @@ impl Store {
             .map_err(|error| format!("Couldn't create the conversations folder: {error}"))?;
         restrict(&store.data_dir, 0o700);
         restrict(&store.conversations_dir(), 0o700);
+        // A crash or a kill mid-download leaves `.part` files behind; the
+        // next start clears them so nothing half-written lingers.
+        store.sweep_partial_downloads();
         Ok(store)
     }
 
@@ -357,6 +407,100 @@ impl Store {
             })
             .unwrap_or(0)
     }
+
+    /// Jerry's own folder for model files, created on demand.
+    pub fn models_dir(&self) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join(MODELS_DIR);
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("Jerry couldn't prepare its model folder. ({error})"))?;
+        Ok(dir)
+    }
+
+    /// Where a download or adoption puts the file for `key`.
+    pub fn model_file_path(&self, key: &str) -> Result<PathBuf, String> {
+        if !is_download_key(key) {
+            return Err("That model isn't part of Jerry's catalog.".to_string());
+        }
+        Ok(self.models_dir()?.join(format!("{key}.gguf")))
+    }
+
+    /// Bytes this user can still write on the drive holding the model folder.
+    pub fn free_space(&self) -> Result<u64, String> {
+        let dir = self.models_dir()?;
+        fs4::available_space(&dir)
+            .map_err(|error| format!("Jerry couldn't check your free storage. ({error})"))
+    }
+
+    /// Best-effort cleanup of `.part` files a crash or kill left behind.
+    pub fn sweep_partial_downloads(&self) {
+        let Ok(dir) = self.models_dir() else { return };
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Move `src` into Jerry's model folder as `<key>.gguf`, so an important
+    /// file can't be deleted from Downloads by accident. The GGUF header is
+    /// checked before anything is touched; a rename that isn't possible
+    /// (different drive, permissions) falls back to copy-then-delete, and only
+    /// if that fails too does the original path get kept — with a notice.
+    pub fn adopt_model_file(&self, src: &Path, key: &str) -> Result<Adopted, String> {
+        validate_gguf_path(src)?;
+        let dest = self.model_file_path(key)?;
+        let models = self.models_dir()?;
+        let models_canon = fs::canonicalize(&models).unwrap_or_else(|_| models.clone());
+        let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+
+        // Already inside Jerry's storage: leave it exactly where it is.
+        if src_canon.starts_with(&models_canon) {
+            return Ok(Adopted {
+                path: src.to_path_buf(),
+                notice: None,
+            });
+        }
+
+        // Same drive: a rename is instant and atomic.
+        if fs::rename(src, &dest).is_ok() {
+            return Ok(Adopted {
+                path: dest,
+                notice: None,
+            });
+        }
+
+        // Different drive (or odd permissions): copy across, then remove the
+        // original — the copy only becomes the real file once it's complete.
+        let temp = models.join(format!(".{key}{PARTIAL_SUFFIX}"));
+        if fs::copy(src, &temp).is_ok() && fs::rename(&temp, &dest).is_ok() {
+            return Ok(match fs::remove_file(src) {
+                Ok(()) => Adopted {
+                    path: dest,
+                    notice: None,
+                },
+                Err(_) => Adopted {
+                    path: dest,
+                    notice: Some(
+                        "Jerry saved the file in its own storage, but couldn't remove the \
+                         original — you can delete it yourself."
+                            .to_string(),
+                    ),
+                },
+            });
+        }
+        let _ = fs::remove_file(&temp);
+
+        // Last resort: keep using the file where it is.
+        Ok(Adopted {
+            path: src.to_path_buf(),
+            notice: Some(
+                "Jerry couldn't move that file into its own storage, so it will keep using \
+                 it where it is — please don't delete it."
+                    .to_string(),
+            ),
+        })
+    }
 }
 
 /// Check that a path points to a readable GGUF model file.
@@ -428,6 +572,167 @@ mod tests {
     }
 
     #[test]
+    fn model_paths_set_and_get_follow_the_catalog() {
+        let mut paths = ModelPaths::default();
+        assert!(paths.set("lfm3vl", "/m/a.gguf".to_string()));
+        assert_eq!(paths.get("lfm3vl"), Some("/m/a.gguf"));
+        assert!(!paths.set("gemma_mtp", "/m/x.gguf".to_string()));
+        assert!(paths.get("gemma_mtp").is_none());
+        assert!(is_catalog_key("lunaris"));
+        assert!(!is_catalog_key("../../etc/passwd"));
+        assert!(is_download_key("gemma_mtp"));
+        assert!(!is_download_key("../../../tmp/evil"));
+    }
+
+    /// A believable little model file (GGUF magic + padding).
+    fn fake_gguf(path: &Path) {
+        let mut bytes = b"GGUF\x03\x00\x00\x00".to_vec();
+        bytes.extend_from_slice(&[7u8; 64]);
+        fs::write(path, bytes).expect("write gguf");
+    }
+
+    /// A scratch folder outside Jerry's data dir, standing in for Downloads.
+    fn outside_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jerry-adopt-{tag}-{}", now_ms()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("source dir");
+        dir
+    }
+
+    #[test]
+    fn adopt_moves_a_picked_file_into_the_model_folder() {
+        let store = temp_store("adopt");
+        let src_dir = outside_dir("move");
+        let src = src_dir.join("LFM3-VL-2B-Q4_K_M.gguf");
+        fake_gguf(&src);
+
+        let adopted = store.adopt_model_file(&src, "lfm3vl").expect("adopt");
+        assert!(adopted.notice.is_none());
+        assert_eq!(adopted.path, store.data_dir.join("models").join("lfm3vl.gguf"));
+        assert!(adopted.path.exists());
+        assert!(!src.exists(), "the original must be gone from its old home");
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+        let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn adopt_rejects_a_non_model_file_before_touching_it() {
+        let store = temp_store("adopt-bad");
+        let src_dir = outside_dir("bad");
+        let src = src_dir.join("notes.txt");
+        fs::write(&src, b"definitely not a model").expect("write");
+
+        let error = store.adopt_model_file(&src, "gemma").expect_err("must reject");
+        assert!(error.contains("model"), "plain-language error, got: {error}");
+        assert!(src.exists(), "nothing may be touched before validation");
+        assert!(!store.data_dir.join("models").join("gemma.gguf").exists());
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+        let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn adopt_leaves_a_file_that_already_lives_in_storage_alone() {
+        let store = temp_store("adopt-same");
+        let dir = store.models_dir().expect("models dir");
+        let stored = dir.join("gemma.gguf");
+        fake_gguf(&stored);
+
+        let adopted = store.adopt_model_file(&stored, "gemma").expect("adopt");
+        assert!(adopted.notice.is_none());
+        assert_eq!(adopted.path, stored);
+        assert!(stored.exists());
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_copies_when_the_file_sits_on_another_drive() {
+        use std::os::unix::fs::MetadataExt;
+
+        // /dev/shm is its own mount, so a rename from it to the temp dir
+        // fails with EXDEV and the copy fallback has to do the work.
+        let shm = std::path::Path::new("/dev/shm");
+        let temp = std::env::temp_dir();
+        if !shm.exists() {
+            return;
+        }
+        let temp_dev = fs::metadata(&temp).map(|m| m.dev()).unwrap_or(0);
+        let shm_dev = fs::metadata(shm).map(|m| m.dev()).unwrap_or(0);
+        if temp_dev == 0 || temp_dev == shm_dev {
+            return; // same drive: nothing to prove on this machine
+        }
+
+        let store = temp_store("adopt-cross");
+        let src = shm.join(format!("jerry-cross-{}.gguf", now_ms()));
+        fake_gguf(&src);
+
+        let adopted = store.adopt_model_file(&src, "lunaris").expect("adopt");
+        assert!(adopted.notice.is_none(), "a clean copy needs no warning");
+        assert!(adopted.path.starts_with(store.data_dir.join("models")));
+        assert!(adopted.path.exists());
+        assert!(fs::read(&adopted.path).expect("read").starts_with(b"GGUF"));
+        assert!(!src.exists());
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+        let _ = fs::remove_file(&src);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_keeps_the_original_when_storage_cannot_be_written() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Root ignores directory modes — nothing to prove there.
+        if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1) == 0 {
+            return;
+        }
+        let store = temp_store("adopt-ro");
+        let dir = store.models_dir().expect("models dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("readonly");
+
+        let src_dir = outside_dir("ro");
+        let src = src_dir.join("model.gguf");
+        fake_gguf(&src);
+
+        let adopted = store.adopt_model_file(&src, "gemma").expect("adopt");
+        assert_eq!(adopted.path, src, "the file must stay where it was");
+        let notice = adopted.notice.expect("a plain-language warning");
+        assert!(notice.contains("don't delete"), "got: {notice}");
+        assert!(src.exists());
+        assert!(!dir.join("gemma.gguf").exists());
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("restore");
+        let _ = fs::remove_dir_all(&store.data_dir);
+        let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn free_space_reports_bytes_for_the_model_folder() {
+        let store = temp_store("space");
+        let free = store.free_space().expect("space");
+        assert!(free > 0);
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn sweep_clears_only_partial_downloads() {
+        let store = temp_store("sweep");
+        let dir = store.models_dir().expect("models dir");
+        fs::write(dir.join("gemma.gguf.part"), b"half").expect("part");
+        fs::write(dir.join("gemma.gguf"), b"GGUFwhole").expect("whole");
+
+        store.sweep_partial_downloads();
+
+        assert!(!dir.join("gemma.gguf.part").exists());
+        assert!(dir.join("gemma.gguf").exists());
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
     fn conversations_are_saved_encrypted_and_loaded() {
         let store = temp_store("conv");
         let (master, _config) = store.create_config("1234").expect("config");
@@ -493,7 +798,7 @@ mod tests {
     #[test]
     fn delete_rejects_unknown_and_unsafe_ids() {
         let store = temp_store("delete-bad");
-        let (master, _config) = store.create_config("1234").expect("config");
+        let (_master, _config) = store.create_config("1234").expect("config");
         assert!(store.delete_conversation("no-such-id").is_err());
         for bad in ["", "../evil", "a/b", "x y"] {
             assert!(

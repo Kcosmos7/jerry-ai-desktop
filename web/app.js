@@ -15,23 +15,30 @@
     return Mock.invoke(command, args);
   };
 
-  /* Direct .gguf downloads where available; empty = friendly notice instead of a button action. */
-  const MODEL_DOWNLOAD_LINKS = {
-    // LFM3-VL-2B Q4_K_M — 1,099,627,104 B (~1.02 GiB), verified live.
-    lfm3vl:
-      "https://huggingface.co/lmstudio-community/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q4_K_M.gguf?download=true",
-    // Ministral-3-3B-Instruct-2512 Q5_K_M — ~2.3 GiB, verified live (HF CDN attachment redirect).
-    ministral:
-      "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q5_K_M.gguf",
-    // Gemma4-12B QAT Uncensored (HauhauCS Balanced) Q4_K_M — ~6.9 GiB, verified live.
-    gemma:
-      "https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/resolve/main/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
-    // L3-8B-Lunaris-v1-heretic Q5_K_S — ~5.2 GiB, verified live.
-    lunaris:
-      "https://huggingface.co/mradermacher/L3-8B-Lunaris-v1-heretic-GGUF/resolve/main/L3-8B-Lunaris-v1-heretic.Q5_K_S.gguf",
-    // Gemma4 MTP draft head for speculative decoding (~60% faster generation) — ~242 MB, verified live.
-    gemmaMtp:
-      "https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/resolve/main/mtp-gemma-4-12B-it.gguf",
+  /* Where each file lives and how big it is — every URL and byte count was
+   * verified live against the host before it went in. Keys match the
+   * backend's download keys; `gemma_mtp` is Gemma's optional speed-up extra. */
+  const MODEL_DOWNLOADS = {
+    lfm3vl: {
+      url: "https://huggingface.co/lmstudio-community/LFM3-VL-2B-GGUF/resolve/main/LFM3-VL-2B-Q4_K_M.gguf?download=true",
+      bytes: 1099627104,
+    },
+    gemma: {
+      url: "https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/resolve/main/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
+      bytes: 7381381760,
+    },
+    lunaris: {
+      url: "https://huggingface.co/mradermacher/L3-8B-Lunaris-v1-heretic-GGUF/resolve/main/L3-8B-Lunaris-v1-heretic.Q5_K_S.gguf",
+      bytes: 5599294816,
+    },
+    ministral: {
+      url: "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q5_K_M.gguf",
+      bytes: 2474178720,
+    },
+    gemma_mtp: {
+      url: "https://huggingface.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced/resolve/main/mtp-gemma-4-12B-it.gguf",
+      bytes: 253707328,
+    },
   };
 
   // Only LFM3-VL appears in the first-run wizard (flagged `wizard`); every
@@ -234,7 +241,9 @@
 
   function updateWizardNext() {
     const model = WIZARD[app.wizard.step];
-    const picked = !!app.wizard.models[model.key];
+    // Either the wizard's own pick, or a file/download that already landed
+    // in Jerry's storage (the config knows about those).
+    const picked = !!app.wizard.models[model.key] || modelIsConfigured(model);
     const btn = $("wizardNext");
     btn.disabled = model.required && !picked;
     btn.textContent =
@@ -259,24 +268,11 @@
 
     if (app.wizard.models[model.key]) showPicked(app.wizard.models[model.key]);
 
-    const openDownload = async (url) => {
-      if (!url) return toast("The download link will be added here soon.");
-      if (hasTauri) {
-        try {
-          await invoke("open_external_link", { url });
-        } catch (error) {
-          toast(
-            typeof error === "string" ? error : "Jerry couldn't open that link."
-          );
-        }
-      } else window.open(url, "_blank");
-    };
-
     const link = $("downloadLink");
     link.hidden = false;
     link.onclick = (event) => {
       event.preventDefault();
-      openDownload(MODEL_DOWNLOAD_LINKS[model.key]);
+      openDownloadPopup(model.key);
     };
 
     updateWizardNext();
@@ -329,6 +325,7 @@
         app.wizard.models[model.key] = picked.path;
         showPicked(picked.path);
         updateWizardNext();
+        if (picked.notice) toast(picked.notice);
       }
     } catch (error) {
       showWizardError(
@@ -785,18 +782,34 @@
       app.selectedModel = model.key;
       localStorage.setItem("jerry.model", app.selectedModel);
       updateModelChip();
-      toast(`${model.label} is ready to use.`);
+      // Choosing a file from the wizard counts as the wizard's pick too.
+      if (!$("wizard").hidden) {
+        const step = WIZARD[app.wizard.step];
+        if (step && step.key === model.key) {
+          app.wizard.models[model.key] = picked.path;
+          showPicked(picked.path);
+          updateWizardNext();
+        }
+      }
+      // A kept-in-place file gets the warning instead of the cheer.
+      toast(picked.notice || `${model.label} is ready to use.`);
     } catch (error) {
       toast(typeof error === "string" ? error : "Jerry couldn't use that file.");
     }
   }
+
+  // The closing animation runs on a timer; if the popover is reopened while
+  // it's still pending, the stale timer must not hide the fresh popover.
+  let closeTimer = null;
 
   function closePopover() {
     const popover = $("popover");
     if (popover.hidden) return;
     $("modelChip").setAttribute("aria-expanded", "false");
     popover.classList.add("closing");
-    setTimeout(() => {
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(() => {
+      closeTimer = null;
       popover.hidden = true;
       popover.classList.remove("closing");
     }, 150);
@@ -821,6 +834,9 @@
     if (expanded) {
       closePopover();
     } else {
+      // Cancel any pending close — this popover is staying open.
+      clearTimeout(closeTimer);
+      closeTimer = null;
       $("toast").hidden = true;
       chip.setAttribute("aria-expanded", "true");
       popover.hidden = false;
@@ -842,6 +858,197 @@
     }
   }
 
+  /* ---------------- model downloads ---------------- */
+
+  // The popup's current job: which file, how big, how much room is left.
+  let download = null; // { key, name, url, bytes, free, canceled }
+
+  function formatBytes(bytes) {
+    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+    if (bytes >= 1e6) return `${Math.round(bytes / 1e6)} MB`;
+    if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
+    return `${bytes} bytes`;
+  }
+
+  async function openDownload(url) {
+    if (!url) return toast("The download link will be added here soon.");
+    if (hasTauri) {
+      try {
+        await invoke("open_external_link", { url });
+      } catch (error) {
+        toast(
+          typeof error === "string" ? error : "Jerry couldn't open that link."
+        );
+      }
+    } else window.open(url, "_blank");
+  }
+
+  /** Open the "Ready to download?" popup for a model key (or `gemma_mtp`). */
+  async function openDownloadPopup(key) {
+    const entry = MODEL_DOWNLOADS[key];
+    if (!entry) return toast("The download link will be added here soon.");
+    closePopover();
+
+    const model = MODELS.find((m) => m.key === key);
+    download = {
+      key,
+      name: model ? model.label : "Gemma MTP speed-up file",
+      url: entry.url,
+      bytes: entry.bytes,
+      free: null,
+      canceled: false,
+    };
+
+    try {
+      download.free = await invoke("get_free_space");
+    } catch (error) {
+      // Still usable without the number — the file size alone is honest.
+      download.free = null;
+    }
+
+    showDownloadConfirm();
+    $("dlOverlay").hidden = false;
+    $("dlStart").focus();
+  }
+
+  function showDownloadConfirm() {
+    $("dlTitle").textContent = "Ready to download?";
+    $("dlModelName").textContent = download.name;
+    const facts = [formatBytes(download.bytes)];
+    if (download.free !== null) {
+      facts.push(`${formatBytes(download.free)} free on this computer`);
+    }
+    $("dlFacts").textContent = facts.join(" · ");
+
+    const short = download.free !== null && download.free < download.bytes;
+    $("dlWarn").hidden = !short;
+    if (short) {
+      $("dlWarn").textContent =
+        `You'll need ${formatBytes(download.bytes)} free, but only ` +
+        `${formatBytes(download.free)} is free. Free up some space and try again.`;
+    }
+
+    $("dlActions").hidden = false;
+    $("dlProgressView").hidden = true;
+    $("dlClose").hidden = false;
+    $("dlStart").disabled = short;
+    // The speed-up extra belongs to Gemma's popup only; picking a file makes
+    // sense for the four catalog models, not for the extra.
+    $("dlMtp").hidden = download.key !== "gemma";
+    $("dlPick").hidden = download.key === "gemma_mtp";
+    $("dlBrowser").hidden = false;
+  }
+
+  function renderDownloadProgress(received, total) {
+    const pct =
+      total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+    $("dlBarFill").style.width = `${pct}%`;
+    $("dlStatus").textContent =
+      total > 0
+        ? `${pct}% — ${formatBytes(received)} of ${formatBytes(total)}`
+        : `${formatBytes(received)} so far`;
+  }
+
+  async function startDownload() {
+    if (!download) return;
+    $("dlActions").hidden = true;
+    $("dlWarn").hidden = true;
+    $("dlProgressView").hidden = false;
+    $("dlClose").hidden = true;
+    $("dlCancel").disabled = false;
+    $("dlTitle").textContent = "Downloading…";
+    renderDownloadProgress(0, download.bytes);
+    download.canceled = false;
+
+    try {
+      let outcome;
+      if (hasTauri) {
+        const channel = new window.__TAURI__.core.Channel();
+        channel.onmessage = (progress) =>
+          renderDownloadProgress(progress.received, progress.total);
+        outcome = await invoke("download_model", {
+          model: download.key,
+          url: download.url,
+          channel,
+        });
+      } else {
+        outcome = await simulateDownload();
+        if (outcome.status === "completed") {
+          // Preview only: the real backend records the finished file itself,
+          // so tell the mock the same thing before the popup closes.
+          outcome = await invoke("download_model", {
+            model: download.key,
+            url: download.url,
+          });
+        }
+      }
+
+      if (outcome.status === "completed") finishDownload(outcome.path);
+      else closeDownloadPopup(); // canceled — nothing to report
+    } catch (error) {
+      toast(
+        typeof error === "string"
+          ? error
+          : "The download didn't finish — please try again."
+      );
+      showDownloadConfirm();
+    }
+  }
+
+  /** Browser preview: walks the same progress bar with page-side timers. */
+  function simulateDownload() {
+    return new Promise((resolve) => {
+      const total = download.bytes;
+      const ticks = 10;
+      let step = 0;
+      const advance = () => {
+        if (!download || download.canceled) {
+          return resolve({ status: "canceled" });
+        }
+        step += 1;
+        renderDownloadProgress(Math.round((total * step) / ticks), total);
+        if (step >= ticks) {
+          return resolve({
+            status: "completed",
+            path: `/home/you/.local/share/com.jerryai.jerry/models/${download.key}.gguf`,
+          });
+        }
+        setTimeout(advance, 130);
+      };
+      setTimeout(advance, 130);
+    });
+  }
+
+  function finishDownload(path) {
+    const { key, name } = download;
+    closeDownloadPopup();
+    if (key === "gemma_mtp") {
+      toast("The extra file was saved to Jerry's storage.");
+      return;
+    }
+    if (!app.snapshot) app.snapshot = { models: {} };
+    if (!app.snapshot.models) app.snapshot.models = {};
+    app.snapshot.models[key] = path;
+    app.selectedModel = key;
+    localStorage.setItem("jerry.model", key);
+    updateModelChip();
+    // A download straight from the wizard counts as the wizard's pick.
+    if (!$("wizard").hidden) {
+      const model = WIZARD[app.wizard.step];
+      if (model && model.key === key) {
+        app.wizard.models[key] = path;
+        showPicked(path);
+        updateWizardNext();
+      }
+    }
+    toast(`${name} is ready to use.`);
+  }
+
+  function closeDownloadPopup() {
+    $("dlOverlay").hidden = true;
+    download = null;
+  }
+
   /* ---------------- wiring ---------------- */
 
   function wireEvents() {
@@ -850,6 +1057,38 @@
     $("chooseFileBtn").addEventListener("click", chooseModelFile);
     $("wizardNext").addEventListener("click", advanceWizard);
     $("skipBtn").addEventListener("click", advanceWizard);
+
+    $("dlStart").addEventListener("click", startDownload);
+    $("dlCancel").addEventListener("click", async () => {
+      $("dlCancel").disabled = true;
+      if (download) download.canceled = true; // stops the browser preview
+      if (hasTauri) {
+        try {
+          await invoke("cancel_download");
+        } catch (error) {
+          // The running download resolves on its own either way.
+        }
+      }
+    });
+    $("dlClose").addEventListener("click", closeDownloadPopup);
+    $("dlPick").addEventListener("click", () => {
+      const key = download && download.key;
+      closeDownloadPopup();
+      const model = MODELS.find((m) => m.key === key);
+      if (model) addModel(model);
+    });
+    $("dlMtp").addEventListener("click", () => openDownloadPopup("gemma_mtp"));
+    $("dlBrowser").addEventListener("click", (event) => {
+      event.preventDefault();
+      if (download) openDownload(download.url);
+    });
+    $("dlOverlay").addEventListener("click", (event) => {
+      // Only dismiss from the confirm view — a stray click must never
+      // interrupt a download that's running.
+      if (event.target === $("dlOverlay") && $("dlProgressView").hidden) {
+        closeDownloadPopup();
+      }
+    });
 
     $("newChatBtn").addEventListener("click", createConversation);
     $("composer").addEventListener("submit", handleSend);
@@ -887,7 +1126,7 @@
       const model = MODELS.find((m) => m.key === key);
       if (!model) return;
       if (!modelIsConfigured(model)) {
-        addModel(model);
+        openDownloadPopup(model.key);
         return;
       }
       app.selectedModel = key;
@@ -914,6 +1153,13 @@
       }
       if (document.body.classList.contains("locked")) return;
       if ($("wizard").hidden === false) return;
+      if (event.key === "Escape") {
+        // Esc backs out of the download popup — but never mid-download.
+        if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
+          closeDownloadPopup();
+        }
+        return;
+      }
       if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
         createConversation();
@@ -1028,6 +1274,21 @@
               throw "That passcode doesn't look right. Please try again.";
             }
             return snapshot();
+          case "get_free_space":
+            // Plenty of room in the preview, so the happy path is the default.
+            return 47_000_000_000;
+          case "download_model": {
+            // The real backend saves the finished file and points the config
+            // at it while downloading; the preview records the same thing so
+            // a reload still knows the model is there.
+            const path = `/home/you/.local/share/com.jerryai.jerry/models/${args.model}.gguf`;
+            if (args.model !== "gemma_mtp") {
+              config = config || { models: {} };
+              config.models[args.model] = path;
+              persist();
+            }
+            return { status: "completed", path };
+          }
           case "pick_model_file":
             await sleep(240);
             config = config || { models: {} };

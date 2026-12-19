@@ -1,8 +1,10 @@
 mod crypto;
+mod download;
 mod inference;
 mod llama;
 mod store;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -10,6 +12,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use download::{DownloadError, DownloadOutcome, DownloadProgress};
 use store::{Conversation, ConversationSummary, ModelPaths, Store};
 
 pub struct AppState {
@@ -21,6 +24,10 @@ pub struct AppState {
     engine: tokio::sync::Mutex<Option<inference::Engine>>,
     /// Serializes engine downloads so the wizard and a chat can't race.
     ensure_lock: tokio::sync::Mutex<()>,
+    /// True while a model download runs — one at a time.
+    download_active: AtomicBool,
+    /// Flipped by `cancel_download` to abort the running download.
+    download_cancel: AtomicBool,
 }
 
 impl AppState {
@@ -65,6 +72,8 @@ pub struct AppSnapshot {
 pub struct PickedModel {
     name: String,
     path: String,
+    /// Plain-language warning when the file had to stay where it was.
+    notice: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -136,6 +145,9 @@ async fn pick_model_file(
     state: State<'_, AppState>,
 ) -> Result<Option<PickedModel>, String> {
     state.unlocked_key()?;
+    if !store::is_catalog_key(&model) {
+        return Err("That model isn't part of Jerry's catalog.".to_string());
+    }
 
     // The native file dialog must not block the main thread, so run the
     // blocking picker on a worker thread and await it.
@@ -157,27 +169,30 @@ async fn pick_model_file(
     let path = file
         .into_path()
         .map_err(|error| format!("Jerry couldn't read that file: {error}"))?;
-    store::validate_gguf_path(&path)?;
+    let original_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string());
 
-    let path_string = path.to_string_lossy().to_string();
+    // Take ownership: move the file into Jerry's storage so it can't be
+    // deleted from Downloads by accident. A cross-drive copy can take a
+    // while, so this runs off the runtime too.
+    let data_dir = state.store.data_dir.clone();
+    let key = model.clone();
+    let adopted = tauri::async_runtime::spawn_blocking(move || {
+        Store { data_dir }.adopt_model_file(&path, &key)
+    })
+    .await
+    .map_err(|error| format!("Jerry couldn't take ownership of that file: {error}"))??;
+
+    let path_string = adopted.path.to_string_lossy().to_string();
     let mut config = state.store.read_config()?;
-    match model.as_str() {
-        "lfm3vl" => config.models.lfm3vl = Some(path_string.clone()),
-        "ministral" => config.models.ministral = Some(path_string.clone()),
-        "gemma" => config.models.gemma = Some(path_string.clone()),
-        "lunaris" => config.models.lunaris = Some(path_string.clone()),
-        _ => return Err("That model isn't part of Jerry's catalog.".to_string()),
-    }
+    config.models.set(&model, path_string.clone());
     state.store.save_config(&config)?;
 
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| path_string.clone());
-
     Ok(Some(PickedModel {
-        name,
+        name: original_name.unwrap_or_else(|| path_string.clone()),
         path: path_string,
+        notice: adopted.notice,
     }))
 }
 
@@ -245,16 +260,13 @@ async fn chat_reply_inner(
 ) -> Result<Conversation, String> {
     let key = state.unlocked_key()?;
     let config = state.store.read_config()?;
-    let model_path = match model.as_str() {
-        "lfm3vl" => config.models.lfm3vl.clone(),
-        "ministral" => config.models.ministral.clone(),
-        "gemma" => config.models.gemma.clone(),
-        "lunaris" => config.models.lunaris.clone(),
-        _ => None,
-    }
-    .ok_or_else(|| {
-        "That model isn't set up yet — pick a model file from the model menu first.".to_string()
-    })?;
+    let model_path = config
+        .models
+        .get(&model)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            "That model isn't set up yet — pick a model file from the model menu first.".to_string()
+        })?;
 
     // Hold the engine lock for the whole reply: chats serialize, and a
     // model switch can't kill the server mid-stream.
@@ -317,6 +329,119 @@ fn engine_ready(state: State<'_, AppState>) -> bool {
     state.llama_ready()
 }
 
+/// Bytes still free on the drive that holds Jerry's model folder — shown in
+/// the download popup before anything is downloaded.
+#[tauri::command]
+fn get_free_space(state: State<'_, AppState>) -> Result<u64, String> {
+    state.unlocked_key()?;
+    state.store.free_space()
+}
+
+/// Tell the running download to stop; it cleans up its partial file.
+#[tauri::command]
+fn cancel_download(state: State<'_, AppState>) {
+    state.download_cancel.store(true, Ordering::Relaxed);
+}
+
+/// Human-readable byte counts for plain-language messages.
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{} MB", (bytes as f64 / 1_000_000.0).round() as u64)
+    } else if bytes >= 1_000 {
+        format!("{} KB", (bytes as f64 / 1_000.0).round() as u64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Download `url` into Jerry's model folder as `<model>.gguf`, streaming
+/// progress through `channel` — and, for catalog models, pointing the config
+/// at the finished file so it's ready to use the moment it lands.
+#[tauri::command]
+async fn download_model(
+    model: String,
+    url: String,
+    channel: tauri::ipc::Channel<DownloadProgress>,
+    state: State<'_, AppState>,
+) -> Result<DownloadOutcome, String> {
+    state.unlocked_key()?;
+    if !store::is_download_key(&model) {
+        return Err("That model isn't part of Jerry's catalog.".to_string());
+    }
+    if !is_safe_external_url(&url) {
+        return Err("That link can't be opened.".to_string());
+    }
+    if state.download_active.swap(true, Ordering::SeqCst) {
+        return Err(
+            "Jerry is already downloading something — please wait for it to finish.".to_string(),
+        );
+    }
+    let result = run_download(model, url, channel, &state).await;
+    state.download_active.store(false, Ordering::SeqCst);
+    result
+}
+
+async fn run_download(
+    model: String,
+    url: String,
+    channel: tauri::ipc::Channel<DownloadProgress>,
+    state: &State<'_, AppState>,
+) -> Result<DownloadOutcome, String> {
+    state.download_cancel.store(false, Ordering::SeqCst);
+    let dest = state.store.model_file_path(&model)?;
+
+    let response = reqwest::Client::new()
+        .get(&url)
+        .send()
+        .await
+        .map_err(|_| DownloadError::Network.user_message())?;
+
+    // Refuse before a single byte is written if the drive can't hold it.
+    if let Some(total) = response.content_length() {
+        let free = state.store.free_space()?;
+        if total > free {
+            return Err(format!(
+                "This download needs {}, but only {} is free. Free up some space and try again.",
+                format_bytes(total),
+                format_bytes(free)
+            ));
+        }
+    }
+
+    let cancel = &state.download_cancel;
+    let mut last_sent: Option<std::time::Instant> = None;
+    let outcome = download::save_response_to(response, &dest, cancel, |received, total| {
+        // Keep the webview responsive: at most one progress message per 120ms.
+        let now = std::time::Instant::now();
+        let due = last_sent
+            .map(|sent| now.duration_since(sent) >= std::time::Duration::from_millis(120))
+            .unwrap_or(true);
+        if due {
+            last_sent = Some(now);
+            let _ = channel.send(DownloadProgress { received, total });
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(_) => {
+            // Catalog models become selectable the moment the file lands.
+            if model != "gemma_mtp" {
+                let mut config = state.store.read_config()?;
+                config.models.set(&model, dest.to_string_lossy().to_string());
+                state.store.save_config(&config)?;
+            }
+            Ok(DownloadOutcome::Completed {
+                path: dest.to_string_lossy().to_string(),
+            })
+        }
+        Err(DownloadError::Canceled) => Ok(DownloadOutcome::Canceled),
+        Err(error) => Err(error.user_message()),
+    }
+}
+
 #[tauri::command]
 fn debug_info(state: State<'_, AppState>) -> Result<DebugInfo, String> {
     let config = state.store.read_config().ok();
@@ -377,6 +502,8 @@ pub fn run() {
                 master: Mutex::new(None),
                 engine: tokio::sync::Mutex::new(None),
                 ensure_lock: tokio::sync::Mutex::new(()),
+                download_active: AtomicBool::new(false),
+                download_cancel: AtomicBool::new(false),
             });
             Ok(())
         })
@@ -394,6 +521,9 @@ pub fn run() {
             chat_reply,
             chat_reply_quiet,
             engine_ready,
+            get_free_space,
+            download_model,
+            cancel_download,
             debug_info,
             open_external_link,
         ])
@@ -416,5 +546,13 @@ mod tests {
         assert!(!is_safe_external_url(""));
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(!is_safe_external_url("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn byte_counts_read_in_plain_language() {
+        assert_eq!(format_bytes(1_099_627_104), "1.1 GB");
+        assert_eq!(format_bytes(253_707_328), "254 MB");
+        assert_eq!(format_bytes(1_400), "1 KB");
+        assert_eq!(format_bytes(42), "42 bytes");
     }
 }

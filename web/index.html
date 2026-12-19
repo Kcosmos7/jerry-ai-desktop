@@ -108,7 +108,7 @@
     <div class="meta-row">
       <button id="modelChip" aria-haspopup="menu" aria-expanded="false">
         <span id="chipDot" class="chip-dot"></span>
-        <span id="modelName">Ministral 3 3B</span>
+        <span id="modelName">LFM3-VL 2B Q4</span>
         <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1.2 5 4.8l4-3.6"/></svg>
       </button>
 
@@ -122,6 +122,31 @@
     </div>
   </footer>
 </main>
+
+<!-- Model download popup -->
+<div id="dlOverlay" class="overlay dl-overlay" hidden>
+  <div class="dl-card" role="dialog" aria-modal="true" aria-labelledby="dlTitle">
+    <h2 id="dlTitle" class="dl-title">Ready to download?</h2>
+    <p id="dlModelName" class="dl-model"></p>
+    <p id="dlFacts" class="dl-facts"></p>
+    <div id="dlWarn" class="dl-warn" role="alert" hidden></div>
+
+    <div id="dlActions">
+      <button id="dlStart" class="btn-primary" type="button">Download</button>
+      <button id="dlPick" class="btn-ghost" type="button">I already have the file — choose it…</button>
+      <button id="dlMtp" class="btn-ghost" type="button" hidden>Want faster replies? Download this optional extra file too!</button>
+      <a id="dlBrowser" class="download-link" href="#" role="button">or open in browser</a>
+    </div>
+
+    <div id="dlProgressView" hidden>
+      <div class="dl-bar"><div id="dlBarFill" class="dl-bar-fill"></div></div>
+      <p id="dlStatus" class="dl-status" role="status"></p>
+      <button id="dlCancel" class="btn-ghost" type="button">Cancel</button>
+    </div>
+
+    <button id="dlClose" class="dl-x" type="button" aria-label="Close">&times;</button>
+  </div>
+</div>
 
 <!-- Model picker popover -->
 <div id="popover" role="menu" aria-label="Choose a model" hidden>
