@@ -12,7 +12,8 @@ A local AI chat client for non-computer-savvy users. Runs entirely on-device: no
   - Gemma 12B QAT Q4 (general)
   - Lunaris 8B (uncensored / creative storytelling)
   - Ministral 3 3B (reasoning; demoted to 4th when LFM3-VL took the required slot)
-- Users supply their own `.gguf` files; Jerry validates the `GGUF` header and stores only the path. LFM3-VL is required; Gemma, Lunaris and Ministral can be skipped and added later from the model menu. Vision input (LFM3's `mmproj` projector) is **not** in scope — the catalog is text-only.
+- Model files live in Jerry's own storage — `~/.local/share/com.jerryai.jerry/models/`. Jerry validates the `GGUF` header, then **moves** every file the user points it at into that folder (copy fallback when a move isn't possible — different disk/permissions; recording the original path only as a last resort, with a plain-language notice) so nothing important is left in Downloads to delete by accident. LFM3-VL is required; Gemma, Lunaris and Ministral are added later from the model menu. Vision input (LFM3's `mmproj` projector) is **not** in scope — the catalog is text-only.
+- Getting a model: the **in-app download is primary** — a confirmation popup shows the model's file size and the storage the user has free, then downloads into the models folder with plain-language progress and a cancel button (space is checked before starting). A smaller "or open in browser" link stays underneath as the fallback. Gemma's popup carries a second optional action for the 242 MB MTP speed-up file. The first-run wizard is a **single LFM3 step** (pick a file or download it); every other model is added from the model menu.
 - `llama-server` itself is auto-downloaded from official llama.cpp GitHub releases (CPU builds, Metal on macOS) into the app data dir.
 - Frontend: plain static `web/` (HTML + CSS + JS, no bundler), loaded via `frontendDist: "../web"` and `withGlobalTauri: true`.
 - Encryption: at-rest conversations use the "Triple Weave" cipher (`src-tauri/src/crypto.rs`). The key is derived from the user passcode with PBKDF2 and only ever lives in memory; nothing usable is written to disk.
@@ -30,11 +31,7 @@ A local AI chat client for non-computer-savvy users. Runs entirely on-device: no
 - `src-tauri/src/inference.rs` — llama-server spawn, health gate, SSE token streaming + tests.
 - `web/index.html`, `web/app.js`, `web/styles.css` — the whole UI. `app.js` includes a browser mock backend so the flow can be previewed without Tauri.
 - `LICENSE` (AGPL-3.0), `.github/workflows/release.yml` (tag → draft GitHub release), `AGENTS.md` (this file) + `backendplanandarchitecture.md` are the public docs; `endgoal.md` and `nextSteps.md` are private and gitignored.
-- App data dir (Linux): `~/.local/share/com.jerryai.jerry/` — `config.json`, `conversations/*.jr`, `llama/`.
-
-## Undecided — ask before choosing
-- Where model weights live on disk (Jerry points at user files; no managed weights folder yet).
-- How `llama-server` should be launched per model (ports, context size, prompt format) — decided Dec 2026 (free loopback port, ctx 4096, GGUF chat templates, per-model sampling); see the backend strategy note above.
+- App data dir (Linux): `~/.local/share/com.jerryai.jerry/` — `config.json`, `conversations/*.jr`, `llama/`, `models/` (every adopted or downloaded `.gguf`).
 
 ## Quality bar (always applies)
 - Every change ships polished, tested, and well thought out — no throwaway hack commits. New logic gets tests (Rust unit tests for backend logic; UI changes need documented manual verification steps).
