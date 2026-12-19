@@ -28,6 +28,7 @@
     "active": true,
     "targets": "all",
     "publisher": "Kcosmos7",
+    "homepage": "https://github.com/Kcosmos7/jerry-ai-desktop",
     "copyright": "© 2026 Kcosmos7",
     "license": "AGPL-3.0-only",
     "licenseFile": "../LICENSE",
@@ -43,6 +44,9 @@
       "pacman": {
         "pkgname": "jerry-ai-desktop-bin",
         "maintainer": "Kcosmos7 <Singhparvaan@gmail.com>",
+        "source": [
+          "https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v${pkgver}/Jerry_${pkgver}_x86_64.tar.gz"
+        ],
         "depends": [
           "cairo",
           "desktop-file-utils",
@@ -50,7 +54,7 @@
           "glib2",
           "hicolor-icon-theme",
           "librsvg",
-          "libsoup",
+          "libsoup3",
           "pango",
           "xdg-utils"
         ]

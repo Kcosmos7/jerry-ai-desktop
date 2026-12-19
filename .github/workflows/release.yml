@@ -19,10 +19,13 @@ jobs:
             args: '--target aarch64-apple-darwin --bundles dmg'
           - platform: 'macos-latest' # Intel Macs
             args: '--target x86_64-apple-darwin --bundles dmg'
+          # Linux: deb + AppImage only. The AUR pacman bundle is built and
+          # uploaded locally (see AGENTS.md "Releasing") so its PKGBUILD
+          # sha512sums always match the tarball that is actually published.
           - platform: 'ubuntu-22.04'
-            args: '--bundles deb,appimage,pacman'
+            args: '--bundles deb,appimage'
           - platform: 'ubuntu-22.04-arm' # only in public repos
-            args: '--bundles deb,appimage,pacman'
+            args: '--bundles deb,appimage'
           - platform: 'windows-latest'
             args: '--bundles nsis,msi'
 

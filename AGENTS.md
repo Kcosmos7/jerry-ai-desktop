@@ -22,7 +22,9 @@ A local AI chat client for non-computer-savvy users. Runs entirely on-device: no
 - `src-tauri/src/store.rs` — config, KDF, encrypted conversation files, GGUF validation.
 - `src-tauri/src/crypto.rs` — Triple Weave implementation + tests.
 - `src-tauri/src/llama.rs` — engine locate/download/extract + tests.
+- `src-tauri/src/inference.rs` — llama-server spawn, health gate, SSE token streaming + tests.
 - `web/index.html`, `web/app.js`, `web/styles.css` — the whole UI. `app.js` includes a browser mock backend so the flow can be previewed without Tauri.
+- `LICENSE` (AGPL-3.0), `.github/workflows/release.yml` (tag → draft GitHub release), `AGENTS.md` (this file) + `backendplanandarchitecture.md` are the public docs; `endgoal.md` and `nextSteps.md` are private and gitignored.
 - App data dir (Linux): `~/.local/share/com.jerryai.jerry/` — `config.json`, `conversations/*.jr`, `llama/`.
 
 ## Undecided — ask before choosing
@@ -53,7 +55,30 @@ Preview the UI in a browser (uses the built-in mock backend, no Tauri needed):
 python3 -m http.server 8123 -d web   # then open http://localhost:8123
 ```
 
+Packaging (the `tauri` CLI comes from npm, not cargo):
+
+```sh
+export PATH="$HOME/.cargo/bin:$(npm prefix -g)/bin:$PATH"
+npm install -g @tauri-apps/cli        # one-time install (tauri-cli 2.13.1)
+cd src-tauri && tauri build -b pacman # release build → target/release/bundle/pacman/{PKGBUILD,.SRCINFO,Jerry_<ver>_x86_64.tar.gz}
+```
+
+`tauri build -b pacman` regenerates `PKGBUILD`/`.SRCINFO` from `tauri.conf.json` on every run (pkgname `jerry-ai-desktop-bin`, source URL + homepage included). To prove a generated PKGBUILD actually packages, copy it next to its tarball in a scratch dir and run `makepkg` — verified: produces `jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst` containing `usr/bin/jerry`, the `.desktop` file, hicolor icons and the AGPL LICENSE. All 11 `depends` were checked against the live Arch repos (note: the package is `libsoup3`, **not** `libsoup` — Tauri's doc template gets this wrong).
+
 Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → 3-step model wizard → finish → encrypted message send → model menu. The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
+
+## Releasing (AUR)
+
+Package name: `jerry-ai-desktop-bin` (`jerry` and `jerry-git` are taken on the AUR; `jerry-ai*` was free). Bundling is enabled in `tauri.conf.json`; license AGPL-3.0-only with `LICENSE` installed to `/usr/share/licenses/`.
+
+Verified so far: git init + commits; `tauri build -b pacman` (bundle + PKGBUILD + .SRCINFO, 6.10 MiB tarball); `makepkg` builds the package; the packaged binary launches. **Not yet verified (needs a real GitHub repo + AUR account): pushing to GitHub, the tag → draft-release workflow, `gh release upload`, and the AUR push itself.**
+
+Per-release ritual (the upload step is the unverified one):
+1. Bump `version` in `src-tauri/tauri.conf.json` **and** `src-tauri/Cargo.toml` (they must match — `tauri-action` reads the conf), commit, tag `vX.Y.Z`, `git push --follow-tags` → CI builds deb/AppImage and opens a **draft** release.
+2. `cd src-tauri && tauri build -b pacman` — regenerates PKGBUILD with the new `pkgver` and a `sha512sums` that matches **this** local tarball (CI's tarball would have a different hash, which is why CI does not build the pacman bundle).
+3. `gh release upload vX.Y.Z src-tauri/target/release/bundle/pacman/*` then `gh release edit vX.Y.Z --draft=false` — **unverified**: `tauri-action` does not discover pacman artifacts (only deb/rpm/AppImage), and `gh release upload` against drafts has been buggy in the past (cli/cli#5252); confirm on the first release.
+4. Copy `PKGBUILD` + `.SRCINFO` from the release (or from step 2) into the AUR clone `ssh://aur@aur.archlinux.org/jerry-ai-desktop-bin.git`, `makepkg --printsrcinfo > .SRCINFO`, commit, push.
+5. Users update with their normal AUR helper (`yay -Syu`).
 
 ## Manual UI checks (run after UI changes)
 1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors.
