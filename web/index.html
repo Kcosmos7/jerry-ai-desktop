@@ -4,8 +4,24 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Jerry</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23c96442'/%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%237775B8'/%3E%3C/svg%3E" />
+  <!-- Order matters: fonts first, tokens before styles (styles.css only
+       references var() values defined in tokens.css). -->
+  <link rel="stylesheet" href="fonts.css" />
+  <link rel="stylesheet" href="tokens.css" />
   <link rel="stylesheet" href="styles.css" />
+  <script>
+    /* Apply the stored theme before first paint so there is no light/dark
+       flash. Must set data-theme on <html> — tokens.css legacy aliases
+       resolve through var() on the element that carries the attribute. */
+    (function () {
+      var mode = "system";
+      try { mode = localStorage.getItem("jerry.theme") || "system"; } catch (e) { /* private mode */ }
+      var dark = mode === "dark" ||
+        (mode !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
 </head>
 <body class="locked stats-on">
 

@@ -15,6 +15,54 @@
     return Mock.invoke(command, args);
   };
 
+  /* ============================================================
+     Theme — light / dark / system (Soft Spectrum, Screen I).
+     The stored preference lives in localStorage ("jerry.theme");
+     index.html applies it before first paint to avoid a flash,
+     and this module keeps it in sync afterwards. data-theme must
+     sit on <html> so tokens.css resolves correctly.
+     ============================================================ */
+  const THEME_KEY = "jerry.theme";
+  const themeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+  const storedTheme = () => {
+    try {
+      const value = localStorage.getItem(THEME_KEY);
+      return value === "light" || value === "dark" ? value : "system";
+    } catch {
+      return "system";
+    }
+  };
+
+  const resolveTheme = (mode) =>
+    mode === "light" || mode === "dark"
+      ? mode
+      : themeQuery.matches ? "dark" : "light";
+
+  const applyTheme = (mode) => {
+    document.documentElement.dataset.theme = resolveTheme(mode);
+  };
+
+  // Follow the OS while the preference is "system".
+  themeQuery.addEventListener("change", () => {
+    if (storedTheme() === "system") applyTheme("system");
+  });
+
+  // Exposed for the settings screens (and Playwright checks).
+  window.JerryTheme = {
+    get: storedTheme,
+    set(mode) {
+      const value = mode === "light" || mode === "dark" ? mode : "system";
+      try {
+        localStorage.setItem(THEME_KEY, value);
+      } catch {
+        /* preview-only storage; ignore failures */
+      }
+      applyTheme(value);
+      return value;
+    },
+  };
+
   /* Where each file lives and how big it is — every URL and byte count was
    * verified live against the host before it went in. Keys match the
    * backend's download keys; `gemma_mtp` is Gemma's optional speed-up extra. */

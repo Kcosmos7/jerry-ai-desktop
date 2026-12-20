@@ -1,0 +1,157 @@
+/* ============================================================
+   Jerry — Soft Spectrum design tokens.
+   Spec: designsystem.md (Appendix B is the contract).
+
+   EVERY color, font, spacing, radius and timing constant lives
+   in this file. styles.css (and every other stylesheet) must
+   reference these via var() only — no raw hex, no font stacks.
+
+   Light values live in :root; dark overrides in [data-theme="dark"].
+   IMPORTANT: data-theme must be set on <html> (documentElement),
+   because the legacy aliases below resolve through var() on the
+   same element that carries the theme attribute.
+   ============================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* --- surfaces & text (light) --- */
+  --bg: #F7F6F2;            /* main application background   */
+  --sidebar: #F0EFEA;       /* navigation surface            */
+  --surface: #FFFFFF;       /* inputs, dialogs, elevated     */
+  --surface-2: #ECEAE4;     /* secondary controls            */
+  --text: #292824;          /* main typography               */
+  --text-2: #77756F;        /* supporting text               */
+  --text-muted: #A19E96;    /* metadata and hints            */
+  --border: #E6E3DC;        /* subtle separators             */
+  --accent: #7775B8;        /* primary interactive accent    */
+  --accent-hover: #66649F;  /* hover state                   */
+  --accent-soft: #EAE9F6;   /* selected/highlighted states   */
+  --success: #54846B;
+  --warning: #B17B43;
+  --error: #B65D5D;
+
+  /* Derived interaction washes — built from --text so they follow
+     any future text-color change automatically (color-mix is already
+     used elsewhere in styles.css, so the target WebKit supports it). */
+  --hover: color-mix(in srgb, var(--text) 5%, transparent);
+  --active: color-mix(in srgb, var(--text) 8%, transparent);
+
+  /* --- legacy aliases (pre-overhaul names still used in styles.css) --- */
+  --paper: var(--bg);
+  --ink: var(--text);
+  --muted: var(--text-2);
+  --faint: var(--text-muted);
+  --line: var(--border);
+
+  /* --- model identity dots (catalog colors, not part of the UI accent) --- */
+  --dot-gemma: #C46A2C;     /* honey   — everyday     */
+  --dot-ministral: #3F8CFF; /* blue    — reasoning    */
+  --dot-lunaris: #8B6FD0;   /* violet  — freeform     */
+  --dot-lfm3: #1F9E94;      /* teal    — fast reason  */
+
+  /* --- brand mark --- */
+  --mark-spark: #FFFFFF;    /* the four-point spark inside the mark */
+  --dev-panel-bg: #12100E;  /* developer panel (hidden surface)     */
+  --dev-panel-fg: #D8D2C8;
+
+  /* --- the flowing spectrum: wordmark + spectrum module ONLY,
+         never ordinary controls (designsystem.md §4) --- */
+  --spec-coral: #EF777D;
+  --spec-blue: #6D9FF5;
+  --spec-yellow: #EBCB70;
+  --spec-jade: #76B99A;
+  --spec-violet: #A39AE5;
+
+  /* --- typography --- */
+  --font-ui: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo,
+    Consolas, monospace;
+  --fs-h1: 25px;      /* main screen heading   */
+  --fs-h2: 17px;      /* section heading       */
+  --fs-body: 15px;    /* conversation text     */
+  --fs-ui: 13.5px;    /* general interface     */
+  --fs-label: 12px;   /* supporting labels     */
+  --fs-meta: 11px;    /* metadata              */
+  --fs-tech: 12px;    /* technical values (mono) */
+  --lh-reading: 1.7;  /* conversation line height */
+
+  /* --- geometry --- */
+  --sidebar-w: 245px;
+  --metrics-w: 250px;
+  --stats-w: var(--metrics-w);   /* legacy name */
+  --read-w: 740px;               /* assistant reading width */
+  --dialog-w: 560px;
+  --h-btn: 38px;                 /* standard button height  */
+  --h-btn-compact: 30px;         /* compact button height   */
+  --h-input: 40px;               /* standard input height   */
+  --r-dialog: 16px;
+  --r-composer: 18px;
+  --r-btn: 9px;
+  --r-sm: 7px;
+
+  /* 4px spacing scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-7: 28px;
+  --sp-8: 32px;
+
+  /* --- motion (designsystem.md §15: natural, never bouncy) --- */
+  --t-hover: 100ms;
+  --t-press: 90ms;
+  --t-menu: 140ms;
+  --t-dialog: 170ms;
+  --t-sidebar: 180ms;
+  --t-theme: 180ms;
+  --ease: cubic-bezier(.22, .9, .24, 1);
+  --ease-out: var(--ease);  /* legacy name */
+  --spring: var(--ease);    /* legacy name — deliberately de-bounced:
+                               the old overshoot curve conflicted with
+                               the "no bouncy easing" rule */
+
+  /* --- shadows (restrained) --- */
+  --shadow-card: 0 1px 2px rgba(41, 40, 36, .05),
+                 0 8px 24px rgba(41, 40, 36, .07);
+  --shadow-pop: 0 2px 6px rgba(41, 40, 36, .08),
+                0 12px 32px rgba(41, 40, 36, .14);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #191918;
+  --sidebar: #151514;
+  --surface: #222220;
+  --surface-2: #2A2926;
+  --text: #F1EFE9;
+  --text-2: #AAA79F;
+  --text-muted: #77756E;
+  --border: #363530;
+  --accent: #A5A1E5;
+  --accent-hover: #B8B4F0;
+  --accent-soft: #302F43;
+  --success: #83B89A;
+  --warning: #D7A66D;
+  --error: #E18A8A;
+
+  --hover: color-mix(in srgb, var(--text) 6%, transparent);
+  --active: color-mix(in srgb, var(--text) 9%, transparent);
+
+  --dot-gemma: #D98A4F;
+  --dot-ministral: #5EA0FF;
+  --dot-lunaris: #A492E2;
+  --dot-lfm3: #3FBDB1;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, .3),
+                 0 8px 24px rgba(0, 0, 0, .35);
+  --shadow-pop: 0 2px 6px rgba(0, 0, 0, .4),
+                0 12px 32px rgba(0, 0, 0, .5);
+
+  /* Legacy aliases (--paper/--ink/...) resolve through var() on this
+     same element, so they pick these dark values up automatically. */
+}
