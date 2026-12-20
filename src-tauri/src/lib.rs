@@ -268,7 +268,7 @@ async fn chat_reply_inner(
     state: &State<'_, AppState>,
 ) -> Result<Conversation, String> {
     let key = state.unlocked_key()?;
-    let config = state.store.read_config()?;
+    let mut config = state.store.read_config()?;
     let model_path = config
         .models
         .get(&model)
@@ -277,12 +277,24 @@ async fn chat_reply_inner(
             "That model isn't set up yet — pick a model file from the model menu first.".to_string()
         })?;
 
+    // The context target the engine sizes against: the saved slider value,
+    // or — asked for the first time — the 15%-of-RAM default, persisted.
+    let target_ctx = resolve_target_ctx(&state.store, &mut config)?;
+
     // Hold the engine lock for the whole reply: chats serialize, and a
     // model switch can't kill the server mid-stream.
     let mut engine_guard = state.engine.lock().await;
+    // Restart when the settings this engine was launched with changed —
+    // model, slider target, or cache choice. Day-to-day RAM fluctuation
+    // deliberately does NOT restart it: the plan is recomputed from real
+    // free RAM at every launch instead.
     let needs_restart = engine_guard
         .as_ref()
-        .map(|engine| engine.model_path != model_path)
+        .map(|engine| {
+            engine.model_path != model_path
+                || engine.target_ctx != target_ctx
+                || engine.kv_override != config.kv_quant
+        })
         .unwrap_or(true);
     if needs_restart {
         if let Some(mut old) = engine_guard.take() {
@@ -293,12 +305,29 @@ async fn chat_reply_inner(
             let _download = state.ensure_lock.lock().await;
             llama::ensure_llama_server(&state.store.data_dir).await?
         };
-        // The Advanced panel's KV override rides along here; the context
-        // target it also stores is applied by the dynamic-context work and
-        // isn't read yet.
+        // Size the engine from real free RAM: the model file and the OS
+        // headroom come off the top, the Auto ladder picks the finest
+        // cache quality the rest can carry, and the target backs off when
+        // RAM can't hold it (the stats sidebar says so in plain words).
+        // An unreadable header falls back to conservative sizing — a
+        // shorter conversation view beats a start that can't fit in RAM.
+        let arch = store::read_gguf_arch(std::path::Path::new(&model_path))
+            .unwrap_or_else(|_| store::GgufArch::conservative());
+        let model_bytes = std::fs::metadata(&model_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let plan = inference::plan_context(
+            target_ctx,
+            inference::free_ram(),
+            model_bytes,
+            &arch,
+            config.kv_quant.as_deref(),
+        )?;
         let engine_cfg = inference::EngineConfig {
-            kv_quant: config.kv_quant.clone(),
-            ..Default::default()
+            ctx_size: plan.ctx_size,
+            kv_quant: Some(plan.kv_quant),
+            target_ctx,
+            kv_override: config.kv_quant.clone(),
         };
         let engine =
             inference::start(&binary, &model_path, &state.store.data_dir, &engine_cfg).await?;
@@ -391,28 +420,66 @@ fn watch_stats(
 #[derive(Serialize)]
 pub struct AdvancedSettings {
     kv_quant: String,
+    /// Always present after the first read — see `resolve_target_ctx`.
     target_ctx: Option<u32>,
+}
+
+/// The context target the engine is sized against: the user's saved slider
+/// value, or — the first time it's asked for — exactly 15% of the RAM
+/// usable for the cache (model file and OS headroom subtracted), held to
+/// the standing 20k–80k preferences. Persisted so the number stays put
+/// while free RAM fluctuates day to day.
+fn resolve_target_ctx(store: &Store, config: &mut store::Config) -> Result<u32, String> {
+    if let Some(target) = config.target_ctx {
+        return Ok(target);
+    }
+    let (model_bytes, arch) = model_footprint(config);
+    let target = inference::first_run_target_ctx(inference::free_ram(), model_bytes, &arch);
+    config.target_ctx = Some(target);
+    store.save_config(config)?;
+    Ok(target)
+}
+
+/// File size and attention facts of the model first-run sizing runs
+/// against: the required LFM3 model when configured, else any configured
+/// model, else conservative defaults (sizing errs small).
+fn model_footprint(config: &store::Config) -> (u64, store::GgufArch) {
+    let path = config
+        .models
+        .lfm3vl
+        .clone()
+        .or_else(|| config.models.ministral.clone())
+        .or_else(|| config.models.gemma.clone())
+        .or_else(|| config.models.lunaris.clone());
+    let Some(path) = path else {
+        return (0, store::GgufArch::conservative());
+    };
+    let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let arch = store::read_gguf_arch(std::path::Path::new(&path))
+        .unwrap_or_else(|_| store::GgufArch::conservative());
+    (bytes, arch)
 }
 
 #[tauri::command]
 fn get_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
-    let config = state.store.read_config()?;
+    let mut config = state.store.read_config()?;
+    let target_ctx = resolve_target_ctx(&state.store, &mut config)?;
     Ok(AdvancedSettings {
         kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
-        target_ctx: config.target_ctx,
+        target_ctx: Some(target_ctx),
     })
 }
 
-/// Persist the Advanced panel. The cache choice takes effect the next time
-/// the model engine starts; the context target is stored for the
-/// dynamic-context logic to apply.
+/// Persist the Advanced panel. Both values take effect the next time the
+/// model engine starts — which happens on the next send. Returns the
+/// stored settings so the panel can refresh from the source of truth.
 #[tauri::command]
 fn save_advanced(
     kv_quant: String,
     target_ctx: Option<u32>,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
     if !store::valid_kv_quant(&kv_quant) {
         return Err(
@@ -420,7 +487,7 @@ fn save_advanced(
         );
     }
     if let Some(ctx) = target_ctx {
-        if !(2048..=131_072).contains(&ctx) {
+        if !(inference::MIN_CTX..=inference::MAX_CTX).contains(&ctx) {
             return Err(
                 "That conversation length is outside the range Jerry supports.".to_string(),
             );
@@ -433,7 +500,11 @@ fn save_advanced(
         Some(kv_quant)
     };
     config.target_ctx = target_ctx;
-    state.store.save_config(&config)
+    state.store.save_config(&config)?;
+    Ok(AdvancedSettings {
+        kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
+        target_ctx: config.target_ctx,
+    })
 }
 
 /// Bytes still free on the drive that holds Jerry's model folder — shown in

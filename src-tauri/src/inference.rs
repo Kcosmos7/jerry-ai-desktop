@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::llama::LlamaBinary;
-use crate::store::Message;
+use crate::store::{GgufArch, Message};
 
 /// How long a model gets to load before we give up (large files on slow disks).
 const LOAD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -34,6 +34,10 @@ pub struct Engine {
     pub model_path: String,
     /// Loopback port serving the OpenAI-compatible API.
     pub port: u16,
+    /// The slider target and cache choice this launch was planned against —
+    /// compared on the next send to decide whether a restart is needed.
+    pub target_ctx: u32,
+    pub kv_override: Option<String>,
     child: tokio::process::Child,
 }
 
@@ -44,13 +48,22 @@ impl Engine {
     }
 }
 
-/// How the engine is launched: the context window it gets and, when the
-/// user asked for it, a KV-cache quantization override. `kv_quant: None`
-/// means Auto — the flags aren't passed and the engine keeps its default.
+/// How the engine is launched: the context window it gets and the KV-cache
+/// quality it uses. `target_ctx`/`kv_override` are never passed to
+/// `llama-server` — they record what this launch was planned against (the
+/// user's saved slider target and cache choice) so the next send can tell
+/// whether settings changed and a restart is needed.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// Effective context — `min(target, what RAM carries)`.
     pub ctx_size: u32,
+    /// Concrete cache quality (Auto is resolved to f16/q8_0/q4_0 before
+    /// launch, so the flags are always passed).
     pub kv_quant: Option<String>,
+    /// The user's slider target this launch was sized against.
+    pub target_ctx: u32,
+    /// Raw Advanced-panel cache choice (`None` = Auto).
+    pub kv_override: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -58,6 +71,8 @@ impl Default for EngineConfig {
         Self {
             ctx_size: CONTEXT_SIZE.parse().unwrap_or(4096),
             kv_quant: None,
+            target_ctx: CONTEXT_SIZE.parse().unwrap_or(4096),
+            kv_override: None,
         }
     }
 }
@@ -354,6 +369,8 @@ pub async fn start(
                 return Ok(Engine {
                     model_path: model_path.to_string(),
                     port,
+                    target_ctx: cfg.target_ctx,
+                    kv_override: cfg.kv_override.clone(),
                     child,
                 });
             }
@@ -430,6 +447,192 @@ pub async fn stream_chat(
     }
 
     Ok(text)
+}
+
+/* ---------------- dynamic context sizing ---------------- */
+
+/// RAM kept free for the operating system and anything else the user opens
+/// while chatting. Calibrated Dec 2026: the engine alone holds ~800 MB
+/// beyond the model file (measured: 1.9 GB RSS for LFM3's 1.1 GB file),
+/// and the standing decision is a solid 4 GB cushion on top of the model.
+pub const OS_HEADROOM: u64 = 4 * 1024 * 1024 * 1024;
+/// First run sizes the slider to this percentage of usable RAM.
+const FIRST_RUN_PERCENT: u64 = 15;
+/// Standing preferences, on the slider's 1024-step grid: at least ~20k
+/// tokens when RAM allows, about 80k when it's plentiful.
+pub const PREFERRED_MIN_CTX: u32 = 20_480;
+pub const PREFERRED_MAX_CTX: u32 = 81_920;
+/// Smallest context the engine starts with — the slider's own floor.
+pub const MIN_CTX: u32 = 2048;
+/// Largest target the slider accepts (kept in step with `save_advanced`).
+pub const MAX_CTX: u32 = 131_072;
+
+/// KV-cache bytes one token costs at the given cache quality.
+///
+/// `bpt = elem_size(quant) × Σ_layers kv_heads × (key_length + value_length)`
+///
+/// `elem_size` is bytes per element including block overhead (llama.cpp
+/// block layouts): f16 = 2, q8_0 = 34/32, q4_0 = 18/32. Unknown qualities
+/// fall back to f16 — the most expensive step of the Auto ladder — so an
+/// unrecognised value can only ever make the budget more conservative.
+///
+/// Sliding-window layers are excluded when the header carries a per-layer
+/// pattern: their cache is bounded by the window (256 tokens on LFM3) and
+/// doesn't grow with the context. Verified against the real engine —
+/// `llama-server` allocates 12,288 B/token at f16 for LFM3-VL, which is
+/// 6 full-attention layers × 4 KV heads × 128 dims × (K+V) × 2 bytes
+/// (measured by RSS delta across context sizes: 12,265 B/token).
+pub fn bytes_per_token(arch: &GgufArch, quant: &str) -> u64 {
+    let elem_size = match quant {
+        "f32" => 4.0,
+        "f16" | "bf16" => 2.0,
+        "f8_e4m3" => 1.0,
+        "q8_0" => 34.0 / 32.0,
+        "q4_0" | "iq4_nl" => 18.0 / 32.0,
+        "q4_1" => 20.0 / 32.0,
+        "q5_0" => 26.0 / 32.0,
+        "q5_1" => 28.0 / 32.0,
+        _ => 2.0,
+    };
+    let has_pattern = arch.sliding.iter().any(|&sliding| sliding);
+    let sum_heads = |include: fn(&bool) -> bool| -> u64 {
+        arch.kv_heads
+            .iter()
+            .zip(&arch.sliding)
+            .filter(|(_, sliding)| include(sliding))
+            .map(|(heads, _)| u64::from(*heads))
+            .sum()
+    };
+    // Pattern present → window-limited layers don't scale with the
+    // context. If that would exclude every layer, count them all instead
+    // (over-estimating is always the safe direction).
+    let heads = if has_pattern {
+        let scaling = sum_heads(|sliding| !sliding);
+        if scaling > 0 {
+            scaling
+        } else {
+            sum_heads(|_| true)
+        }
+    } else {
+        sum_heads(|_| true)
+    };
+    let dims = u64::from(arch.key_length) + u64::from(arch.value_length);
+    (elem_size * heads as f64 * dims as f64).ceil() as u64
+}
+
+/// The Auto ladder: the finest cache quality whose full target context fits
+/// the budget (f16 → q8_0 → q4_0). When nothing fits the target, the
+/// coarsest quality wins — it buys the largest context, and no finer
+/// quality could fit that larger context either.
+pub fn pick_kv_quant(budget: u64, target_ctx: u32, arch: &GgufArch) -> &'static str {
+    for quant in ["f16", "q8_0", "q4_0"] {
+        let cost = bytes_per_token(arch, quant).saturating_mul(u64::from(target_ctx));
+        if cost <= budget {
+            return quant;
+        }
+    }
+    "q4_0"
+}
+
+/// What the cache may draw on: free RAM minus the model file (its weights
+/// load alongside the cache) minus the OS headroom.
+fn usable_budget(free_ram: u64, model_bytes: u64) -> u64 {
+    free_ram.saturating_sub(model_bytes.saturating_add(OS_HEADROOM))
+}
+
+/// Free RAM the engine may draw on: `MemAvailable` on Linux — what the
+/// kernel says is available to new workloads, including reclaimable page
+/// cache. When it can't be determined (other platforms, unreadable
+/// procfs), returns `u64::MAX` so sizing treats RAM as unconstrained and
+/// falls back to the user's own target instead of inventing a limit we
+/// can't verify.
+pub fn free_ram() -> u64 {
+    read_mem_available().unwrap_or(u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn read_mem_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    (kb > 0).then_some(kb * 1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_mem_available() -> Option<u64> {
+    None
+}
+
+/// The first-run slider target: exactly 15% of the RAM that's usable for
+/// the cache, held between the standing preferences — never below ~20k
+/// when the machine can carry it, never above ~80k — and always within
+/// the slider's own range.
+pub fn first_run_target_ctx(free_ram: u64, model_bytes: u64, arch: &GgufArch) -> u32 {
+    let budget = usable_budget(free_ram, model_bytes);
+    let bpt = bytes_per_token(arch, "f16").max(1);
+    // u128: budget × percent can overflow u64 on very large machines.
+    let mut tokens = (u128::from(budget) * FIRST_RUN_PERCENT as u128 / 100 / u128::from(bpt)) as u64;
+    if tokens < u64::from(PREFERRED_MIN_CTX)
+        && budget >= u64::from(PREFERRED_MIN_CTX).saturating_mul(bpt)
+    {
+        tokens = u64::from(PREFERRED_MIN_CTX);
+    }
+    tokens
+        .min(u64::from(PREFERRED_MAX_CTX))
+        .max(u64::from(MIN_CTX)) as u32
+}
+
+/// What the engine should launch with, given the user's target and what
+/// the machine can actually carry right now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextPlan {
+    /// Effective context passed to `--ctx-size`.
+    pub ctx_size: u32,
+    /// Concrete cache quality passed to `--cache-type-k`/`--cache-type-v`.
+    pub kv_quant: String,
+    /// The effective context fell below the user's target — RAM forced it.
+    pub backed_off: bool,
+}
+
+/// Size the engine: pick the cache quality, clamp the target to what
+/// currently fits, and refuse (in plain language) when not even the
+/// smallest supported context would fit.
+///
+/// `free_ram` of `u64::MAX` means "unknown" and leaves the target alone.
+pub fn plan_context(
+    target_ctx: u32,
+    free_ram: u64,
+    model_bytes: u64,
+    arch: &GgufArch,
+    kv_override: Option<&str>,
+) -> Result<ContextPlan, String> {
+    let target = target_ctx.clamp(MIN_CTX, MAX_CTX);
+    let budget = usable_budget(free_ram, model_bytes);
+    let quant = match kv_override {
+        Some(override_) if override_ != "auto" && crate::store::valid_kv_quant(override_) => {
+            override_
+        }
+        _ => pick_kv_quant(budget, target, arch),
+    };
+    let bpt = bytes_per_token(arch, quant).max(1);
+    let fits = budget / bpt;
+    if fits < u64::from(MIN_CTX) {
+        return Err(
+            "Jerry can't free up enough memory to run the model right now. \
+             Close some other apps and try again."
+                .to_string(),
+        );
+    }
+    // Effective context = the smaller of the user's target and the hard
+    // ceiling. The ~20k floor follows automatically: while RAM can carry
+    // 20k (and the target is at least that), the ceiling is above it —
+    // below that,20k genuinely doesn't fit.
+    let ctx_size = u64::from(target).min(fits) as u32;
+    Ok(ContextPlan {
+        ctx_size,
+        kv_quant: quant.to_string(),
+        backed_off: ctx_size < target,
+    })
 }
 
 /* ---------------- live stats for the sidebar ---------------- */
@@ -590,7 +793,7 @@ mod tests {
         assert_eq!(args.len(), 9);
         assert!(
             !args.iter().any(|arg| arg == "--cache-type-k"),
-            "Auto must not pass cache flags"
+            "with no quality chosen, no cache flags are passed"
         );
     }
 
@@ -599,6 +802,7 @@ mod tests {
         let cfg = EngineConfig {
             ctx_size: 8192,
             kv_quant: Some("q8_0".to_string()),
+            ..Default::default()
         };
         let args = build_server_args("/models/m.gguf", 9001, &cfg);
         assert_eq!(args[6], "--ctx-size");
@@ -607,6 +811,213 @@ mod tests {
         assert_eq!(args[k + 1], "q8_0");
         let v = args.iter().position(|arg| arg == "--cache-type-v").expect("v flag");
         assert_eq!(args[v + 1], "q8_0");
+    }
+
+    /* ---------- dynamic context sizing ---------- */
+
+    /// LFM3-VL's real header shape (read from the shipped file): 24 layers,
+    /// 4 KV heads on the even layers from 2 on (11 layers), sliding window
+    /// every 4th layer from 4 (5 of those) — leaving 6 layers whose cache
+    /// grows with the context.
+    fn lfm3_arch() -> GgufArch {
+        let mut kv_heads = vec![0u32; 24];
+        for (index, heads) in kv_heads.iter_mut().enumerate() {
+            if index >= 2 && index % 2 == 0 {
+                *heads = 4;
+            }
+        }
+        let mut sliding = vec![false; 24];
+        for index in [4usize, 8, 12, 16, 20] {
+            sliding[index] = true;
+        }
+        GgufArch {
+            n_layer: 24,
+            kv_heads,
+            key_length: 128,
+            value_length: 128,
+            sliding,
+        }
+    }
+
+    /// A plain32-layer llama-shaped model (also the conservative fallback).
+    fn llama_arch() -> GgufArch {
+        GgufArch {
+            n_layer: 32,
+            kv_heads: vec![8; 32],
+            key_length: 128,
+            value_length: 128,
+            sliding: vec![false; 32],
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const LFM3_FILE: u64 = 1_099_627_104;
+
+    /// Free RAM that leaves exactly `budget` usable after the model file
+    /// and the OS headroom come off the top.
+    fn free_for(budget: u64) -> u64 {
+        budget + LFM3_FILE + OS_HEADROOM
+    }
+
+    #[test]
+    fn bytes_per_token_matches_the_measured_engine() {
+        let arch = lfm3_arch();
+        // Cross-checked against llama-server by RSS delta across context
+        // sizes: f16 measured 12,265 (exact 12,288), q8_0 measured 6,531
+        // (exact 6,528), q4_0 measured 3,456 on the cleanest pair.
+        assert_eq!(bytes_per_token(&arch, "f16"), 12_288);
+        assert_eq!(bytes_per_token(&arch, "q8_0"), 6_528);
+        assert_eq!(bytes_per_token(&arch, "q4_0"), 3_456);
+        assert_eq!(bytes_per_token(&arch, "f32"), 24_576);
+        // Unknown qualities price as f16 — the safest ladder step.
+        assert_eq!(bytes_per_token(&arch, "banana"), bytes_per_token(&arch, "f16"));
+    }
+
+    #[test]
+    fn bytes_per_token_counts_every_layer_without_a_pattern() {
+        // No sliding-window pattern → every KV layer scales (the
+        // conservative fallback shape: 32 × 8 × 256 dims × f16).
+        assert_eq!(bytes_per_token(&llama_arch(), "f16"), 131_072);
+    }
+
+    #[test]
+    fn auto_ladder_picks_the_finest_quality_that_fits_the_target() {
+        let arch = lfm3_arch();
+        let target = 81_920u32;
+        let f16_cost = bytes_per_token(&arch, "f16") * u64::from(target);
+        let q8_cost = bytes_per_token(&arch, "q8_0") * u64::from(target);
+        assert_eq!(pick_kv_quant(f16_cost, target, &arch), "f16");
+        assert_eq!(pick_kv_quant(f16_cost - 1, target, &arch), "q8_0");
+        assert_eq!(pick_kv_quant(q8_cost, target, &arch), "q8_0");
+        assert_eq!(pick_kv_quant(q8_cost - 1, target, &arch), "q4_0");
+        assert_eq!(pick_kv_quant(0, target, &arch), "q4_0");
+    }
+
+    #[test]
+    fn plenty_of_ram_keeps_the_target_at_f16() {
+        let plan = plan_context(81_920, 32 * GIB, LFM3_FILE, &lfm3_arch(), None).expect("plans");
+        assert_eq!(plan.ctx_size, 81_920);
+        assert_eq!(plan.kv_quant, "f16");
+        assert!(!plan.backed_off);
+    }
+
+    #[test]
+    fn mid_ram_steps_the_cache_down_but_keeps_the_target() {
+        // 700 MB of budget: f16 (1.007 GB at target) doesn't fit, q8_0
+        // (534 MB) does — and the ceiling still clears the target.
+        let budget = 700_000_000;
+        let plan = plan_context(
+            81_920,
+            free_for(budget),
+            LFM3_FILE,
+            &lfm3_arch(),
+            None,
+        )
+        .expect("plans");
+        assert_eq!(plan.kv_quant, "q8_0");
+        assert_eq!(plan.ctx_size, 81_920);
+        assert!(!plan.backed_off);
+    }
+
+    #[test]
+    fn tight_ram_backs_off_to_the_twenty_k_preference() {
+        // Budget buys exactly the ~20k preference at the coarsest quality.
+        let budget = u64::from(PREFERRED_MIN_CTX) * bytes_per_token(&lfm3_arch(), "q4_0");
+        let plan = plan_context(
+            81_920,
+            free_for(budget),
+            LFM3_FILE,
+            &lfm3_arch(),
+            None,
+        )
+        .expect("plans");
+        assert_eq!(plan.kv_quant, "q4_0");
+        assert_eq!(plan.ctx_size, PREFERRED_MIN_CTX);
+        assert!(plan.backed_off, "the sidebar must be able to say so");
+    }
+
+    #[test]
+    fn absurdly_low_ram_fails_in_plain_words() {
+        // 5 MB of budget: even the smallest supported context doesn't fit.
+        let err = plan_context(81_920, free_for(5_000_000), LFM3_FILE, &lfm3_arch(), None)
+            .expect_err("must refuse");
+        assert!(err.contains("enough memory"), "got: {err}");
+        assert!(err.contains("Close some other apps"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_free_ram_keeps_the_users_target() {
+        // u64::MAX = "couldn't tell" → no invented limit, no backoff.
+        let plan = plan_context(81_920, u64::MAX, LFM3_FILE, &lfm3_arch(), None).expect("plans");
+        assert_eq!(plan.ctx_size, 81_920);
+        assert_eq!(plan.kv_quant, "f16");
+        assert!(!plan.backed_off);
+    }
+
+    #[test]
+    fn a_cache_override_beats_the_ladder() {
+        let plan = plan_context(
+            81_920,
+            32 * GIB,
+            LFM3_FILE,
+            &lfm3_arch(),
+            Some("q8_0"),
+        )
+        .expect("plans");
+        assert_eq!(plan.kv_quant, "q8_0");
+        // An unusable stored value falls back to Auto rather than reaching
+        // the engine's command line.
+        let plan = plan_context(
+            81_920,
+            32 * GIB,
+            LFM3_FILE,
+            &lfm3_arch(),
+            Some("banana"),
+        )
+        .expect("plans");
+        assert_eq!(plan.kv_quant, "f16");
+    }
+
+    #[test]
+    fn first_run_caps_at_the_eighty_k_preference() {
+        let target = first_run_target_ctx(64 * GIB, LFM3_FILE, &lfm3_arch());
+        assert_eq!(target, PREFERRED_MAX_CTX);
+    }
+
+    #[test]
+    fn first_run_is_exactly_fifteen_percent_of_usable_ram() {
+        // Usable budget of 4 GB → 15% = 600 MB ÷ 12,288 B/token.
+        let budget = 4_000_000_000;
+        let target = first_run_target_ctx(free_for(budget), LFM3_FILE, &lfm3_arch());
+        assert_eq!(target, (4_000_000_000u64 * 15 / 100 / 12_288) as u32);
+        assert_eq!(target, 48_828);
+    }
+
+    #[test]
+    fn first_run_floors_at_the_twenty_k_preference_when_ram_carries_it() {
+        // 15% of a 1 GB budget is only ~12k tokens, but 20k fits easily.
+        let budget = 1_000_000_000;
+        let target = first_run_target_ctx(free_for(budget), LFM3_FILE, &lfm3_arch());
+        assert_eq!(target, PREFERRED_MIN_CTX);
+    }
+
+    #[test]
+    fn first_run_never_drops_below_the_slider_floor() {
+        // No budget at all → the slider's own minimum, never below it.
+        let target = first_run_target_ctx(LFM3_FILE + OS_HEADROOM, LFM3_FILE, &lfm3_arch());
+        assert_eq!(target, MIN_CTX);
+        assert!((MIN_CTX..=MAX_CTX).contains(&target));
+    }
+
+    #[test]
+    fn free_ram_is_sane_where_it_can_be_read() {
+        let ram = free_ram();
+        if cfg!(target_os = "linux") {
+            assert!(ram > 0, "procfs should answer on Linux");
+            assert_ne!(ram, u64::MAX, "Linux must not fall back to unknown");
+        }
+        // Any value must at least be usable by the sizing math.
+        assert!(usable_budget(ram, 0) <= ram);
     }
 
     #[test]
@@ -843,6 +1254,8 @@ llamacpp:prompt_tokens_total 16
         let mut engine = Engine {
             model_path: "test".to_string(),
             port: 1,
+            target_ctx: 4096,
+            kv_override: None,
             child,
         };
         engine.stop().await;

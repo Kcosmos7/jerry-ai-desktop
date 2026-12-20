@@ -558,6 +558,324 @@ pub fn validate_gguf_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/* ---------------- GGUF architecture, read for context sizing ---------------- */
+
+/// Attention facts read from a GGUF header — everything needed to size the
+/// KV cache. Every per-layer vector has exactly `n_layer` entries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GgufArch {
+    pub n_layer: u32,
+    /// KV heads per layer. Broadcast from the usual single number when the
+    /// header carries one; LFM3 writes one entry per layer instead.
+    pub kv_heads: Vec<u32>,
+    pub key_length: u32,
+    pub value_length: u32,
+    /// Per-layer sliding-window flag when the header carries a pattern;
+    /// all `false` when it doesn't.
+    pub sliding: Vec<bool>,
+}
+
+impl GgufArch {
+    /// Used when a header can't be read: a plain llama-shaped model whose
+    /// f16 cache costs 131,072 B/token — about 10× LFM3's — so sizing errs
+    /// small (a shorter conversation view) instead of risking a start that
+    /// runs the machine out of memory.
+    pub fn conservative() -> Self {
+        Self {
+            n_layer: 32,
+            kv_heads: vec![8; 32],
+            key_length: 128,
+            value_length: 128,
+            sliding: vec![false; 32],
+        }
+    }
+}
+
+/// Read the attention facts a GGUF v2/v3 header declares for its architecture.
+///
+/// The walk follows the spec (ggml/docs/gguf.md): `u64`-length strings, a
+/// 4-byte value-type slot, `u64` array counts — and numeric metadata may be
+/// written as either 32- or 64-bit, so both are accepted. Keys are matched
+/// by suffix because the prefix is the architecture's own name
+/// (`llama.attention.head_count_kv`, `lfm3.…`). Anything unreadable is an
+/// error here; the caller substitutes [`GgufArch::conservative`] and the
+/// model still runs.
+pub fn read_gguf_arch(path: &Path) -> Result<GgufArch, String> {
+    use std::collections::HashMap;
+    use std::io::BufReader;
+
+    let file = fs::File::open(path).map_err(|_| "That model file couldn't be opened.".to_string())?;
+    let mut reader = BufReader::new(file);
+
+    let mut magic = [0u8; 4];
+    read_exact(&mut reader, &mut magic)?;
+    if &magic != b"GGUF" {
+        return Err("That file doesn't have a GGUF header.".to_string());
+    }
+    let version = read_u32(&mut reader)?;
+    if version != 2 && version != 3 {
+        // v1 used 32-bit lengths throughout; no modern file is v1.
+        return Err("That model file uses an old format version.".to_string());
+    }
+    let _tensor_count = read_u64(&mut reader)?;
+    let entry_count = read_u64(&mut reader)?;
+    if entry_count > 100_000 {
+        return Err("That model file's header looks wrong.".to_string());
+    }
+
+    // Keys we size the cache from. Suffix-matched so the architecture
+    // prefix (`llama.`, `lfm3.`, …) doesn't have to be known yet.
+    const WANTED: &[&str] = &[
+        "general.architecture",
+        ".block_count",
+        ".attention.head_count",
+        ".attention.head_count_kv",
+        ".attention.key_length",
+        ".attention.value_length",
+        ".attention.head_dim",
+        ".embedding_length",
+        ".attention.sliding_window_pattern",
+    ];
+
+    #[derive(Clone)]
+    enum Found {
+        Str(String),
+        Ints(Vec<u64>),
+    }
+    let mut found: HashMap<String, Found> = HashMap::new();
+
+    for _ in 0..entry_count {
+        let key = read_string(&mut reader)?;
+        let value_type = read_u32(&mut reader)?;
+        if WANTED.iter().any(|suffix| key == *suffix || key.ends_with(suffix)) {
+            let value = match value_type {
+                8 => Found::Str(read_string(&mut reader)?),
+                other => Found::Ints(read_ints(&mut reader, other)?),
+            };
+            found.insert(key, value);
+        } else {
+            skip_value(&mut reader, value_type)?;
+        }
+    }
+
+    let architecture = match found.get("general.architecture") {
+        Some(Found::Str(name)) => name.clone(),
+        _ => return Err("That model file doesn't name its architecture.".to_string()),
+    };
+    let lookup = |suffix: &str| -> Option<&Found> { found.get(&format!("{architecture}{suffix}")) };
+    let one_int = |suffix: &str| -> Result<u64, String> {
+        match lookup(suffix) {
+            Some(Found::Ints(values)) if !values.is_empty() => Ok(values[0]),
+            _ => Err(format!("That model file doesn't declare {suffix}.")),
+        }
+    };
+
+    let n_layer_u64 = one_int(".block_count")?;
+    if n_layer_u64 == 0 || n_layer_u64 > 512 {
+        return Err("That model file's layer count looks wrong.".to_string());
+    }
+    let n_layer = n_layer_u64 as u32;
+
+    // KV heads per layer: an array (LFM3), one number, or — per the spec —
+    // absent meaning "same as the query heads".
+    let kv_heads = match lookup(".attention.head_count_kv") {
+        Some(Found::Ints(values)) if values.len() == 1 => vec![values[0] as u32; n_layer as usize],
+        Some(Found::Ints(values)) if values.len() == n_layer as usize => values
+            .iter()
+            .map(|&v| u32::try_from(v).unwrap_or(u32::MAX))
+            .collect(),
+        Some(Found::Ints(_)) => return Err("That model file's KV-head list looks wrong.".to_string()),
+        _ => {
+            let heads = one_int(".attention.head_count")?;
+            vec![heads.min(4096) as u32; n_layer as usize]
+        }
+    };
+
+    // Head dimension: `key_length`, else `head_dim`, else the spec's
+    // default of embedding_length / head_count.
+    let head_dim = match lookup(".attention.key_length").or_else(|| lookup(".attention.head_dim")) {
+        Some(Found::Ints(values)) if !values.is_empty() && values[0] > 0 => values[0],
+        _ => {
+            let embd = one_int(".embedding_length")?;
+            let heads = one_int(".attention.head_count")?;
+            if heads == 0 {
+                return Err("That model file doesn't declare its head size.".to_string());
+            }
+            embd / heads
+        }
+    };
+    let value_length = match lookup(".attention.value_length") {
+        Some(Found::Ints(values)) if !values.is_empty() && values[0] > 0 => values[0],
+        _ => head_dim,
+    };
+    if head_dim > 65_536 || value_length > 65_536 {
+        return Err("That model file's head size looks wrong.".to_string());
+    }
+
+    // Sliding-window pattern is optional; a missing or misshapen one just
+    // means "count every layer", which can only over-estimate the cache.
+    let sliding = match lookup(".attention.sliding_window_pattern") {
+        Some(Found::Ints(values)) if values.len() == n_layer as usize => {
+            values.iter().map(|&v| v != 0).collect()
+        }
+        _ => vec![false; n_layer as usize],
+    };
+
+    let arch = GgufArch {
+        n_layer,
+        kv_heads,
+        key_length: head_dim as u32,
+        value_length: value_length as u32,
+        sliding,
+    };
+    if arch.kv_heads.iter().sum::<u32>() == 0 {
+        return Err("That model file declares no KV heads.".to_string());
+    }
+    Ok(arch)
+}
+
+fn read_exact(reader: &mut impl Read, buf: &mut [u8]) -> Result<(), String> {
+    reader
+        .read_exact(buf)
+        .map_err(|_| "That model file's header couldn't be read.".to_string())
+}
+
+fn read_u32(reader: &mut impl Read) -> Result<u32, String> {
+    let mut buf = [0u8; 4];
+    read_exact(reader, &mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(reader: &mut impl Read) -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    read_exact(reader, &mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+/// A GGUF string: `u64` byte length, then the bytes (GGUF v2/v3).
+fn read_string(reader: &mut impl Read) -> Result<String, String> {
+    let len = read_u64(reader)?;
+    if len > 64 * 1024 * 1024 {
+        return Err("That model file's header looks wrong.".to_string());
+    }
+    let mut buf = vec![0u8; len as usize];
+    read_exact(reader, &mut buf)?;
+    String::from_utf8(buf).map_err(|_| "That model file's header isn't valid text.".to_string())
+}
+
+/// Byte width of a fixed-size GGUF value type (see `gguf_metadata_value_type`).
+fn fixed_value_size(value_type: u32) -> Option<usize> {
+    match value_type {
+        0 | 1 | 7 => Some(1),   // u8, i8, bool
+        2 | 3 => Some(2),       // u16, i16
+        4 | 5 | 6 => Some(4),   // u32, i32, f32
+        10 | 11 | 12 => Some(8), // u64, i64, f64
+        _ => None,
+    }
+}
+
+/// Consume a value we don't need without materializing it — tokenizer
+/// vocabularies alone can be megabytes of strings.
+fn skip_value(reader: &mut impl Read, value_type: u32) -> Result<(), String> {
+    match value_type {
+        8 => {
+            read_string(reader)?;
+            Ok(())
+        }
+        9 => {
+            let elem_type = read_u32(reader)?;
+            let count = read_u64(reader)?;
+            if count > 50_000_000 {
+                return Err("That model file's header looks wrong.".to_string());
+            }
+            match fixed_value_size(elem_type) {
+                Some(size) => {
+                    skip_bytes(reader, size.saturating_mul(count as usize))?;
+                    Ok(())
+                }
+                None if elem_type == 8 => {
+                    for _ in 0..count {
+                        read_string(reader)?;
+                    }
+                    Ok(())
+                }
+                // Nested arrays don't occur in model files; treat the
+                // unknown as unreadable rather than guessing an encoding.
+                _ => Err("That model file uses an unsupported header shape.".to_string()),
+            }
+        }
+        other => match fixed_value_size(other) {
+            Some(size) => {
+                let mut buf = vec![0u8; size];
+                read_exact(reader, &mut buf)?;
+                Ok(())
+            }
+            None => Err("That model file uses an unknown value type.".to_string()),
+        },
+    }
+}
+
+fn skip_bytes(reader: &mut impl Read, mut len: usize) -> Result<(), String> {
+    let mut buf = vec![0u8; 8 * 1024];
+    while len > 0 {
+        let chunk = len.min(buf.len());
+        read_exact(reader, &mut buf[..chunk])?;
+        len -= chunk;
+    }
+    Ok(())
+}
+
+/// Read an integer-valued metadata entry (scalar or array; u8–u64, i8–i64,
+/// bool) as `u64`s. The sizing keys are never floats or strings — anything
+/// else is a shape this reader refuses rather than guesses at.
+fn read_ints(reader: &mut impl Read, value_type: u32) -> Result<Vec<u64>, String> {
+    if value_type != 9 {
+        return Ok(vec![read_int_value(reader, value_type)?]);
+    }
+    let elem_type = read_u32(reader)?;
+    let count = read_u64(reader)?;
+    if count > 1_000_000 {
+        return Err("That model file's header looks wrong.".to_string());
+    }
+    let mut values = Vec::with_capacity(count.min(4096) as usize);
+    for _ in 0..count {
+        values.push(read_int_value(reader, elem_type)?);
+    }
+    Ok(values)
+}
+
+fn read_int_value(reader: &mut impl Read, value_type: u32) -> Result<u64, String> {
+    match value_type {
+        0 | 7 => {
+            let mut b = [0u8; 1];
+            read_exact(reader, &mut b)?;
+            Ok(b[0] as u64)
+        }
+        1 => {
+            let mut b = [0u8; 1];
+            read_exact(reader, &mut b)?;
+            Ok(b[0] as i8 as i64 as u64)
+        }
+        2 => {
+            let mut b = [0u8; 2];
+            read_exact(reader, &mut b)?;
+            Ok(u16::from_le_bytes(b) as u64)
+        }
+        3 => {
+            let mut b = [0u8; 2];
+            read_exact(reader, &mut b)?;
+            Ok(i16::from_le_bytes(b) as i64 as u64)
+        }
+        4 => read_u32(reader).map(u64::from),
+        5 => read_u32(reader).map(|v| v as i32 as i64 as u64),
+        10 => read_u64(reader),
+        11 => read_u64(reader).map(|v| v as i64 as u64),
+        6 | 12 => Err("That model file stores a sizing value as a decimal.".to_string()),
+        8 => Err("That model file stores a sizing value as text.".to_string()),
+        _ => Err("That model file uses an unknown value type.".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +1202,216 @@ mod tests {
 
         assert!(validate_gguf_path(&dir.join("missing.gguf")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /* ---------- GGUF architecture reader ---------- */
+
+    fn push_string(buf: &mut Vec<u8>, text: &str) {
+        buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        buf.extend_from_slice(text.as_bytes());
+    }
+
+    fn push_entry(buf: &mut Vec<u8>, key: &str, value_type: u32, value: &[u8]) {
+        push_string(buf, key);
+        buf.extend_from_slice(&value_type.to_le_bytes());
+        if value_type == 8 {
+            // String values carry a u64 length prefix of their own.
+            buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        }
+        buf.extend_from_slice(value);
+    }
+
+    /// Build a minimal GGUF v3 header: magic, version, tensor/entry counts,
+    /// then metadata entries. Entries with `value_type` 9 are arrays whose
+    /// payload already includes the element type and count.
+    fn synthetic_gguf(entries: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // no tensors needed
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (key, value_type, value) in entries {
+            push_entry(&mut buf, key, *value_type, value);
+        }
+        buf
+    }
+
+    /// Payload for a value declared as type 4 (u32).
+    fn scalar_int(value: u64) -> Vec<u8> {
+        (value as u32).to_le_bytes().to_vec()
+    }
+
+    fn int_array(values: &[u64], elem_type: u32) -> Vec<u8> {
+        let mut buf = elem_type.to_le_bytes().to_vec();
+        buf.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            match elem_type {
+                4 => buf.extend_from_slice(&(*value as u32).to_le_bytes()),
+                5 => buf.extend_from_slice(&(*value as i32).to_le_bytes()),
+                _ => panic!("test only writes u32/i32 arrays"),
+            }
+        }
+        buf
+    }
+
+    fn write_gguf(tag: &str, entries: &[(String, u32, Vec<u8>)]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jerry-arch-{tag}-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("model.gguf");
+        fs::write(&path, synthetic_gguf(entries)).expect("write");
+        path
+    }
+
+    /// The real LFM3-VL header shape, as entries: per-layer KV-head and
+    /// sliding-window arrays (i32), scalar sizes, arch-prefixed keys.
+    fn lfm3_entries() -> Vec<(String, u32, Vec<u8>)> {
+        let kv_heads: Vec<u64> = (0..24)
+            .map(|index| if index >= 2 && index % 2 == 0 { 4 } else { 0 })
+            .collect();
+        let mut sliding = vec![0u64; 24];
+        for index in [4usize, 8, 12, 16, 20] {
+            sliding[index] = 1;
+        }
+        vec![
+            ("general.architecture".into(), 8, "lfm3".into()),
+            ("lfm3.block_count".into(), 4, scalar_int(24)),
+            ("lfm3.attention.head_count".into(), 4, scalar_int(16)),
+            (
+                "lfm3.attention.head_count_kv".into(),
+                9,
+                int_array(&kv_heads, 5),
+            ),
+            ("lfm3.attention.key_length".into(), 4, scalar_int(128)),
+            ("lfm3.attention.value_length".into(), 4, scalar_int(128)),
+            (
+                "lfm3.attention.sliding_window_pattern".into(),
+                9,
+                int_array(&sliding, 5),
+            ),
+            ("tokenizer.ggml.model".into(), 8, "gpt2".into()),
+        ]
+    }
+
+    #[test]
+    fn gguf_arch_reader_parses_the_real_lfm3_shape() {
+        let path = write_gguf("lfm3", &lfm3_entries());
+        let arch = read_gguf_arch(&path).expect("reads");
+        assert_eq!(arch.n_layer, 24);
+        assert_eq!(arch.key_length, 128);
+        assert_eq!(arch.value_length, 128);
+        assert_eq!(arch.kv_heads.len(), 24);
+        assert_eq!(arch.kv_heads[2], 4);
+        assert_eq!(arch.kv_heads[3], 0, "odd layers carry no KV heads");
+        assert_eq!(arch.sliding.iter().filter(|&&s| s).count(), 5);
+        let _ = fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn gguf_arch_reader_broadcasts_a_scalar_kv_head_count() {
+        // The common llama shape: one number, not a per-layer list.
+        let entries = vec![
+            ("general.architecture".into(), 8, "llama".into()),
+            ("llama.block_count".into(), 4, scalar_int(32)),
+            ("llama.attention.head_count".into(), 4, scalar_int(32)),
+            ("llama.attention.head_count_kv".into(), 4, scalar_int(8)),
+            ("llama.attention.key_length".into(), 4, scalar_int(128)),
+            ("llama.attention.value_length".into(), 4, scalar_int(128)),
+        ];
+        let path = write_gguf("llama", &entries);
+        let arch = read_gguf_arch(&path).expect("reads");
+        assert_eq!(arch.n_layer, 32);
+        assert_eq!(arch.kv_heads, vec![8; 32]);
+        assert_eq!(arch.sliding, vec![false; 32], "no pattern means none");
+        let _ = fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn gguf_arch_reader_falls_back_when_head_count_kv_is_absent() {
+        // Per the spec, a missing head_count_kv means "same as query heads".
+        let entries = vec![
+            ("general.architecture".into(), 8, "llama".into()),
+            ("llama.block_count".into(), 4, scalar_int(4)),
+            ("llama.attention.head_count".into(), 4, scalar_int(6)),
+            ("llama.attention.head_dim".into(), 4, scalar_int(64)),
+        ];
+        let path = write_gguf("nokv", &entries);
+        let arch = read_gguf_arch(&path).expect("reads");
+        assert_eq!(arch.kv_heads, vec![6; 4]);
+        assert_eq!(arch.key_length, 64);
+        assert_eq!(arch.value_length, 64, "value_length defaults to head_dim");
+        let _ = fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    #[test]
+    fn gguf_arch_reader_rejects_garbage_and_truncated_headers() {
+        let dir = std::env::temp_dir().join(format!("jerry-arch-bad-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("dir");
+
+        let not_gguf = dir.join("not.gguf");
+        fs::write(&not_gguf, b"NOPE nope nope").expect("write");
+        assert!(read_gguf_arch(&not_gguf).is_err());
+
+        // Valid magic, then truncation mid-header.
+        let truncated = dir.join("trunc.gguf");
+        fs::write(&truncated, b"GGUF\x03\x00\x00\x00").expect("write");
+        assert!(read_gguf_arch(&truncated).is_err());
+
+        // A header without an architecture name can't be sized.
+        let no_arch = write_gguf(
+            "noarch",
+            &[("llama.block_count".into(), 4, scalar_int(4))],
+        );
+        assert!(read_gguf_arch(&no_arch).is_err());
+        let _ = fs::remove_dir_all(no_arch.parent().expect("dir"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_arch_reader_skips_entries_it_does_not_need() {
+        // Real headers carry tokenizer vocabularies (string arrays) before
+        // the sizing keys — the walk must skip them without desyncing.
+        let mut entries = vec![
+            ("general.architecture".into(), 8, "llama".into()),
+            (
+                "tokenizer.ggml.tokens".into(),
+                9,
+                {
+                    let mut buf = 8u32.to_le_bytes().to_vec(); // elem type: string
+                    buf.extend_from_slice(&2u64.to_le_bytes());
+                    push_string(&mut buf, "hello");
+                    push_string(&mut buf, "world");
+                    buf
+                },
+            ),
+            ("llama.block_count".into(), 4, scalar_int(2)),
+            ("llama.attention.head_count".into(), 4, scalar_int(4)),
+            ("llama.attention.head_count_kv".into(), 4, scalar_int(2)),
+            ("llama.attention.key_length".into(), 4, scalar_int(32)),
+        ];
+        // Also throw in an f32 scalar and a float array to exercise
+        // skip_value's fixed-size paths.
+        entries.push((
+            "llama.rope.scale_factor".into(),
+            6,
+            1.0f32.to_le_bytes().to_vec(),
+        ));
+        entries.push((
+            "llama.expert_used_ids".into(),
+            9,
+            {
+                let mut buf = 4u32.to_le_bytes().to_vec();
+                buf.extend_from_slice(&3u64.to_le_bytes());
+                for expert in [1u32, 2, 3] {
+                    buf.extend_from_slice(&expert.to_le_bytes());
+                }
+                buf
+            },
+        ));
+        let path = write_gguf("skip", &entries);
+        let arch = read_gguf_arch(&path).expect("reads past the junk");
+        assert_eq!(arch.n_layer, 2);
+        assert_eq!(arch.kv_heads, vec![2; 2]);
+        let _ = fs::remove_dir_all(path.parent().expect("dir"));
     }
 }

@@ -1093,7 +1093,7 @@
   // `phase` is where a reply is from the UI's own point of view (the app
   // knows when it sent a prompt and when the first token arrived);
   // `live` counts streamed tokens so the in-flight speed is honest.
-  const stats = { watching: false, phase: null, live: null, last: null, lastTps: null };
+  const stats = { watching: false, phase: null, live: null, last: null, lastTps: null, target: null };
 
   // One stats channel for the app's lifetime; the backend starts its
   // poller on the first call and pushes a snapshot every half second.
@@ -1109,6 +1109,14 @@
     invoke("watch_stats", { channel }).catch(() => {
       stats.watching = false;
     });
+    // The slider target lets the sidebar tell "backed off by RAM" apart
+    // from "that's just the setting".
+    invoke("get_advanced")
+      .then((settings) => {
+        stats.target = (settings && settings.target_ctx) || null;
+        refreshStats();
+      })
+      .catch(() => {});
   }
 
   function renderStats(snapshot) {
@@ -1121,6 +1129,7 @@
       $("statRoom").textContent = "—";
       $("statUsed").textContent = "—";
       $("statBarFill").style.width = "0%";
+      $("statBackoff").hidden = true;
       // A reply can be underway before the engine reports as running
       // (it's still starting) — the busy strip still wins over the note.
       $("statIdle").hidden = stats.phase !== null;
@@ -1131,6 +1140,9 @@
 
     const ctx = snapshot.ctx || 0;
     const used = snapshot.used || 0;
+    // RAM forced the engine below the user's slider target — say so in
+    // plain words instead of letting the smaller number confuse.
+    $("statBackoff").hidden = !(stats.target && ctx > 0 && ctx < stats.target);
     $("statRoom").textContent = `${ctx.toLocaleString()} tokens`;
     $("statUsed").textContent =
       `${used.toLocaleString()} of ${ctx.toLocaleString()} tokens`;
@@ -1243,6 +1255,8 @@
     const targetCtx = Number($("advCtx").value);
     try {
       advanced = await invoke("save_advanced", { kvQuant, targetCtx });
+      stats.target = targetCtx;
+      refreshStats();
       $("advError").hidden = true;
       toast("Saved. The memory setting applies the next time the model starts.");
     } catch (error) {
@@ -1637,11 +1651,18 @@
             tickStats();
             return undefined;
           }
-          case "get_advanced":
+          case "get_advanced": {
+            // Mirror the real backend: the first read computes and persists
+            // a plausible RAM-derived target instead of leaving it null.
+            if (config && !config.target_ctx) {
+              config.target_ctx = 48828;
+              persist();
+            }
             return {
               kv_quant: (config && config.kv_quant) || "auto",
               target_ctx: (config && config.target_ctx) || null,
             };
+          }
           case "save_advanced": {
             if (config) {
               config.kv_quant = args.kvQuant === "auto" ? null : args.kvQuant;
