@@ -9,6 +9,7 @@
        references var() values defined in tokens.css). -->
   <link rel="stylesheet" href="fonts.css" />
   <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="vendor/highlight-github.css" id="hljsTheme" />
   <link rel="stylesheet" href="styles.css" />
   <script>
     /* Apply the stored theme before first paint so there is no light/dark
@@ -20,6 +21,10 @@
       var dark = mode === "dark" ||
         (mode !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
       document.documentElement.dataset.theme = dark ? "dark" : "light";
+      var hljsLink = document.getElementById("hljsTheme");
+      if (hljsLink) hljsLink.href = dark
+        ? "vendor/highlight-github-dark.css"
+        : "vendor/highlight-github.css";
     })();
   </script>
 </head>
@@ -91,6 +96,9 @@
 
   <div class="side-foot">
     <span class="local-badge"><span class="pulse-dot"></span>Runs entirely on your machine</span>
+    <button id="themeBtn" class="icon-btn foot-btn" type="button" title="Theme">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.6v1.7M8 12.7v1.7M1.6 8h1.7M12.7 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M12.5 3.5l-1.2 1.2M4.7 11.3l-1.2 1.2"/></svg>
+    </button>
   </div>
 </aside>
 
@@ -100,7 +108,13 @@
     <button id="sideToggle" class="icon-btn" title="Toggle sidebar (Ctrl+B)">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 3v10h11V3zM6 3v10"/></svg>
     </button>
+    <span id="topTitle" class="topbar-title"></span>
     <div class="topbar-spacer"></div>
+    <button id="modelChip" class="chip-top" aria-haspopup="menu" aria-expanded="false">
+      <span id="chipDot" class="chip-dot"></span>
+      <span id="modelName">LFM3-VL 2B Q4</span>
+      <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1.2 5 4.8l4-3.6"/></svg>
+    </button>
     <button id="advBtn" class="icon-btn" title="Advanced settings" aria-label="Advanced settings" aria-haspopup="dialog">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10.5" cy="11.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
     </button>
@@ -119,7 +133,7 @@
 
   <footer class="composer-wrap">
     <form id="composer" autocomplete="off">
-      <textarea id="input" rows="1" placeholder="Message Jerry…"></textarea>
+      <textarea id="input" rows="1" placeholder="Message Jerry..."></textarea>
       <button type="submit" id="sendBtn" title="Send (Enter)">
         <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <path d="M10 15.5V5M5.6 9.4 10 5l4.4 4.4"/>
@@ -129,12 +143,6 @@
 
     <!-- meta row -->
     <div class="meta-row">
-      <button id="modelChip" aria-haspopup="menu" aria-expanded="false">
-        <span id="chipDot" class="chip-dot"></span>
-        <span id="modelName">LFM3-VL 2B Q4</span>
-        <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1.2 5 4.8l4-3.6"/></svg>
-      </button>
-
       <button id="conversationsBtn" aria-label="New conversation" title="New conversation" class="icon-btn-sm">
         <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
           <path d="M10 4.5v11M4.5 10h11"/>
@@ -261,12 +269,20 @@
   </button>
 </div>
 
+<!-- Assistant message actions menu -->
+<div id="msgMenu" role="menu" aria-label="Message actions" hidden>
+  <button type="button" role="menuitem" data-act="copy-md">Copy as Markdown</button>
+  <button type="button" role="menuitem" data-act="select">Select text</button>
+</div>
+
 <!-- Hidden developer panel (Ctrl+Shift+Alt+D) -->
 <div id="devPanel" hidden></div>
 
 <!-- Toast -->
 <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 
+<script src="vendor/marked.min.js"></script>
+<script src="vendor/highlight.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

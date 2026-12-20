@@ -44,8 +44,21 @@
   };
 
   // Follow the OS while the preference is "system".
+  const syncHljsTheme = () => {
+    const link = document.getElementById("hljsTheme");
+    if (link) {
+      link.href =
+        resolveTheme(storedTheme()) === "dark"
+          ? "vendor/highlight-github-dark.css"
+          : "vendor/highlight-github.css";
+    }
+  };
+
   themeQuery.addEventListener("change", () => {
-    if (storedTheme() === "system") applyTheme("system");
+    if (storedTheme() === "system") {
+      applyTheme("system");
+      syncHljsTheme();
+    }
   });
 
   // Exposed for the settings screens (and Playwright checks).
@@ -59,9 +72,79 @@
         /* preview-only storage; ignore failures */
       }
       applyTheme(value);
+      syncHljsTheme();
       return value;
     },
   };
+
+  /* ============================================================
+     Markdown — on-device rendering of assistant replies with the
+     vendored marked + highlight.js (web/vendor/, pinned). Model
+     output is untrusted text, so: raw HTML tokens become visible
+     text (never markup), link schemes are allowlisted (marked 15
+     does not block javascript: itself — verified), and images are
+     never fetched (offline-first) — their alt text is shown.
+     ============================================================ */
+  const escapeHtml = (text) =>
+    String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
+  const ALLOWED_LINK_SCHEMES = ["http", "https", "mailto"];
+
+  if (window.marked) {
+    window.marked.use({
+      renderer: {
+        html({ text }) {
+          return escapeHtml(text);
+        },
+        link({ href, title, text, tokens, autolink }) {
+          const parsed = autolink ? escapeHtml(text) : this.parser.parseInline(tokens);
+          const scheme = /^\s*([a-z][a-z0-9+.-]*):/i.exec(href || "");
+          if (!scheme || !ALLOWED_LINK_SCHEMES.includes(scheme[1].toLowerCase())) {
+            return parsed; // keep the readable text, drop the anchor
+          }
+          let out = '<a href="' + escapeHtml(href) + '"';
+          if (title) out += ' title="' + escapeHtml(title) + '"';
+          return out + ' target="_blank" rel="noopener noreferrer">' + parsed + "</a>";
+        },
+        image({ text }) {
+          // No runtime image fetches from model output: show alt text.
+          return text ? "<em>" + escapeHtml(text) + "</em>" : "";
+        },
+      },
+    });
+  }
+
+  // Saved replies never change, so their rendered HTML is cached by
+  // content; streaming renders bypass the cache (their key would churn).
+  const mdCache = new Map();
+
+  function renderMarkdown(text, { cache = false } = {}) {
+    if (!window.marked) return escapeHtml(text || "");
+    const source = text || "";
+    if (cache) {
+      const hit = mdCache.get(source);
+      if (hit !== undefined) return hit;
+    }
+    const html = window.marked.parse(source);
+    if (cache) mdCache.set(source, html);
+    return html;
+  }
+
+  function highlightCode(root) {
+    if (!window.hljs) return;
+    for (const block of root.querySelectorAll("pre code")) {
+      try {
+        window.hljs.highlightElement(block);
+      } catch {
+        /* an unknown language must never break rendering */
+      }
+    }
+  }
 
   /* Where each file lives and how big it is — every URL and byte count was
    * verified live against the host before it went in. Keys match the
@@ -458,6 +541,7 @@
     const empty = $("emptyState");
     $("chatView").hidden = true;
     empty.hidden = false;
+    if ($("topTitle")) $("topTitle").textContent = "";
 
     const hasConversations = app.conversations.length > 0;
     empty.innerHTML = "";
@@ -469,14 +553,12 @@
 
     const title = document.createElement("h1");
     title.className = "greet";
-    title.textContent = hasConversations ? "Hello. I'm Jerry." : "No conversations yet";
+    title.textContent = "What would you like to explore?";
     empty.appendChild(title);
 
     const sub = document.createElement("p");
     sub.className = "sub";
-    sub.textContent = hasConversations
-      ? "What are we working on today?"
-      : "Start a new chat and I'll keep it safe on this computer.";
+    sub.textContent = "Ask Jerry anything. Your conversations stay on this device.";
     empty.appendChild(sub);
 
     if (!hasConversations) {
@@ -573,34 +655,199 @@
     view.innerHTML = "";
     view.hidden = false;
     $("emptyState").hidden = true;
+    if ($("topTitle")) $("topTitle").textContent = conversation.title || "New chat";
 
-    for (const message of conversation.messages || []) {
-      const row = document.createElement("div");
-      row.className = "msg-row " + (message.role || "assistant");
-      if (message.role === "user") {
-        const bubble = document.createElement("div");
-        bubble.className = "bubble";
-        bubble.textContent = message.content;
-        row.appendChild(bubble);
-      } else if (message.role === "system") {
-        const bubble = document.createElement("div");
-        bubble.className = "bubble system-bubble";
-        bubble.textContent = message.content;
-        row.appendChild(bubble);
-      } else {
-        const avatar = document.createElement("div");
-        avatar.className = "avatar-sm";
-        avatar.setAttribute("aria-hidden", "true");
-        const bubble = document.createElement("div");
-        bubble.className = "bubble";
-        bubble.textContent = message.content;
-        row.append(avatar, bubble);
-      }
+    (conversation.messages || []).forEach((message, index) => {
+      const row = buildMessageRow(message);
+      row.dataset.msgIndex = String(index);
       view.appendChild(row);
-    }
+    });
 
     const scroller = $("chatScroller");
     scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  // One row per message. Assistant replies are unbubbled reading
+  // columns (no avatar, no bubble — designsystem.md §8): markdown
+  // paragraphs at a comfortable width with hover-revealed actions.
+  function buildMessageRow(message) {
+    const row = document.createElement("div");
+    row.className = "msg-row " + (message.role || "assistant");
+
+    if (message.role === "user") {
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      bubble.textContent = message.content;
+      row.appendChild(bubble);
+      return row;
+    }
+
+    if (message.role === "system") {
+      const bubble = document.createElement("div");
+      bubble.className = "bubble system-bubble";
+      bubble.textContent = message.content;
+      row.appendChild(bubble);
+      return row;
+    }
+
+    const article = document.createElement("article");
+    article.className = "reply";
+
+    // Collapsible reasoning, collapsed by default; only rendered when
+    // the backend actually stored reasoning content for this message.
+    if (message.reasoning) {
+      const details = document.createElement("details");
+      details.className = "thinking";
+      const summary = document.createElement("summary");
+      summary.textContent = "Thinking";
+      const body = document.createElement("div");
+      body.className = "thinking-body";
+      body.textContent = message.reasoning;
+      details.append(summary, body);
+      article.appendChild(details);
+    }
+
+    const body = document.createElement("div");
+    body.className = "msg-md" + (message.pending ? " typing" : "");
+    body.innerHTML = renderMarkdown(message.content, { cache: !message.pending });
+    highlightCode(body);
+    article.appendChild(body);
+
+    if (!message.pending) {
+      article.appendChild(buildActions());
+    }
+
+    row.appendChild(article);
+    return row;
+  }
+
+  const ICON_COPY =
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 3.5v-1a1.6 1.6 0 0 0-1.6-1.6H4a1.6 1.6 0 0 0-1.6 1.6v4.9c0 .9.7 1.6 1.6 1.6h1"/></svg>';
+  const ICON_MORE =
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor"><circle cx="3.4" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.6" cy="8" r="1.2"/></svg>';
+
+  function buildActions() {
+    const bar = document.createElement("div");
+    bar.className = "msg-actions";
+    bar.innerHTML =
+      '<button type="button" class="act-btn" data-act="copy" title="Copy" aria-label="Copy reply">' +
+      ICON_COPY +
+      '</button><button type="button" class="act-btn" data-act="more" title="More actions" aria-label="More actions" aria-haspopup="menu">' +
+      ICON_MORE +
+      "</button>";
+    return bar;
+  }
+
+  /* ---------------- message actions ---------------- */
+
+  async function copyText(text, confirmMessage) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(confirmMessage);
+    } catch {
+      // Clipboard API can be unavailable (permissions / plain-browser
+      // preview) — fall back to the classic path so Copy always works.
+      try {
+        const helper = document.createElement("textarea");
+        helper.value = text;
+        helper.style.position = "fixed";
+        helper.style.opacity = "0";
+        document.body.appendChild(helper);
+        helper.select();
+        document.execCommand("copy");
+        helper.remove();
+        toast(confirmMessage);
+      } catch {
+        toast("Couldn't copy to the clipboard.");
+      }
+    }
+  }
+
+  let msgMenuTarget = null; // the .reply the open menu belongs to
+
+  function openMsgMenu(button, reply) {
+    const menu = $("msgMenu");
+    msgMenuTarget = reply;
+    menu.hidden = false;
+    const rect = button.getBoundingClientRect();
+    const menuWidth = 210;
+    let left = rect.right - menuWidth;
+    if (left < 8) left = 8;
+    let top = rect.bottom + 6;
+    if (top + menu.offsetHeight > window.innerHeight - 8) {
+      top = rect.top - menu.offsetHeight - 6;
+    }
+    menu.style.left = left + "px";
+    menu.style.top = top + "px";
+    menu.querySelector("button").focus();
+  }
+
+  function closeMsgMenu() {
+    $("msgMenu").hidden = true;
+    msgMenuTarget = null;
+  }
+
+  function handleActionClick(event) {
+    const button = event.target.closest(".act-btn");
+    if (!button) return;
+    const reply = button.closest(".reply");
+    if (!reply) return;
+    if (button.dataset.act === "copy") {
+      const text = reply.querySelector(".msg-md").innerText;
+      copyText(text, "Copied.");
+    } else if (button.dataset.act === "more") {
+      if (!$("msgMenu").hidden && msgMenuTarget === reply) closeMsgMenu();
+      else openMsgMenu(button, reply);
+    }
+  }
+
+  function wireMsgMenu() {
+    $("msgMenu").addEventListener("click", (event) => {
+      const button = event.target.closest("button[role='menuitem']");
+      if (!button || !msgMenuTarget) return;
+      const reply = msgMenuTarget;
+      const index = Number(reply.closest(".msg-row").dataset.msgIndex);
+      const message = app.current && app.current.messages[index];
+      if (button.dataset.act === "copy-md" && message) {
+        copyText(message.content || "", "Copied as Markdown.");
+      } else if (button.dataset.act === "select") {
+        const range = document.createRange();
+        range.selectNodeContents(reply.querySelector(".msg-md"));
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      closeMsgMenu();
+    });
+    document.addEventListener("click", (event) => {
+      if ($("msgMenu").hidden) return;
+      // Clicks on action buttons toggle the menu themselves — this
+      // closer must only react to genuinely outside clicks.
+      if (event.target.closest(".act-btn")) return;
+      if (!$("msgMenu").contains(event.target)) closeMsgMenu();
+    });
+  }
+
+  // Delegated chat interactions: links open in the OS browser (the
+  // webview must never navigate away), action buttons do their thing.
+  function wireChatView() {
+    $("chatView").addEventListener("click", (event) => {
+      const link = event.target.closest("a[href]");
+      if (link) {
+        event.preventDefault();
+        openExternal(link.getAttribute("href"));
+        return;
+      }
+      handleActionClick(event);
+    });
+  }
+
+  // Model output may contain links: open them through the OS browser
+  // instead of navigating the app webview away from Jerry.
+  function openExternal(url) {
+    invoke("open_external_link", { url }).catch(() => {
+      toast("Couldn't open that link.");
+    });
   }
 
   async function openConversation(id) {
@@ -686,8 +933,10 @@
 
   /* ---------------- replies ---------------- */
 
-  // Adds an empty assistant bubble to the open conversation and returns
-  // helpers that stream text into it.
+  // Adds an empty assistant reply to the open conversation and returns
+  // helpers that stream markdown into it. Parsing is throttled so fast
+  // token streams stay smooth; the saved reply gets the final cached
+  // render (with code highlighting) from renderConversation().
   function beginReplyBubble() {
     const conversation = app.current;
     conversation.messages.push({
@@ -699,18 +948,33 @@
     renderConversation(conversation);
     const rows = document.querySelectorAll("#chatView .msg-row.assistant");
     const row = rows[rows.length - 1];
-    const bubble = row ? row.querySelector(".bubble") : null;
-    if (bubble) bubble.classList.add("typing");
+    const body = row ? row.querySelector(".msg-md") : null;
+    if (body) body.classList.add("typing");
+    let latest = "";
+    let timer = null;
+    const paint = () => {
+      timer = null;
+      if (!body) return;
+      body.innerHTML = renderMarkdown(latest);
+      const scroller = $("chatScroller");
+      scroller.scrollTop = scroller.scrollHeight;
+    };
     return {
       append(text) {
-        if (!bubble) return;
-        bubble.classList.remove("typing");
-        bubble.textContent = text;
-        const scroller = $("chatScroller");
-        scroller.scrollTop = scroller.scrollHeight;
+        if (!body) return;
+        body.classList.remove("typing");
+        latest = text;
+        if (!timer) timer = setTimeout(paint, 70);
       },
       finish() {
-        if (bubble) bubble.classList.remove("typing");
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (body) {
+          body.classList.remove("typing");
+          body.innerHTML = renderMarkdown(latest);
+        }
       },
     };
   }
@@ -1357,6 +1621,36 @@
 
     $("newChatBtn").addEventListener("click", createConversation);
     $("composer").addEventListener("submit", handleSend);
+    wireChatView();
+    wireMsgMenu();
+
+    // Sidebar theme control: cycles light → dark → system, skipping any
+    // step that would resolve to the theme already on screen (so the
+    // first click from "system" always shows a visible change).
+    const themeBtn = $("themeBtn");
+    const THEME_LABELS = { light: "Light", dark: "Dark", system: "Match system" };
+    const refreshThemeTitle = () => {
+      themeBtn.title = "Theme: " + THEME_LABELS[window.JerryTheme.get()] + " — click to change";
+      themeBtn.setAttribute("aria-label", themeBtn.title);
+    };
+    refreshThemeTitle();
+    themeBtn.addEventListener("click", () => {
+      const cycle = ["light", "dark", "system"];
+      const current = window.JerryTheme.get();
+      const now = document.documentElement.dataset.theme;
+      const start = cycle.indexOf(current);
+      let chosen = current;
+      for (let step = 1; step <= cycle.length; step += 1) {
+        const candidate = cycle[(start + step) % cycle.length];
+        if (step === cycle.length || resolveTheme(candidate) !== now) {
+          chosen = candidate;
+          break;
+        }
+      }
+      window.JerryTheme.set(chosen);
+      refreshThemeTitle();
+      toast("Theme: " + THEME_LABELS[chosen]);
+    });
 
     $("input").addEventListener("input", (event) => {
       autosize(event.target);
@@ -1443,9 +1737,11 @@
       if (document.body.classList.contains("locked")) return;
       if ($("wizard").hidden === false) return;
       if (event.key === "Escape") {
-        // Esc closes the Advanced panel first, then backs out of the
-        // download popup — but never mid-download.
-        if (!$("advOverlay").hidden) {
+        // Esc closes the message menu first, then the Advanced panel,
+        // then backs out of the download popup — but never mid-download.
+        if (!$("msgMenu").hidden) {
+          closeMsgMenu();
+        } else if (!$("advOverlay").hidden) {
           closeAdvanced();
         } else if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
           closeDownloadPopup();
