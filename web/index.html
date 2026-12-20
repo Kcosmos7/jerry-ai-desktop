@@ -119,7 +119,7 @@
     <button id="advBtn" class="icon-btn" title="Advanced settings" aria-label="Advanced settings" aria-haspopup="dialog">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10.5" cy="11.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
     </button>
-    <button id="statsToggle" class="icon-btn" title="Show model stats" aria-label="Show model stats" aria-expanded="true" aria-controls="stats">
+    <button id="statsToggle" class="icon-btn" title="Show performance" aria-label="Show performance" aria-expanded="true" aria-controls="stats">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3 13V8M8 13V3.5M13 13v-6.5"/></svg>
     </button>
   </header>
@@ -161,11 +161,11 @@
   </footer>
 </main>
 
-<!-- ============ Stats sidebar (right) ============ -->
-<aside id="stats" aria-label="Model stats">
+<!-- ============ Stats sidebar (right) — Screen F: Performance ============ -->
+<aside id="stats" aria-label="Performance">
   <div class="stats-head">
-    <span class="stats-title">Model stats</span>
-    <button id="statsClose" class="icon-btn" type="button" aria-label="Hide model stats">&times;</button>
+    <span class="stats-title">Performance</span>
+    <button id="statsClose" class="icon-btn" type="button" aria-label="Hide performance">&times;</button>
   </div>
 
   <div class="stat-row">
@@ -177,11 +177,11 @@
     <span id="statSpeed" class="stat-value">&mdash;</span>
   </div>
   <div class="stat-row">
-    <span class="stat-label">Room</span>
+    <span class="stat-label">Context room</span>
     <span id="statRoom" class="stat-value">&mdash;</span>
   </div>
   <div class="stat-row stat-block">
-    <span class="stat-label">In use</span>
+    <span class="stat-label">Memory in use</span>
     <div class="stat-bar" aria-hidden="true"><div id="statBarFill" class="stat-bar-fill"></div></div>
     <span id="statUsed" class="stat-sub">&mdash;</span>
   </div>

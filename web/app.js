@@ -1604,7 +1604,7 @@
     $("statsToggle").setAttribute("aria-expanded", String(visible));
     $("statsToggle").setAttribute(
       "aria-label",
-      visible ? "Hide model stats" : "Show model stats",
+      visible ? "Hide performance" : "Show performance",
     );
     try {
       localStorage.setItem("jerry.stats", visible ? "on" : "off");

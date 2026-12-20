@@ -235,7 +235,8 @@ body:not(.stats-on) #stats { transform: translateX(102%); }
 }
 .stat-label { font-size: 13px; color: var(--muted); }
 .stat-value {
-  font-size: var(--fs-ui); font-weight: 600; color: var(--ink);
+  font-size: var(--fs-ui); font-weight: 500; color: var(--ink);
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums; text-align: right;
 }
 .stat-block { flex-direction: column; align-items: stretch; gap: 8px; }
