@@ -441,6 +441,15 @@ body:not(.stats-on) #stats { transform: translateX(102%); }
   max-width: 780px; width: 100%; margin: 0 auto;
   padding: 8px 24px 16px;
 }
+/* Spectrum host (designsystem.md §4/§9): spectrum.js fills this box
+   with the signature animation, painted below the form (z-index -1).
+   This padding is the rim the light flows through — around the outer
+   edge of the composer, never behind typed text. */
+.composer-host {
+  position: relative;
+  padding: 7px;
+  border-radius: calc(var(--r-composer) + 7px);
+}
 #composer {
   background: var(--surface);
   border: 1px solid var(--line);

@@ -1,0 +1,235 @@
+/* ============================================================
+   Jerry — Soft Spectrum (designsystem.md §4)
+   The signature flowing-light animation. Loaded by index.html;
+   all color values come from tokens.css (Appendix B) — this file
+   contains NO raw colors and no :root block of its own.
+
+   Technique: pure CSS, no canvas. A few oversized soft
+   radial-gradient "blobs" drift on long, unsynchronised transform
+   loops. Only transform/opacity animate, so the compositor does
+   every frame's work — no repaints, no filters, no layout work.
+   Colors blend by ordinary alpha overlap, which reads correctly
+   on both light and dark surfaces (blend modes would need a
+   different mode per theme).
+
+   Structure (created by spectrum.js):
+     .spectrum-layer    fills the host, carries the state machine
+       .spectrum-blob   static position/size + per-state transition
+         .spectrum-flow  gradient lobes + the endless drift
+       .spectrum-pulse  generating-only breathing wash
+       .spectrum-error  one-shot restrained --error wash
+   ============================================================ */
+
+/* --- Layer -------------------------------------------------- */
+
+.spectrum-layer {
+  position: absolute;
+  inset: 0;
+  /* Paints above the host's own background but below all of its
+     content, so text can never be covered. spectrum.js gives the
+     host `isolation: isolate` so this holds even when the host
+     does not itself create a stacking context. */
+  z-index: -1;
+  overflow: hidden;        /* clip blobs to the host's box */
+  border-radius: inherit;  /* follow the composer/dialog rounding */
+  pointer-events: none;    /* clicks and typing pass straight through */
+  opacity: .5;             /* idle baseline: ambient, barely-there */
+  transition: opacity 900ms cubic-bezier(.4, 0, .2, 1);
+}
+
+.spectrum-layer[data-state="idle"]        { opacity: .5; }
+.spectrum-layer[data-state="thinking"]    { opacity: .72; } /* brighter… */
+.spectrum-layer[data-state="generating"]  { opacity: .88; } /* …and brighter */
+.spectrum-layer[data-state="completed"] {
+  opacity: .5;
+  /* "eases back to idle": a long settle, not a step down */
+  transition-duration: 1600ms;
+}
+.spectrum-layer[data-state="error"] {
+  opacity: .45;           /* calm the field so the error wash reads */
+  transition-duration: 700ms;
+}
+
+/* --- Blobs: position (static) + state transition (wrapper) ---- */
+
+.spectrum-blob {
+  position: absolute;
+  /* The wrapper only ever transitions; the inner .spectrum-flow
+     owns the endless animation, so the two never fight over the
+     `transform` property. */
+  transition: transform 900ms cubic-bezier(.4, 0, .2, 1);
+}
+
+/* Sizes are % of the host in BOTH axes: on a tall welcome area the
+   blobs read as circles; on a short wide composer they stretch into
+   soft bands that follow the edge. Depth comes from per-blob alpha. */
+.spectrum-blob.b1 { left: -10%; top: -26%; width: 62%; height: 64%; opacity: .95; }
+.spectrum-blob.b2 { left:  42%; top: -30%; width: 68%; height: 70%; opacity: .85; }
+.spectrum-blob.b3 { left:  -6%; top:  44%; width: 56%; height: 60%; opacity: .9; }
+.spectrum-blob.b4 { left:  46%; top:  42%; width: 64%; height: 66%; opacity: .8; }
+
+/* Thinking: the whole field leans and drifts one way — directional. */
+.spectrum-layer[data-state="thinking"] .spectrum-blob {
+  transform: translate3d(7%, -4%, 0) scale(1.07) skewX(-7deg);
+}
+/* Generating: opened up wider and shifted; faster flow comes from
+   the playback rate spectrum.js sets, plus the pulse wash below. */
+.spectrum-layer[data-state="generating"] .spectrum-blob {
+  transform: translate3d(-4%, 4%, 0) scale(1.15);
+}
+/* Error: a slight contraction — a held breath, not an alarm. */
+.spectrum-layer[data-state="error"] .spectrum-blob {
+  transform: scale(.97);
+}
+.spectrum-layer[data-state="completed"] .spectrum-blob {
+  transition-duration: 1600ms; /* same long settle as the layer */
+}
+
+/* --- Flows: two gradient lobes each + endless drift ----------- */
+
+.spectrum-flow {
+  position: absolute;
+  inset: -18%;             /* larger than the wrapper so drift never
+                              reveals the wrapper's (empty) box */
+  will-change: transform;  /* promote once; the loop never stops */
+  /* ease-in-out is applied per keyframe segment: the blob gently
+     decelerates into every waypoint, which is what makes the motion
+     feel liquid instead of metronomic. */
+  animation-timing-function: ease-in-out;
+}
+
+/* Two offset lobes per flow: each blob carries a primary and a
+   secondary hue, so overlap mixes the five spectrum colors into
+   in-between tints instead of five flat circles. `closest-side`
+   + a transparent stop before 100% means the gradient fully fades
+   inside its own box — no rectangular gradient edges anywhere. */
+.spectrum-blob.b1 .spectrum-flow {
+  animation: spec-drift-a 30s ease-in-out infinite;
+  background:
+    radial-gradient(closest-side, var(--spec-coral) 0%, transparent 72%) 30% 32% / 80% 80% no-repeat,
+    radial-gradient(closest-side, var(--spec-violet) 4%, transparent 70%) 72% 70% / 60% 60% no-repeat;
+}
+.spectrum-blob.b2 .spectrum-flow {
+  animation: spec-drift-b 38s ease-in-out infinite;
+  background:
+    radial-gradient(closest-side, var(--spec-blue) 0%, transparent 72%) 65% 35% / 85% 85% no-repeat,
+    radial-gradient(closest-side, var(--spec-jade) 4%, transparent 68%) 25% 70% / 55% 55% no-repeat;
+}
+.spectrum-blob.b3 .spectrum-flow {
+  animation: spec-drift-c 34s ease-in-out infinite;
+  background:
+    radial-gradient(closest-side, var(--spec-yellow) 0%, transparent 70%) 40% 65% / 75% 75% no-repeat,
+    radial-gradient(closest-side, var(--spec-violet) 4%, transparent 68%) 75% 25% / 58% 58% no-repeat;
+}
+/* Reuses drift-b at a much longer period so b2 and b4 slowly drift
+   out of phase with each other — organic, not synchronised. */
+.spectrum-blob.b4 .spectrum-flow {
+  animation: spec-drift-b 46s ease-in-out infinite;
+  background:
+    radial-gradient(closest-side, var(--spec-jade) 0%, transparent 72%) 60% 60% / 70% 70% no-repeat,
+    radial-gradient(closest-side, var(--spec-coral) 4%, transparent 68%) 25% 30% / 62% 62% no-repeat;
+}
+
+/* Drift paths. Each waypoint eases in and out; 100% is literally
+   identical to 0% so the loop closes with no jump. Rotation is a
+   small oscillation, not a full turn: a full turn would sweep the
+   (host-shaped, often wide) gradient box around and read as a
+   rotating ellipse rather than flowing light. Angles differ per
+   path so the lobes never rotate in lockstep. */
+@keyframes spec-drift-a {
+  0%   { transform: translate3d(0, 0, 0) rotate(-6deg) scale(1); }
+  25%  { transform: translate3d(16%, -12%, 0) rotate(5deg) scale(1.1); }
+  50%  { transform: translate3d(6%, 15%, 0) rotate(9deg) scale(.94); }
+  75%  { transform: translate3d(-13%, 4%, 0) rotate(-3deg) scale(1.07); }
+  100% { transform: translate3d(0, 0, 0) rotate(-6deg) scale(1); }
+}
+@keyframes spec-drift-b {
+  0%   { transform: translate3d(0, 0, 0) rotate(8deg) scale(1.04); }
+  25%  { transform: translate3d(-15%, 10%, 0) rotate(-4deg) scale(.95); }
+  50%  { transform: translate3d(12%, 16%, 0) rotate(-10deg) scale(1.12); }
+  75%  { transform: translate3d(4%, -14%, 0) rotate(2deg) scale(.98); }
+  100% { transform: translate3d(0, 0, 0) rotate(8deg) scale(1.04); }
+}
+@keyframes spec-drift-c {
+  0%   { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
+  33%  { transform: translate3d(-12%, -10%, 0) rotate(-7deg) scale(1.09); }
+  66%  { transform: translate3d(14%, 8%, 0) rotate(6deg) scale(.93); }
+  100% { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
+}
+
+/* --- Pulse: the generating-only breathing wash ---------------- */
+
+.spectrum-pulse {
+  position: absolute;
+  inset: -8%;
+  opacity: 0;
+  /* Opacity is transition-controlled (smooth in/out of generating);
+     the endless animation only touches transform, so the two never
+     fight over the same property. */
+  transition: opacity 800ms ease;
+  animation: spec-breathe 3.6s ease-in-out infinite;
+  background:
+    radial-gradient(closest-side, var(--spec-yellow) 0%, transparent 70%) 48% 52% / 58% 74% no-repeat,
+    radial-gradient(closest-side, var(--spec-blue) 0%, transparent 68%) 34% 44% / 44% 58% no-repeat;
+}
+.spectrum-layer[data-state="generating"] .spectrum-pulse { opacity: .4; }
+.spectrum-layer[data-state="completed"] .spectrum-pulse {
+  transition-duration: 1400ms; /* the wash relaxes away slowly */
+}
+
+@keyframes spec-breathe {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.07); }
+}
+
+/* --- Error: one brief, restrained indication ------------------ */
+
+.spectrum-error {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background: radial-gradient(closest-side, var(--error) 0%, transparent 72%);
+  transition: opacity 500ms ease;
+}
+/* One soft rise-and-fade (~1.9s) — an acknowledgement, not an
+   alarm flash. Uses the theme's muted --error, never a raw red. */
+.spectrum-layer[data-state="error"] .spectrum-error {
+  animation: spec-error-once 1.9s ease-in-out 1;
+}
+@keyframes spec-error-once {
+  0%   { opacity: 0; }
+  16%  { opacity: .4; }
+  100% { opacity: 0; }
+}
+
+/* --- Pause (window hidden / host off-screen) ------------------ */
+
+.spectrum-layer.is-paused,
+.spectrum-layer.is-paused * {
+  animation-play-state: paused; /* toggled by spectrum.js */
+}
+
+/* --- Reduced motion: one static gradient frame ---------------- */
+
+/* Must come last and use !important: the [data-state=...] rules
+   above have higher specificity and would otherwise keep the
+   transitions (and the pulse/error loops) alive. Blobs rest at
+   their base positions — a still, fully composed gradient — and
+   states stay distinguishable via the static opacity/transform
+   values above. */
+@media (prefers-reduced-motion: reduce) {
+  .spectrum-flow,
+  .spectrum-pulse,
+  .spectrum-error {
+    animation: none !important;
+    will-change: auto;      /* nothing is animating; don't hold layers */
+  }
+  .spectrum-layer,
+  .spectrum-blob,
+  .spectrum-pulse,
+  .spectrum-error {
+    transition: none !important; /* state changes snap instead of glide */
+  }
+  /* Error still needs its indication: a steady soft glow. */
+  .spectrum-layer[data-state="error"] .spectrum-error { opacity: .35; }
+}

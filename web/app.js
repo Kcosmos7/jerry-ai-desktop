@@ -78,6 +78,80 @@
   };
 
   /* ============================================================
+     Soft Spectrum (designsystem.md §4) — the signature animation.
+     spectrum.js owns the layers and the performance contract
+     (visibility/off-screen pause, reduced-motion fallback); this
+     section only attaches the three permitted hosts and drives
+     their state from real app events. Presentation only — no
+     invoke calls here.
+     ============================================================ */
+  const spectrum = { composer: null, welcome: null, gate: null };
+  let composerSpectrumTimer = null;
+  let gateSpectrumTimer = null;
+
+  function attachSpectrum() {
+    if (!window.JerrySpectrum) return;
+    const attach = (el) => {
+      if (!el) return null;
+      try {
+        return window.JerrySpectrum.attach(el);
+      } catch (error) {
+        console.error("spectrum attach failed", error);
+        return null;
+      }
+    };
+    // Composer rim + welcome backdrop + unlock card (§4 placement:
+    // never behind messages, never across the whole application).
+    spectrum.composer = attach(document.querySelector(".composer-host"));
+    spectrum.welcome = attach($("emptyState"));
+    spectrum.gate = attach(document.querySelector(".gate-card"));
+  }
+
+  // The composer follows the reply lifecycle: thinking before the
+  // first token, generating while tokens stream, then a completed
+  // or error moment that eases back to idle so the next send starts
+  // from the ambient baseline.
+  function setComposerSpectrum(state) {
+    if (composerSpectrumTimer) {
+      clearTimeout(composerSpectrumTimer);
+      composerSpectrumTimer = null;
+    }
+    if (!spectrum.composer) return;
+    spectrum.composer.setState(state);
+    if (state === "completed" || state === "error") {
+      composerSpectrumTimer = setTimeout(() => {
+        composerSpectrumTimer = null;
+        if (spectrum.composer) spectrum.composer.setState("idle");
+      }, state === "completed" ? 2000 : 2400);
+    }
+  }
+
+  // The unlock card washes briefly on a failed passcode (the text
+  // carries the message; the wash is atmosphere). clearGateError()
+  // returns it to idle as the next attempt starts, which is also
+  // what lets a later failure re-trigger the one-shot wash.
+  function setGateSpectrumError() {
+    if (gateSpectrumTimer) {
+      clearTimeout(gateSpectrumTimer);
+      gateSpectrumTimer = null;
+    }
+    if (!spectrum.gate) return;
+    spectrum.gate.setState("error");
+    gateSpectrumTimer = setTimeout(() => {
+      gateSpectrumTimer = null;
+      if (spectrum.gate) spectrum.gate.setState("idle");
+    }, 2400);
+  }
+
+  function resetGateSpectrum() {
+    if (gateSpectrumTimer) {
+      clearTimeout(gateSpectrumTimer);
+      gateSpectrumTimer = null;
+    }
+    if (spectrum.gate) spectrum.gate.setState("idle");
+  }
+
+  /* ============================================================
      Markdown — on-device rendering of assistant replies with the
      vendored marked + highlight.js (web/vendor/, pinned). Model
      output is untrusted text, so: raw HTML tokens become visible
@@ -287,10 +361,12 @@
     const el = $("gateError");
     el.textContent = message;
     el.hidden = false;
+    setGateSpectrumError();
   }
 
   function clearGateError() {
     $("gateError").hidden = true;
+    resetGateSpectrum();
   }
 
   function showGate(mode) {
@@ -995,6 +1071,7 @@
     const view = beginReplyBubble();
     let received = "";
     stats.phase = "reading";
+    setComposerSpectrum("thinking");
     stats.live = null;
     refreshStats();
     try {
@@ -1013,6 +1090,7 @@
           stats.live.tokens += 1;
           if (stats.phase !== "writing") {
             stats.phase = "writing";
+            setComposerSpectrum("generating");
             refreshStats();
           }
           received += delta;
@@ -1035,12 +1113,14 @@
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
+      setComposerSpectrum("completed");
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
       stats.live = null;
       refreshStats();
       dropPendingReply();
+      setComposerSpectrum("error");
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1053,6 +1133,7 @@
     const reply =
       "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
     stats.phase = "reading";
+    setComposerSpectrum("thinking");
     stats.live = null;
     refreshStats();
     try {
@@ -1061,6 +1142,7 @@
       // outlast one stats tick, so "Reading your message…" is observable).
       await new Promise((resolve) => setTimeout(resolve, 900));
       stats.phase = "writing";
+      setComposerSpectrum("generating");
       refreshStats();
       for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
         await new Promise((resolve) => setTimeout(resolve, 26));
@@ -1082,12 +1164,14 @@
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
+      setComposerSpectrum("completed");
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
       stats.live = null;
       refreshStats();
       dropPendingReply();
+      setComposerSpectrum("error");
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1761,6 +1845,7 @@
 
   async function boot() {
     wireEvents();
+    attachSpectrum();
     // The stats panel is on by default; respect an explicit opt-out.
     let storedStats = null;
     try {
