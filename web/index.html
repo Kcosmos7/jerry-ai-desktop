@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="vendor/highlight-github.css" id="hljsTheme" />
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="spectrum.css" />
+  <link rel="stylesheet" href="dashboard.css" />
   <script>
     /* Apply the stored theme before first paint so there is no light/dark
        flash. Must set data-theme on <html> — tokens.css legacy aliases
@@ -312,17 +313,23 @@
   </div>
 </div>
 
-<!-- Advanced dashboard workspace (Screen H) — full views land with dashboard.js -->
-<div id="dashOverlay" class="overlay dl-overlay" hidden>
-  <div class="adv-card" role="dialog" aria-modal="true" aria-labelledby="dashTitle">
-    <h2 id="dashTitle" class="dl-title">Advanced dashboard</h2>
-    <p class="adv-sub">Real telemetry from your model engine.</p>
-    <div id="dashRoot" class="dash-root"></div>
-    <div class="adv-footer">
-      <button id="dashClose" class="btn-ghost" type="button">Close</button>
+<!-- Advanced dashboard workspace (Screen H) — a full workspace, not a
+     dialog: its own header + navigation, mounted by app.js via
+     JerryDashboard.mount(#dashRoot). -->
+<div id="dashOverlay" hidden>
+  <header class="dash-bar">
+    <div class="dash-bar-left">
+      <h2 id="dashTitle">Advanced dashboard</h2>
+      <span id="dashSub" class="dash-bar-sub">Real numbers from your model engine.</span>
     </div>
-    <button id="dashCloseX" class="dl-x" type="button" aria-label="Close">&times;</button>
-  </div>
+    <button id="dashClose" class="icon-btn" type="button" aria-label="Close dashboard">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none"
+           stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <path d="M4 4l8 8M12 4l-8 8"/>
+      </svg>
+    </button>
+  </header>
+  <div id="dashRoot"></div>
 </div>
 
 <!-- Model picker popover -->
@@ -364,6 +371,7 @@
 <script src="vendor/marked.min.js"></script>
 <script src="vendor/highlight.min.js"></script>
 <script src="spectrum.js"></script>
+<script src="dashboard.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

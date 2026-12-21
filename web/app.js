@@ -1114,6 +1114,7 @@
       renderConversation(updated);
       renderSidebar();
       setComposerSpectrum("completed");
+      dashLastError = null;
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
@@ -1121,6 +1122,7 @@
       refreshStats();
       dropPendingReply();
       setComposerSpectrum("error");
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1165,6 +1167,7 @@
       renderConversation(updated);
       renderSidebar();
       setComposerSpectrum("completed");
+      dashLastError = null;
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
@@ -1172,6 +1175,7 @@
       refreshStats();
       dropPendingReply();
       setComposerSpectrum("error");
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1559,6 +1563,8 @@
       stats.lastTps !== null ? `${stats.lastTps.toFixed(1)} t/s` : "—";
 
     renderBusyStrip(snapshot);
+    // The dashboard mirrors every live number while it's open.
+    refreshDashboard();
   }
 
   // The busy strip: reading the prompt (with progress when the engine
@@ -1719,27 +1725,81 @@
   }
 
   // The Advanced dashboard workspace (Screen H). The dashboard module
-  // (web/dashboard.js) owns the views; app.js only shows/hides the
-  // shell and hands it the container.
-  function openAdvancedDashboard() {
+  // (web/dashboard.js) owns the views; app.js shows/hides the shell,
+  // fetches the real numbers, and hands them over on every refresh.
+  // Nothing here is invented: absent data renders as "not measured yet".
+  let dashOpen = false;
+  let dashTimer = null;
+  let dashTelemetry = null; // { records } from get_telemetry
+  let dashAdvanced = null;  // from get_advanced
+  let dashLastError = null; // plain-language failure of the latest request
+
+  async function fetchDashboardExtras() {
+    const [telemetry, advanced] = await Promise.all([
+      invoke("get_telemetry").catch(() => null),
+      invoke("get_advanced").catch(() => null),
+    ]);
+    if (telemetry && Array.isArray(telemetry.records)) dashTelemetry = telemetry;
+    if (advanced) dashAdvanced = advanced;
+  }
+
+  function buildDashboardData() {
+    const model = MODELS.find((m) => m.key === app.selectedModel) || MODELS[0];
+    const snapshot = stats.last;
+    const configured = modelIsConfigured(model);
+    const ctx = snapshot && snapshot.ctx ? snapshot.ctx : 0;
+    const starting = stats.phase !== null && !(snapshot && snapshot.running);
+    return {
+      model: { name: model.label, configured },
+      engine: {
+        running: !!(snapshot && snapshot.running),
+        starting,
+        // The sidebar's "memory was tight" condition, reused verbatim.
+        backoff: !!(stats.target && ctx > 0 && ctx < stats.target),
+      },
+      stats: snapshot || null,
+      tps: stats.lastTps,
+      advanced: dashAdvanced,
+      telemetry: dashTelemetry,
+      lastError: dashLastError,
+    };
+  }
+
+  function refreshDashboard() {
+    if (!dashOpen || !window.JerryDashboard) return;
+    window.JerryDashboard.render(buildDashboardData());
+  }
+
+  async function openAdvancedDashboard() {
     const overlay = $("dashOverlay");
-    if (overlay.hidden) {
-      overlay.hidden = false;
-      if (window.JerryDashboard && typeof window.JerryDashboard.mount === "function") {
-        window.JerryDashboard.mount(overlay.querySelector("#dashRoot"));
-      }
-    } else {
-      const root = overlay.querySelector("#dashRoot");
-      if (root && typeof window.JerryDashboard.destroy === "function") {
-        window.JerryDashboard.destroy();
-      }
-      overlay.hidden = true;
-    }
+    if (!overlay.hidden) return;
+    dashOpen = true;
+    overlay.hidden = false;
+    requestAnimationFrame(() => overlay.classList.add("open"));
+    if (window.JerryDashboard) window.JerryDashboard.mount($("dashRoot"));
+    await fetchDashboardExtras();
+    refreshDashboard();
+    // Numbers move while the workspace is open: re-pull telemetry (new
+    // requests can land) on a slow tick; live stats arrive via renderStats.
+    dashTimer = setInterval(async () => {
+      await fetchDashboardExtras();
+      refreshDashboard();
+    }, 3000);
+    $("dashClose").focus();
   }
 
   function closeAdvancedDashboard() {
     const overlay = $("dashOverlay");
+    if (overlay.hidden) return;
+    dashOpen = false;
+    if (dashTimer) {
+      clearInterval(dashTimer);
+      dashTimer = null;
+    }
+    overlay.classList.remove("open");
     overlay.hidden = true;
+    if (window.JerryDashboard) window.JerryDashboard.destroy();
+    $("advDashBtn").focus();
   }
 
   /* ---------------- wiring ---------------- */
@@ -1851,10 +1911,7 @@
     $("advDashBtn").addEventListener("click", openAdvancedDashboard);
     $("sideDashBtn").addEventListener("click", openAdvancedDashboard);
     $("dashClose").addEventListener("click", closeAdvancedDashboard);
-    $("dashCloseX").addEventListener("click", closeAdvancedDashboard);
-    $("dashOverlay").addEventListener("click", (event) => {
-      if (event.target === $("dashOverlay")) closeAdvancedDashboard();
-    });
+    // The workspace is full-screen: there is no backdrop to click.
     for (const button of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
       button.addEventListener("click", () => {
         for (const other of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
@@ -1941,10 +1998,13 @@
       if (document.body.classList.contains("locked")) return;
       if ($("wizard").hidden === false) return;
       if (event.key === "Escape") {
-        // Esc closes the message menu first, then the Advanced panel,
-        // then backs out of the download popup — but never mid-download.
+        // Esc closes the message menu first, then the Advanced
+        // dashboard, then General settings, then the Advanced panel —
+        // but never mid-download.
         if (!$("msgMenu").hidden) {
           closeMsgMenu();
+        } else if (!$("dashOverlay").hidden) {
+          closeAdvancedDashboard();
         } else if (!$("genOverlay").hidden) {
           closeGeneral();
         } else if (!$("advOverlay").hidden) {
@@ -2073,6 +2133,37 @@
     let mockRead = 0;
     const MOCK_CTX = 4096;
 
+    // The engine's room follows the user's target setting — the real
+    // backend starts the engine with that context (backing off only
+    // when RAM is short, which the preview never is).
+    function mockCtx() {
+      const target = config && config.target_ctx;
+      return typeof target === "number" && target > 0 ? target : MOCK_CTX;
+    }
+
+    // Shaped telemetry for the dashboard preview. The real app renders
+    // only engine-measured records; this exists so every rendering path
+    // (success, failure, sparse history) can be seen without Tauri.
+    const telemetryRecords = [];
+    function mockTelemetry() {
+      return telemetryRecords.slice(-50);
+    }
+    function recordMockRequest(ok, error) {
+      const now = Date.now();
+      const duration = 1400 + Math.round(Math.random() * 2600);
+      telemetryRecords.push({
+        started_at_ms: now - duration,
+        ttft_ms: 320 + Math.round(Math.random() * 700),
+        duration_ms: duration,
+        ok,
+        error: ok ? null : error || "The model engine stopped responding.",
+        reply_chars: ok ? 240 + Math.round(Math.random() * 600) : 0,
+        prompt_tokens: 300 + Math.round(Math.random() * 400),
+        generated_tokens: ok ? 90 + Math.round(Math.random() * 260) : 0,
+      });
+      if (telemetryRecords.length > 50) telemetryRecords.shift();
+    }
+
     function tickStats() {
       if (!statsChannel || !statsChannel.onmessage) return;
       const reading = stats.phase === "reading";
@@ -2082,11 +2173,11 @@
       if (reading || writing) mockStarted = true;
       if ((reading || writing) && !mockPhase) mockRead = 0; // fresh reply
       if (reading) mockRead = Math.min(320, mockRead + 46);
-      if (writing) mockUsed = Math.min(MOCK_CTX - 240, mockUsed + 11);
+      if (writing) mockUsed = Math.min(mockCtx() - 240, mockUsed + 11);
       mockPhase = stats.phase;
       statsChannel.onmessage({
         running: mockStarted,
-        ctx: MOCK_CTX,
+        ctx: mockCtx(),
         used: mockStarted ? mockUsed : 0,
         processing: reading || writing,
         prefill_done: reading ? mockRead : writing ? 320 : 0,
@@ -2174,6 +2265,9 @@
               content: args.content,
               ts: now(),
             });
+            // A completed assistant reply stands in for a finished
+            // request, so the dashboard history grows as you chat.
+            if (args.role === "assistant") recordMockRequest(true);
             conversation.updated = now();
             persist();
             return clone(conversation);
@@ -2247,6 +2341,12 @@
               kv_quant: "auto",
               target_ctx: 48828,
             };
+          }
+          case "get_telemetry": {
+            // Preview only: a few shaped records so the dashboard's
+            // real rendering paths can be exercised. The app itself
+            // always shows numbers measured by the engine.
+            return { records: mockTelemetry() };
           }
           default:
             throw "Unknown mock command: " + command;

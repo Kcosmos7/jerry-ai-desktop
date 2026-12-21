@@ -1,0 +1,184 @@
+/* ============================================================
+   Jerry — Advanced dashboard (designsystem.md §13 / Appendix B)
+   Visuals for the Screen H workspace. Every color, font and
+   timing comes from tokens.css — no raw values here.
+   ============================================================ */
+
+#dashOverlay {
+  position: fixed; inset: 0; z-index: 120;
+  background: var(--bg);
+  display: grid; grid-template-rows: auto 1fr;
+  opacity: 0; transition: opacity var(--t-fade, 240ms) var(--ease, ease);
+}
+#dashOverlay[hidden] { display: none; }
+#dashOverlay.open { opacity: 1; }
+
+/* ---- workspace chrome ---------------------------------------- */
+
+.dash-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--sp-3, 12px);
+  padding: var(--sp-3, 12px) var(--sp-6, 24px);
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.dash-bar-left { display: flex; align-items: baseline; gap: var(--sp-3, 12px); min-width: 0; }
+.dash-bar h2 {
+  margin: 0; font-size: var(--fs-title, 20px); font-weight: 700;
+  color: var(--ink); letter-spacing: -0.01em;
+}
+.dash-bar-sub {
+  font-size: var(--fs-meta, 12px); color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+#dashRoot { min-height: 0; overflow: auto; }
+.dash { display: flex; flex-direction: column; min-height: 100%; }
+
+/* ---- navigation ----------------------------------------------- */
+
+.dash-nav {
+  display: flex; gap: var(--sp-1, 4px);
+  padding: var(--sp-4, 16px) var(--sp-6, 24px) 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  position: sticky; top: 0; z-index: 1;
+}
+.dash-tab {
+  appearance: none; border: none; background: none;
+  font: inherit; font-size: var(--fs-body, 14px); font-weight: 600;
+  color: var(--muted); cursor: pointer;
+  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border-radius: var(--r-sm, 8px) var(--r-sm, 8px) 0 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  transition: color var(--t-hover, 140ms), background var(--t-hover, 140ms);
+}
+.dash-tab:hover { color: var(--ink); background: var(--hover); }
+.dash-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.dash-tab[aria-selected="true"] {
+  color: var(--accent); border-bottom-color: var(--accent);
+}
+
+/* ---- panel ---------------------------------------------------- */
+
+.dash-panel {
+  flex: 1; min-height: 0;
+  padding: var(--sp-6, 24px);
+  max-width: 1080px; width: 100%;
+}
+.dash-view { display: flex; flex-direction: column; gap: var(--sp-6, 24px); }
+
+.dash-section-head { margin-top: var(--sp-2, 8px); }
+.dash-section-title {
+  margin: 0; font-size: var(--fs-small, 13px); font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted);
+}
+
+/* ---- metric cards --------------------------------------------- */
+
+.dash-grid {
+  display: grid; gap: var(--sp-3, 12px);
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+.dash-card {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md, 12px);
+  padding: var(--sp-4, 16px);
+  display: flex; flex-direction: column; gap: var(--sp-1, 4px);
+  min-width: 0;
+}
+.dash-card-label {
+  font-size: var(--fs-meta, 12px); font-weight: 600; color: var(--muted);
+}
+.dash-card-value {
+  font-family: var(--font-mono, monospace);
+  font-size: var(--fs-stat, 22px); font-weight: 600; color: var(--ink);
+  letter-spacing: -0.01em; overflow-wrap: anywhere;
+}
+.dash-card-note {
+  font-size: var(--fs-meta, 12px); color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.dash-dot {
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--faint); align-self: flex-start;
+  margin-bottom: var(--sp-1, 4px);
+}
+.dash-dot[data-kind="ok"] { background: var(--success); }
+.dash-dot[data-kind="busy"] { background: var(--warning); }
+
+/* ---- label/value rows ----------------------------------------- */
+
+.dash-rows {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md, 12px);
+  overflow: hidden;
+}
+.dash-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: var(--sp-4, 16px);
+  padding: var(--sp-3, 12px) var(--sp-4, 16px);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-body, 14px);
+}
+.dash-row:last-child { border-bottom: none; }
+.dash-row-label { color: var(--muted); flex-shrink: 0; }
+.dash-row-value {
+  color: var(--ink); font-weight: 600; text-align: right;
+  font-family: var(--font-mono, monospace);
+  overflow-wrap: anywhere;
+}
+
+/* ---- notes, warnings, errors ---------------------------------- */
+
+.dash-empty {
+  margin: 0; font-size: var(--fs-small, 13px); color: var(--muted);
+  max-width: 56ch; line-height: 1.5;
+}
+.dash-warning {
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warning) 34%, transparent);
+  border-radius: var(--r-md, 12px);
+  padding: var(--sp-4, 16px);
+  display: flex; flex-direction: column; gap: var(--sp-1, 4px);
+}
+.dash-warning-title { font-size: var(--fs-small, 13px); font-weight: 700; color: var(--ink); }
+.dash-warning-body { font-size: var(--fs-small, 13px); color: var(--muted); line-height: 1.5; }
+
+.dash-errors { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--sp-2, 8px); }
+.dash-error-item {
+  display: flex; gap: var(--sp-3, 12px); align-items: baseline;
+  font-size: var(--fs-small, 13px);
+}
+.dash-error-time {
+  font-family: var(--font-mono, monospace); color: var(--muted);
+  flex-shrink: 0;
+}
+.dash-error-text { color: var(--ink); overflow-wrap: anywhere; }
+
+/* ---- request history graph (real durations only) --------------- */
+
+.dash-graph {
+  display: flex; align-items: flex-end; gap: 3px;
+  height: 132px;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--r-md, 12px);
+  padding: var(--sp-3, 12px);
+}
+.dash-graph-bar {
+  flex: 1; min-width: 6px; max-width: 26px;
+  background: var(--accent); border-radius: 3px 3px 0 0;
+  opacity: 0.85;
+  transition: opacity var(--t-hover, 140ms);
+}
+.dash-graph-bar:hover { opacity: 1; }
+.dash-graph-bar[data-ok="false"] { background: var(--error); }
+.dash-graph-legend { display: flex; justify-content: space-between; gap: var(--sp-3, 12px); }
+.dash-graph-caption { font-size: var(--fs-meta, 12px); color: var(--muted); }
+
+@media (max-width: 720px) {
+  .dash-nav { overflow-x: auto; }
+  .dash-panel { padding: var(--sp-4, 16px); }
+  .dash-grid { grid-template-columns: 1fr; }
+}
