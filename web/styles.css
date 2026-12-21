@@ -68,7 +68,15 @@ body.stats-on #main { margin-right: var(--stats-w); }
 
 /* ============ Sidebar ============ */
 
-.side-head { padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.side-head {
+  position: relative;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+/* Only exists while the panel is floating over the conversation — the
+   topbar toggle that normally closes it is underneath at that width.
+   Specificity has to beat `.icon-btn { display: grid }`, which is
+   declared later in this file. */
+#sideClose { display: none; position: absolute; top: -4px; right: 0; font-size: 21px; line-height: 1; }
 
 .brand { display: flex; align-items: center; gap: 9px; padding: 2px 8px 14px; }
 .mark {
@@ -893,16 +901,65 @@ body:not(.stats-on) #stats { transform: translateX(102%); }
   font-size: 12.5px; color: var(--faint); text-align: center;
 }
 
-/* ============ Motion preferences & small screens ============ */
+/* ============ Motion preferences & narrow windows ============ */
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }
 
+/* designsystem.md §5: "At narrow widths, sidebars should become overlays
+   or collapsible panels rather than crushing the conversation."
+
+   1024px is where the three-region workspace stops fitting: 245px of
+   sidebar plus 250px of metrics would leave the reading column under
+   530px against a 740px design width. Below that both panels float over
+   the chat and #main takes the whole window. app.js starts them closed
+   at this width so nothing covers the conversation on launch. */
+@media (max-width: 1024px) {
+  #main,
+  body.side-hidden #main,
+  body.stats-on #main { margin-left: 0; margin-right: 0; }
+
+  /* Docked panels divide the workspace with a hard border; floating
+     ones have to read as floating, so they cast a shadow instead. */
+  body:not(.side-hidden) #sidebar {
+    box-shadow: var(--shadow-pop);
+    border-right-color: transparent;
+    background: var(--paper);
+  }
+  #stats {
+    box-shadow: var(--shadow-pop);
+    border-left-color: transparent;
+    background: var(--paper);
+  }
+
+  /* The floating panel needs its own way out: it sits on top of the
+     topbar button that opens and closes it. */
+  body:not(.side-hidden) #sideClose { display: grid; }
+
+  /* Clicking the conversation dismisses it, the way any overlay panel
+     behaves. The topbar stays live above the scrim so the model chip,
+     dashboard and settings remain reachable.
+
+     The scrim hangs off #main, not #sidebar: the sidebar carries a
+     transform, which makes it — not the viewport — the containing block
+     for a fixed-position child, so a scrim declared there ends up with
+     no width at all. #main has no transform; z-index 25 puts the scrim
+     above the conversation but below both floating panels (30). */
+  body:not(.side-hidden) #main::after {
+    content: "";
+    position: fixed;
+    top: 52px; right: 0; bottom: 0; left: 0;
+    z-index: 25;
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+  }
+}
+
+/* Tighter still: give the conversation back every pixel it can get. */
 @media (max-width: 720px) {
-  #main { margin-left: 0; }
-  body:not(.side-hidden) #sidebar { box-shadow: var(--shadow-pop); border-right-color: transparent; background: var(--paper); }
-  /* The stats panel overlays the chat instead of squeezing it. */
-  body.stats-on #main { margin-right: 0; }
-  #stats { box-shadow: var(--shadow-pop); border-left-color: transparent; background: var(--paper); }
+  .chat-col { padding: 20px 14px 130px; }
+  .composer-wrap { padding: 8px 14px 14px; }
+  .overlay { padding: 14px; }
+  .topbar { padding: 0 8px; }
+  .topbar-title { max-width: 34vw; }
 }

@@ -1779,17 +1779,35 @@
     }
   }
 
-  function setStatsVisible(visible) {
+  function setStatsVisible(visible, persist = true) {
     document.body.classList.toggle("stats-on", visible);
     $("statsToggle").setAttribute("aria-expanded", String(visible));
     $("statsToggle").setAttribute(
       "aria-label",
       visible ? "Hide performance" : "Show performance",
     );
+    // Narrow windows start with the panel closed (see applyNarrowDefaults)
+    // — that must not overwrite the preference made at a wider width.
+    if (!persist) return;
     try {
       localStorage.setItem("jerry.stats", visible ? "on" : "off");
     } catch {
       /* preview-only storage; ignore failures */
+    }
+  }
+
+  // Below this width the sidebars float over the conversation instead of
+  // sitting beside it (designsystem.md §5), so starting the session with
+  // them open would cover the chat. Close them for the session without
+  // touching the preferences saved at a wider width.
+  const NARROW_W = 1024;
+  const isNarrow = () => window.innerWidth <= NARROW_W;
+
+  function applyNarrowDefaults() {
+    if (!isNarrow()) return;
+    document.body.classList.add("side-hidden");
+    if (document.body.classList.contains("stats-on")) {
+      setStatsVisible(false, false);
     }
   }
 
@@ -2066,6 +2084,20 @@
       document.body.classList.toggle("side-hidden");
     });
 
+    // Narrow windows float the sidebar over the conversation, which puts
+    // it on top of the toggle above. It closes from its own × instead,
+    // or from a click on the scrim beside it. Only the scrim reports the
+    // main element itself as the target — the topbar's own buttons are
+    // children of #main, so they never land here.
+    $("sideClose").addEventListener("click", () => {
+      document.body.classList.add("side-hidden");
+    });
+    $("main").addEventListener("click", (event) => {
+      if (!isNarrow() || document.body.classList.contains("side-hidden")) return;
+      if (event.target !== $("main")) return;
+      document.body.classList.add("side-hidden");
+    });
+
     $("statsToggle").addEventListener("click", () => {
       setStatsVisible(!document.body.classList.contains("stats-on"));
     });
@@ -2198,11 +2230,25 @@
         document.body.classList.toggle("side-hidden");
       }
     });
+
+    // Crossing below the narrow breakpoint collapses both panels so they
+    // stop covering the conversation. Crossing back up leaves them as the
+    // user left them — this is not a preference, just damage control.
+    let wasNarrow = isNarrow();
+    window.addEventListener("resize", () => {
+      const narrow = isNarrow();
+      if (narrow === wasNarrow) return;
+      wasNarrow = narrow;
+      if (narrow) applyNarrowDefaults();
+    });
   }
 
   async function boot() {
     wireEvents();
     attachSpectrum();
+    // A window this narrow overlays both sidebars, so they start closed.
+    // Set before the first await so nothing paints over the chat.
+    applyNarrowDefaults();
     // The stats panel is on by default; respect an explicit opt-out.
     let storedStats = null;
     try {
@@ -2219,6 +2265,9 @@
       }
     }
     setStatsVisible(storedStats !== "off");
+    // The stats default is applied above, so the narrow-window override
+    // has to run after it to win.
+    applyNarrowDefaults();
     try {
       const state = await invoke("get_app_state");
       showGate(state.first_run ? "create" : "unlock");
