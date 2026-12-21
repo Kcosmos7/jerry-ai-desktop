@@ -12,6 +12,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -173,14 +174,28 @@ pub fn chat_request(model_key: &str, messages: &[Message]) -> Value {
     body
 }
 
+/// The engine's own per-request token counts, stamped on the final
+/// streamed chunk (`timings.prompt_n` / `timings.predicted_n`). These are
+/// measurements the engine took while generating — never estimated here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenCounts {
+    /// Prompt tokens the engine read for this request.
+    pub prompt_tokens: u64,
+    /// Tokens the engine generated for this request.
+    pub generated_tokens: u64,
+}
+
 /// Incremental Server-Sent Events reader for `data:` lines.
 ///
 /// Feeding it arbitrary byte slices (as the HTTP body arrives) yields any
 /// complete text deltas inside them. `[DONE]` sets a flag the caller checks.
+/// The engine's `timings` measurement (when present) is kept alongside —
+/// observed, never computed.
 #[derive(Default)]
 pub struct SseParser {
     buffer: String,
     done: bool,
+    token_counts: Option<TokenCounts>,
 }
 
 impl SseParser {
@@ -209,12 +224,22 @@ impl SseParser {
             if let Some(text) = extract_delta(data) {
                 deltas.push(text);
             }
+            if let Some(counts) = extract_token_counts(data) {
+                // The final chunk carries it; if a stream ever sent more
+                // than one, the last (most complete) measurement wins.
+                self.token_counts = Some(counts);
+            }
         }
         deltas
     }
 
     pub fn saw_done(&self) -> bool {
         self.done
+    }
+
+    /// The engine's token counts from the final chunk, once seen.
+    pub fn take_token_counts(&mut self) -> Option<TokenCounts> {
+        self.token_counts.take()
     }
 }
 
@@ -228,6 +253,20 @@ fn extract_delta(data: &str) -> Option<String> {
         .get("content")?
         .as_str()
         .map(str::to_string)
+}
+
+/// Pull the engine's own `timings` measurement out of a `data:` payload.
+///
+/// The engine stamps it on the final streamed chunk, so this is a real
+/// per-request number — if it isn't there, the caller gets `None` instead
+/// of an estimate.
+fn extract_token_counts(data: &str) -> Option<TokenCounts> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    let timings = value.get("timings")?;
+    Some(TokenCounts {
+        prompt_tokens: timings.get("prompt_n")?.as_u64()?,
+        generated_tokens: timings.get("predicted_n")?.as_u64()?,
+    })
 }
 
 /// The engine log says the model's architecture is unknown to it. Either the
@@ -386,16 +425,42 @@ pub async fn start(
     }
 }
 
+/// One streamed reply plus the measurements taken while it streamed.
+/// Nothing here is estimated: the text is what arrived, the timings and
+/// counts were observed along the way.
+#[derive(Debug, PartialEq)]
+pub struct StreamedReply {
+    /// The accumulated reply text.
+    pub text: String,
+    /// Milliseconds from request dispatch to the first delta handed to
+    /// the channel. `None` on the quiet path (no channel) or when no
+    /// delta ever arrived.
+    pub ttft_ms: Option<u64>,
+    /// The engine's token counts from the final chunk — `None` when the
+    /// stream ended without one (e.g. a broken connection).
+    pub tokens: Option<TokenCounts>,
+    /// The stream was cut short by a stop request (`stop_generation`)
+    /// rather than by the model finishing. The partial text is kept.
+    pub cancelled: bool,
+}
+
 /// POST a chat request and stream the reply.
 ///
 /// Returns everything received so far — even when the connection breaks
 /// mid-reply — as long as at least some text arrived. An `Err` means nothing
 /// usable came back, with a plain-language reason.
+///
+/// Streaming behavior is unchanged; the reply simply carries the timings
+/// and token counts observed along the way for the dashboard.
 pub async fn stream_chat(
     port: u16,
     body: &Value,
     on_delta: &Option<tauri::ipc::Channel<String>>,
-) -> Result<String, String> {
+    cancel: &AtomicBool,
+) -> Result<StreamedReply, String> {
+    // "Request dispatch" for time-to-first-token: from here to the first
+    // delta the UI receives.
+    let dispatched = Instant::now();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
@@ -417,13 +482,48 @@ pub async fn stream_chat(
 
     let mut parser = SseParser::new();
     let mut text = String::new();
+    let mut ttft_ms: Option<u64> = None;
 
+    enum WaitOutcome {
+        Chunk(Vec<u8>),
+        End,
+        Cancelled,
+    }
+
+    let mut stream_broken = false;
+    let mut cancelled = false;
     loop {
-        match response.chunk().await {
-            Ok(Some(bytes)) => {
+        // Wait for the next chunk, but notice a stop request within
+        // ~200 ms so the UI can cancel promptly.
+        let outcome = loop {
+            tokio::select! {
+                maybe = response.chunk() => match maybe {
+                    Ok(Some(bytes)) => break WaitOutcome::Chunk(bytes.to_vec()),
+                    Ok(None) => break WaitOutcome::End,
+                    Err(_) => {
+                        stream_broken = true;
+                        break WaitOutcome::End;
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        break WaitOutcome::Cancelled;
+                    }
+                }
+            }
+        };
+        match outcome {
+            WaitOutcome::Chunk(bytes) => {
                 for delta in parser.push(&bytes) {
                     text.push_str(&delta);
                     if let Some(channel) = on_delta {
+                        // The first token the UI actually sees — stamped
+                        // once, on the way to the channel. The quiet path
+                        // never enters here, so it has no first token to
+                        // time (its `ttft_ms` stays `None`).
+                        if ttft_ms.is_none() {
+                            ttft_ms = Some(dispatched.elapsed().as_millis() as u64);
+                        }
                         let _ = channel.send(delta);
                     }
                 }
@@ -431,11 +531,10 @@ pub async fn stream_chat(
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(_) => {
-                // Connection broke: keep whatever arrived, complain only if
-                // nothing did.
-                if text.is_empty() {
+            WaitOutcome::End => {
+                // Connection broke or the stream ended: keep whatever
+                // arrived, complain only if nothing did.
+                if stream_broken && text.is_empty() {
                     return Err(
                         "The connection to the model engine broke before any reply came in. Please try again."
                             .to_string(),
@@ -443,10 +542,19 @@ pub async fn stream_chat(
                 }
                 break;
             }
+            WaitOutcome::Cancelled => {
+                cancelled = true;
+                break;
+            }
         }
     }
 
-    Ok(text)
+    Ok(StreamedReply {
+        text,
+        ttft_ms,
+        tokens: parser.take_token_counts(),
+        cancelled,
+    })
 }
 
 /* ---------------- dynamic context sizing ---------------- */
@@ -1210,6 +1318,163 @@ llamacpp:prompt_tokens_total 16
     }
 
     #[test]
+    fn sse_parser_keeps_the_engine_token_counts_from_the_final_chunk() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.take_token_counts(), None, "nothing seen yet");
+
+        let deltas = parser.push(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n\
+              data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"object\":\"chat.completion.chunk\",\"timings\":{\"prompt_n\":36,\"predicted_n\":4}}\n\n\
+              data: [DONE]\n",
+        );
+        // Streaming behavior is unchanged: the deltas come out exactly as
+        // before, the measurement rides along beside them.
+        assert_eq!(deltas, vec!["Hi"]);
+        assert_eq!(
+            parser.take_token_counts(),
+            Some(TokenCounts {
+                prompt_tokens: 36,
+                generated_tokens: 4,
+            })
+        );
+        assert_eq!(parser.take_token_counts(), None, "taken once");
+        assert!(parser.saw_done());
+    }
+
+    /// A minimal engine stand-in: accepts one chat request and answers
+    /// with a short SSE reply — two text deltas, then the final chunk
+    /// carrying the engine's own `timings` measurement, then `[DONE]`.
+    fn spawn_fake_engine() -> u16 {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"object\":\"chat.completion.chunk\",\"timings\":{\"prompt_n\":36,\"predicted_n\":4}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            // Read the whole request — headers, then the declared body —
+            // before answering, so the socket closes cleanly underneath
+            // the response instead of resetting it.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut buf) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..read]);
+                let Some(header_end) = request
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        port
+    }
+
+    #[test]
+    fn stream_chat_with_a_channel_reports_ttft_tokens_and_text() {
+        let port = spawn_fake_engine();
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let sink = seen.clone();
+        let channel = tauri::ipc::Channel::new(move |message| -> tauri::Result<()> {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = &message {
+                if let Ok(text) = serde_json::from_str::<String>(json) {
+                    if let Ok(mut deltas) = sink.lock() {
+                        deltas.push(text);
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let body = json!({ "model": "ministral", "stream": true, "messages": [] });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let streamed = runtime
+            .block_on(stream_chat(port, &body, &Some(channel), &cancel))
+            .expect("stream should complete");
+
+        assert_eq!(streamed.text, "Hello", "the reply text is unchanged");
+        let ttft = streamed
+            .ttft_ms
+            .expect("the first token handed to the channel is timed");
+        assert!(ttft < 60_000, "a local round trip: {ttft} ms");
+        assert_eq!(
+            streamed.tokens,
+            Some(TokenCounts {
+                prompt_tokens: 36,
+                generated_tokens: 4,
+            }),
+            "the engine's own counts ride along"
+        );
+        let deltas = seen.lock().expect("channel sink");
+        assert_eq!(
+            *deltas,
+            vec!["Hel".to_string(), "lo".to_string()],
+            "deltas reach the channel in order"
+        );
+    }
+
+    #[test]
+    fn stream_chat_on_the_quiet_path_has_no_ttft_but_still_reads_tokens() {
+        let port = spawn_fake_engine();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let body = json!({ "model": "ministral", "stream": true, "messages": [] });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let streamed = runtime
+            .block_on(stream_chat(port, &body, &None, &cancel))
+            .expect("stream should complete");
+
+        assert_eq!(streamed.text, "Hello");
+        assert_eq!(
+            streamed.ttft_ms, None,
+            "without a channel there is no first token to time"
+        );
+        assert_eq!(
+            streamed.tokens,
+            Some(TokenCounts {
+                prompt_tokens: 36,
+                generated_tokens: 4,
+            }),
+            "engine counts are read either way"
+        );
+    }
+
+    #[test]
     fn failure_messages_are_plain_language() {
         let out_of_memory = explain_failure("llama_model_loader: failed to allocate memory");
         assert!(out_of_memory.contains("ran out of memory"));
@@ -1323,14 +1588,20 @@ llamacpp:prompt_tokens_total 16
                 ts: 0,
             }];
             let body = chat_request("ministral", &messages);
-            let reply = stream_chat(engine.port, &body, &None)
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let streamed = stream_chat(engine.port, &body, &None, &cancel)
                 .await
                 .expect("stream should complete");
             assert!(
-                !reply.trim().is_empty(),
+                !streamed.text.trim().is_empty(),
                 "the model should have said something"
             );
-            println!("live reply: {reply:?}");
+            assert!(
+                streamed.ttft_ms.is_none(),
+                "the quiet path has no channel, so no first token is timed"
+            );
+            println!("live reply: {:?}", streamed.text);
+            println!("live token counts: {:?}", streamed.tokens);
 
             engine.stop().await;
         });

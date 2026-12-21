@@ -3,7 +3,10 @@ mod download;
 mod inference;
 mod llama;
 mod store;
+mod telemetry;
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -37,6 +40,11 @@ pub struct AppState {
     stats_tx: Mutex<Option<tauri::ipc::Channel<inference::EngineStats>>>,
     /// Makes sure the stats poller task starts only once.
     stats_started: AtomicBool,
+    /// Recent chat requests for the Advanced dashboard: real per-request
+    /// timings, oldest dropped past `telemetry::HISTORY_CAP`.
+    history: Mutex<VecDeque<telemetry::RequestRecord>>,
+    /// Set by `stop_generation` to cut the in-flight chat stream short.
+    generation_cancel: AtomicBool,
 }
 
 impl AppState {
@@ -58,6 +66,15 @@ impl AppState {
 
     fn llama_ready(&self) -> bool {
         llama::find_existing(&self.store.data_dir).is_some()
+    }
+
+    /// Add one request to the dashboard history — both chat paths record
+    /// through here. A poisoned lock must never break a chat: telemetry is
+    /// best-effort, so the record is simply dropped.
+    fn record_request(&self, record: telemetry::RequestRecord) {
+        if let Ok(mut history) = self.history.lock() {
+            telemetry::push_record(&mut history, record);
+        }
     }
 }
 
@@ -259,19 +276,108 @@ async fn ensure_engine(state: State<'_, AppState>) -> Result<String, String> {
 /// model. Text deltas stream through `channel` while they arrive; the full
 /// reply is persisted and the updated conversation returned.
 ///
-/// `Channel` can't live inside `Option` (it isn't `Deserialize`), so the
-/// streaming and non-streaming fronts are thin wrappers over one body.
+/// Every attempt — streaming or quiet, success or failure — lands in the
+/// dashboard's request history with the timings measured while it ran.
 async fn chat_reply_inner(
     id: String,
     model: String,
     channel: &Option<tauri::ipc::Channel<String>>,
     state: &State<'_, AppState>,
 ) -> Result<Conversation, String> {
+    timed_chat(state, run_chat_reply(id, model, channel, state))
+        .await
+        .map(|(conversation, _)| conversation)
+}
+
+/// Time one chat-family request and file it in the dashboard history —
+/// both chat paths and regenerate share this.
+async fn timed_chat<F>(
+    state: &State<'_, AppState>,
+    run: F,
+) -> Result<(Conversation, inference::StreamedReply), String>
+where
+    F: Future<Output = Result<(Conversation, inference::StreamedReply), String>>,
+{
+    let timer = telemetry::RequestTimer::start();
+    let outcome = run.await;
+    let record = match &outcome {
+        Ok((_, streamed)) => timer.finished_ok(
+            streamed.ttft_ms,
+            streamed.tokens,
+            streamed.text.chars().count(),
+        ),
+        Err(error) => timer.finished_err(error),
+    };
+    state.record_request(record);
+    outcome
+}
+
+/// The body both chat fronts share: `Channel` can't live inside `Option`
+/// (it isn't `Deserialize`), so `chat_reply` and `chat_reply_quiet` are
+/// thin wrappers over this one body. Returns the updated conversation
+/// alongside the streamed reply, so the caller can record its measurements.
+async fn run_chat_reply(
+    id: String,
+    model: String,
+    channel: &Option<tauri::ipc::Channel<String>>,
+    state: &State<'_, AppState>,
+) -> Result<(Conversation, inference::StreamedReply), String> {
     let key = state.unlocked_key()?;
+    let conversation = state.store.load_conversation(&key, &id)?;
+    run_chat_reply_loaded(&key, id, model, channel, state, conversation).await
+}
+
+/// Same as `run_chat_reply` but with an already-loaded conversation —
+/// the regenerate path passes the truncated history here.
+async fn run_chat_reply_loaded(
+    key: &[u8; 32],
+    id: String,
+    model: String,
+    channel: &Option<tauri::ipc::Channel<String>>,
+    state: &State<'_, AppState>,
+    conversation: Conversation,
+) -> Result<(Conversation, inference::StreamedReply), String> {
+    let port = engine_port_for(&model, state).await?;
+    // A stop request that arrived while the engine was starting still
+    // cancels before any token is requested.
+    if state.generation_cancel.load(Ordering::Relaxed) {
+        return Ok((
+            conversation,
+            inference::StreamedReply {
+                text: String::new(),
+                ttft_ms: None,
+                tokens: None,
+                cancelled: true,
+            },
+        ));
+    }
+    let body = inference::chat_request(&model, &conversation.messages);
+    let streamed = inference::stream_chat(port, &body, channel, &state.generation_cancel).await?;
+    if streamed.cancelled {
+        // Stopped: keep whatever partial text arrived as the reply.
+        if !streamed.text.trim().is_empty() {
+            let conversation = state.store.append_message(key, &id, "assistant", &streamed.text)?;
+            return Ok((conversation, streamed));
+        }
+        return Ok((conversation, streamed));
+    }
+    if streamed.text.trim().is_empty() {
+        return Err("The model didn't send a reply. Please try again.".to_string());
+    }
+
+    let conversation = state
+        .store
+        .append_message(key, &id, "assistant", &streamed.text)?;
+    Ok((conversation, streamed))
+}
+
+/// The loopback port of the running engine, starting it when the model
+/// or the settings this launch uses changed. Shared by every chat path.
+async fn engine_port_for(model: &str, state: &State<'_, AppState>) -> Result<u16, String> {
     let mut config = state.store.read_config()?;
     let model_path = config
         .models
-        .get(&model)
+        .get(model)
         .map(str::to_string)
         .ok_or_else(|| {
             "That model isn't set up yet — pick a model file from the model menu first.".to_string()
@@ -338,17 +444,53 @@ async fn chat_reply_inner(
         .as_ref()
         .map(|engine| engine.port)
         .ok_or_else(|| "The model engine isn't running. Please try again.".to_string())?;
+    Ok(port)
+}
 
+/// Regenerate the latest reply: drop its message and re-run the model on
+/// the same preceding history. The new reply streams into the UI like a
+/// normal one, and the result lands in the dashboard history.
+async fn regenerate_message(
+    id: String,
+    index: u32,
+    model: String,
+    channel: &Option<tauri::ipc::Channel<String>>,
+    state: &State<'_, AppState>,
+) -> Result<(Conversation, inference::StreamedReply), String> {
+    let key = state.unlocked_key()?;
     let conversation = state.store.load_conversation(&key, &id)?;
-    let body = inference::chat_request(&model, &conversation.messages);
-    let reply = inference::stream_chat(port, &body, channel).await?;
-    if reply.trim().is_empty() {
-        return Err("The model didn't send a reply. Please try again.".to_string());
+    let idx = index as usize;
+    if idx >= conversation.messages.len() {
+        return Err("That reply doesn't exist in this conversation.".to_string());
     }
+    if conversation.messages[idx].role != "assistant" {
+        return Err("That message isn't a reply.".to_string());
+    }
+    if idx + 1 != conversation.messages.len() {
+        return Err("Only the latest reply can be regenerated.".to_string());
+    }
+    // Drop the target reply: the new one is generated from the same
+    // preceding history (everything before it).
+    let truncated = Conversation {
+        id: conversation.id.clone(),
+        title: conversation.title.clone(),
+        messages: conversation.messages[..idx].to_vec(),
+        updated: conversation.updated,
+    };
+    state.store.save_conversation(&key, &truncated)?;
+    run_chat_reply_loaded(&key, id.clone(), model, channel, state, truncated).await
+}
 
-    state
-        .store
-        .append_message(&key, &id, "assistant", &reply)
+async fn regenerate_message_inner(
+    id: String,
+    index: u32,
+    model: String,
+    channel: &Option<tauri::ipc::Channel<String>>,
+    state: &State<'_, AppState>,
+) -> Result<Conversation, String> {
+    timed_chat(state, regenerate_message(id, index, model, channel, state))
+        .await
+        .map(|(conversation, _)| conversation)
 }
 
 #[tauri::command]
@@ -370,6 +512,29 @@ async fn chat_reply_quiet(
     state: State<'_, AppState>,
 ) -> Result<Conversation, String> {
     chat_reply_inner(id, model, &None, &state).await
+}
+
+/// Stop the in-flight chat generation: the next chunk boundary notices
+/// the flag and the stream ends, keeping whatever partial text
+/// arrived. The engine itself keeps running.
+#[tauri::command]
+fn stop_generation(state: State<'_, AppState>) -> Result<(), String> {
+    state.generation_cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Regenerate the latest reply: the target message (an assistant
+/// message, by index) is dropped and the model re-runs on the same
+/// preceding history. The new reply streams like a normal one.
+#[tauri::command]
+async fn regenerate_reply(
+    id: String,
+    index: u32,
+    model: String,
+    channel: tauri::ipc::Channel<String>,
+    state: State<'_, AppState>,
+) -> Result<Conversation, String> {
+    regenerate_message_inner(id, index, model, &Some(channel), &state).await
 }
 
 #[tauri::command]
@@ -505,6 +670,51 @@ fn save_advanced(
         kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
         target_ctx: config.target_ctx,
     })
+}
+
+/// The Advanced dashboard's request history: the last 50 chat requests,
+/// oldest first, every number measured while the request ran — nothing is
+/// estimated.
+///
+/// Exact JSON shape (snake_case, so the frontend can wire a mock):
+/// ```json
+/// {
+///   "records": [
+///     {
+///       "started_at_ms": 1797742361000,
+///       "ttft_ms": 142,
+///       "duration_ms": 1830,
+///       "ok": true,
+///       "error": null,
+///       "reply_chars": 512,
+///       "prompt_tokens": 36,
+///       "generated_tokens": 3
+///     }
+///   ]
+/// }
+/// ```
+/// `ttft_ms` is null when there was no streaming channel (quiet path) or
+/// no token ever arrived; `prompt_tokens`/`generated_tokens` are null when
+/// the engine's final chunk didn't carry them; `error` is null when `ok`
+/// is true and holds the plain-language message otherwise.
+#[tauri::command]
+fn get_telemetry(state: State<'_, AppState>) -> Result<TelemetrySnapshot, String> {
+    state.unlocked_key()?;
+    let records = state
+        .history
+        .lock()
+        .map(|history| history.iter().cloned().collect())
+        // A poisoned lock yields an empty history rather than an error —
+        // telemetry is best-effort and must not break the dashboard.
+        .unwrap_or_default();
+    Ok(TelemetrySnapshot { records })
+}
+
+/// What `get_telemetry` hands back — see that command's doc comment for
+/// the exact JSON shape.
+#[derive(Serialize)]
+pub struct TelemetrySnapshot {
+    records: Vec<telemetry::RequestRecord>,
 }
 
 /// Bytes still free on the drive that holds Jerry's model folder — shown in
@@ -685,6 +895,8 @@ pub fn run() {
                 engine_port: AtomicU16::new(0),
                 stats_tx: Mutex::new(None),
                 stats_started: AtomicBool::new(false),
+                history: Mutex::new(VecDeque::new()),
+                generation_cancel: AtomicBool::new(false),
             });
             Ok(())
         })
@@ -701,10 +913,13 @@ pub fn run() {
             ensure_engine,
             chat_reply,
             chat_reply_quiet,
+            stop_generation,
+            regenerate_reply,
             engine_ready,
             watch_stats,
             get_advanced,
             save_advanced,
+            get_telemetry,
             get_free_space,
             download_model,
             cancel_download,
