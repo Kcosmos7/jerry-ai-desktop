@@ -625,6 +625,24 @@ fn model_footprint(config: &store::Config) -> (u64, store::GgufArch) {
     (bytes, arch)
 }
 
+/// Reset the Advanced panel to the standing recommendation: target
+/// context = the first-run sizing (15% of usable RAM, held to the
+/// standing 20k–80k preferences) and KV quality = Auto.
+#[tauri::command]
+fn reset_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> {
+    state.unlocked_key()?;
+    let mut config = state.store.read_config()?;
+    let (model_bytes, arch) = model_footprint(&config);
+    let target = inference::first_run_target_ctx(inference::free_ram(), model_bytes, &arch);
+    config.kv_quant = None;
+    config.target_ctx = Some(target);
+    state.store.save_config(&config)?;
+    Ok(AdvancedSettings {
+        kv_quant: "auto".to_string(),
+        target_ctx: Some(target),
+    })
+}
+
 #[tauri::command]
 fn get_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
@@ -919,6 +937,7 @@ pub fn run() {
             watch_stats,
             get_advanced,
             save_advanced,
+            reset_advanced,
             get_telemetry,
             get_free_space,
             download_model,
