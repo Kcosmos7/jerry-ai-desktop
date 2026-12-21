@@ -163,12 +163,14 @@ body.stats-on #main { margin-right: var(--stats-w); }
 
 .side-foot {
   padding-top: 8px; border-top: 1px solid var(--line);
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; flex-direction: column; gap: 6px;
 }
 .foot-btn { flex-shrink: 0; }
+.side-foot-row { display: flex; gap: 6px; justify-content: flex-end; flex-shrink: 0; }
 .local-badge {
   display: flex; align-items: center; gap: 7px; min-width: 0;
   font-size: var(--fs-meta); color: var(--muted); padding: 4px 8px 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .pulse-dot {
   width: 6px; height: 6px; border-radius: 50%;
@@ -668,6 +670,51 @@ body:not(.stats-on) #stats { transform: translateX(102%); }
 }
 .adv-card .btn-primary { width: 100%; margin-top: 4px; }
 .adv-card #advError { text-align: center; }
+
+/* ---- advanced settings footer (Screen G) ---- */
+.adv-footer { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.adv-footer .btn-ghost,
+.adv-footer .btn-primary { width: 100%; margin-top: 0; white-space: nowrap; }
+
+/* ---- general settings (Screen I) ---- */
+.gen-overlay {
+  background: color-mix(in srgb, var(--paper) 62%, transparent);
+  backdrop-filter: blur(3px);
+}
+.gen-card {
+  position: relative;
+  width: 100%; max-width: 460px;
+  max-height: min(88vh, 680px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-dialog);
+  box-shadow: var(--shadow-pop);
+  padding: 24px;
+  text-align: left;
+  animation: fade-in var(--t-dialog) ease-out;
+}
+.gen-group { margin-bottom: 18px; }
+.gen-note {
+  font-size: 12.5px; line-height: 1.55; color: var(--muted);
+  margin: 0;
+}
+.gen-check {
+  display: flex; align-items: center; gap: 9px;
+  font-size: 13.5px; color: var(--ink); cursor: pointer;
+}
+.gen-check input {
+  width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+}
+.gen-card .btn-primary { width: 100%; margin-top: 4px; }
+.gen-card #genError { text-align: center; }
+
+/* ---- advanced dashboard shell (Screen H) — filled by dashboard.js ---- */
+.dash-root { min-height: 140px; }
+.dash-root .dash-empty {
+  font-size: var(--fs-ui); color: var(--faint);
+  text-align: center; padding: 28px 8px;
+}
 
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 

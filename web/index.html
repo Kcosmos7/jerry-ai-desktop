@@ -97,9 +97,17 @@
 
   <div class="side-foot">
     <span class="local-badge"><span class="pulse-dot"></span>Runs entirely on your machine</span>
-    <button id="themeBtn" class="icon-btn foot-btn" type="button" title="Theme">
-      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.6v1.7M8 12.7v1.7M1.6 8h1.7M12.7 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M12.5 3.5l-1.2 1.2M4.7 11.3l-1.2 1.2"/></svg>
-    </button>
+    <div class="side-foot-row">
+      <button id="themeBtn" class="icon-btn foot-btn" type="button" title="Theme">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.6v1.7M8 12.7v1.7M1.6 8h1.7M12.7 8h1.7M3.5 3.5l1.2 1.2M11.3 11.3l1.2 1.2M12.5 3.5l-1.2 1.2M4.7 11.3l-1.2 1.2"/></svg>
+      </button>
+      <button id="sideSettingsBtn" class="icon-btn foot-btn" type="button" title="Settings">
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+      <button id="sideDashBtn" class="icon-btn foot-btn" type="button" title="Advanced workspace">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.4" y="2.4" width="4.8" height="4.8" rx="1.3"/><rect x="8.8" y="2.4" width="4.8" height="4.8" rx="1.3"/><rect x="2.4" y="8.8" width="4.8" height="4.8" rx="1.3"/><rect x="8.8" y="8.8" width="4.8" height="4.8" rx="1.3"/></svg>
+      </button>
+    </div>
   </div>
 </aside>
 
@@ -116,8 +124,11 @@
       <span id="modelName">LFM3-VL 2B Q4</span>
       <svg viewBox="0 0 10 6" width="9" height="6" aria-hidden="true"><path d="M1 1.2 5 4.8l4-3.6"/></svg>
     </button>
-    <button id="advBtn" class="icon-btn" title="Advanced settings" aria-label="Advanced settings" aria-haspopup="dialog">
-      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="6" cy="4.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10.5" cy="11.5" r="1.9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+    <button id="advDashBtn" class="icon-btn" title="Advanced dashboard" aria-label="Advanced dashboard" aria-haspopup="dialog">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.4" y="2.4" width="4.8" height="4.8" rx="1.3"/><rect x="8.8" y="2.4" width="4.8" height="4.8" rx="1.3"/><rect x="2.4" y="8.8" width="4.8" height="4.8" rx="1.3"/><rect x="8.8" y="8.8" width="4.8" height="4.8" rx="1.3"/></svg>
+    </button>
+    <button id="advBtn" class="icon-btn" title="Settings" aria-label="Settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
     </button>
     <button id="statsToggle" class="icon-btn" title="Show performance" aria-label="Show performance" aria-expanded="true" aria-controls="stats">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3 13V8M8 13V3.5M13 13v-6.5"/></svg>
@@ -220,22 +231,11 @@
   </div>
 </div>
 
-<!-- Advanced settings -->
+<!-- Advanced settings (Screen G) -->
 <div id="advOverlay" class="overlay dl-overlay" hidden>
   <div class="adv-card" role="dialog" aria-modal="true" aria-labelledby="advTitle">
     <h2 id="advTitle" class="dl-title">Advanced settings</h2>
-    <p class="adv-sub">These only change how the model runs on your machine.</p>
-
-    <div class="adv-group">
-      <span class="adv-label" id="advKvLabel">Cache quality</span>
-      <div class="seg" role="radiogroup" aria-labelledby="advKvLabel">
-        <button type="button" role="radio" data-kv="auto" aria-checked="true">Auto</button>
-        <button type="button" role="radio" data-kv="f16" aria-checked="false">f16</button>
-        <button type="button" role="radio" data-kv="q8_0" aria-checked="false">q8_0</button>
-        <button type="button" role="radio" data-kv="q4_0" aria-checked="false">q4_0</button>
-      </div>
-      <p class="adv-hint">Auto is the safe choice. Lower settings save memory but can make replies slightly less accurate.</p>
-    </div>
+    <p id="advSub" class="adv-sub">Fine-tune how Jerry uses your computer.</p>
 
     <div class="adv-group">
       <label class="adv-label" for="advCtx">How much conversation to keep in view</label>
@@ -243,12 +243,85 @@
         <input id="advCtx" type="range" min="2048" max="131072" step="1024" value="4096" />
         <output id="advCtxOut" for="advCtx">4,096 tokens</output>
       </div>
-      <p class="adv-hint">More means a longer memory for the chat and more memory used.</p>
+      <p class="adv-hint">Larger conversations can require more memory.</p>
+    </div>
+
+    <div class="adv-group">
+      <span class="adv-label" id="advKvLabel">Memory quality</span>
+      <div class="seg" role="radiogroup" aria-labelledby="advKvLabel">
+        <button type="button" role="radio" data-kv="auto" aria-checked="true">Auto</button>
+        <button type="button" role="radio" data-kv="f16" aria-checked="false">f16</button>
+        <button type="button" role="radio" data-kv="q8_0" aria-checked="false">q8_0</button>
+        <button type="button" role="radio" data-kv="q4_0" aria-checked="false">q4_0</button>
+      </div>
+      <p class="adv-hint">Auto picks the finest quality your memory allows. Lower settings save memory but can make replies slightly less accurate.</p>
     </div>
 
     <div id="advError" class="gate-error" role="alert" hidden></div>
-    <button id="advDone" class="btn-primary" type="button">Done</button>
+    <div class="adv-footer">
+      <button id="advReset" class="btn-ghost" type="button">Reset to recommended</button>
+      <button id="advDone" class="btn-primary" type="button">Done</button>
+    </div>
     <button id="advClose" class="dl-x" type="button" aria-label="Close">&times;</button>
+  </div>
+</div>
+
+<!-- General settings (Screen I) -->
+<div id="genOverlay" class="overlay gen-overlay" hidden>
+  <div class="gen-card" role="dialog" aria-modal="true" aria-labelledby="genTitle" aria-describedby="genSub">
+    <h2 id="genTitle" class="dl-title">Settings</h2>
+    <p id="genSub" class="adv-sub">Your everyday preferences.</p>
+
+    <div class="gen-group">
+      <span class="adv-label" id="genThemeLabel">Appearance</span>
+      <div class="seg gen-theme-seg" role="radiogroup" aria-labelledby="genThemeLabel">
+        <button type="button" role="radio" data-gen-theme="light" aria-checked="true">Light</button>
+        <button type="button" role="radio" data-gen-theme="dark" aria-checked="false">Dark</button>
+        <button type="button" role="radio" data-gen-theme="system" aria-checked="false">System</button>
+      </div>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Interface</span>
+      <label class="gen-check">
+        <input id="genStatsDefault" type="checkbox" />
+        Show the performance sidebar by default
+      </label>
+      <p class="adv-hint">Motion is set by your system.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Privacy</span>
+      <p class="gen-note">Conversations are stored only on this computer and encrypted with your passcode. Nothing ever leaves the device.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">About Jerry</span>
+      <p class="gen-note">Version 0.1.0 &middot; License AGPL-3.0 &middot; A local, on-device chat client.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Advanced settings</span>
+      <p class="adv-hint">Fine-tune how Jerry uses your computer.</p>
+      <button id="genAdvancedOpen" class="btn-ghost" type="button">Open advanced settings</button>
+    </div>
+
+    <div id="genError" class="gate-error" role="alert" hidden></div>
+    <button id="genDone" class="btn-primary" type="button">Done</button>
+    <button id="genClose" class="dl-x" type="button" aria-label="Close">&times;</button>
+  </div>
+</div>
+
+<!-- Advanced dashboard workspace (Screen H) — full views land with dashboard.js -->
+<div id="dashOverlay" class="overlay dl-overlay" hidden>
+  <div class="adv-card" role="dialog" aria-modal="true" aria-labelledby="dashTitle">
+    <h2 id="dashTitle" class="dl-title">Advanced dashboard</h2>
+    <p class="adv-sub">Real telemetry from your model engine.</p>
+    <div id="dashRoot" class="dash-root"></div>
+    <div class="adv-footer">
+      <button id="dashClose" class="btn-ghost" type="button">Close</button>
+    </div>
+    <button id="dashCloseX" class="dl-x" type="button" aria-label="Close">&times;</button>
   </div>
 </div>
 

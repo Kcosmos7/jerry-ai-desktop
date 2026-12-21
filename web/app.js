@@ -1621,6 +1621,8 @@
     return `${Number(value).toLocaleString()} tokens`;
   }
 
+  let advancedFromGeneral = false;
+
   async function openAdvanced() {
     try {
       advanced = await invoke("get_advanced");
@@ -1636,12 +1638,22 @@
     $("advCtx").value = String(ctx);
     $("advCtxOut").textContent = formatTokens(ctx);
     $("advError").hidden = true;
+    if (advancedFromGeneral) {
+      // The Advanced panel sits on its own; the General settings dialog
+      // must not stay above it and swallow clicks.
+      $("genOverlay").hidden = true;
+    }
     $("advOverlay").hidden = false;
     $("advDone").focus();
   }
 
   function closeAdvanced() {
     $("advOverlay").hidden = true;
+    if (advancedFromGeneral) {
+      advancedFromGeneral = false;
+      openGeneral();
+      return;
+    }
     $("advBtn").focus();
   }
 
@@ -1660,6 +1672,74 @@
       $("advError").textContent =
         typeof error === "string" ? error : "Jerry couldn't save that setting.";
     }
+  }
+
+  // "Reset to recommended" in the Advanced panel: target context back to
+  // the standing recommendation (first-run sizing, held to the
+  // standing 20k–80k preferences) and KV quality back to Auto.
+  async function resetAdvanced() {
+    try {
+      advanced = await invoke("reset_advanced");
+      const kv = advanced.kv_quant || "auto";
+      for (const button of document.querySelectorAll("#advOverlay .seg button")) {
+        button.setAttribute("aria-checked", String(button.dataset.kv === kv));
+      }
+      const ctx = advanced.target_ctx || 4096;
+      $("advCtx").value = String(ctx);
+      $("advCtxOut").textContent = formatTokens(ctx);
+      toast("Reset to the recommended context and memory quality.");
+    } catch (error) {
+      toast(typeof error === "string" ? error : "Jerry couldn't reset the settings.");
+    }
+  }
+
+  /* ---------------- general settings (Screen I) ---------------- */
+
+  function storedStatsDefault() {
+    try {
+      return localStorage.getItem("jerry.statsDefault") !== "off";
+    } catch {
+      return true;
+    }
+  }
+
+  async function openGeneral() {
+    const theme = window.JerryTheme.get();
+    for (const button of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
+      button.setAttribute("aria-checked", String(button.dataset.genTheme === theme));
+    }
+    $("genStatsDefault").checked = storedStatsDefault();
+    $("genOverlay").hidden = false;
+    $("genDone").focus();
+  }
+
+  function closeGeneral() {
+    $("genOverlay").hidden = true;
+    $("advBtn").focus();
+  }
+
+  // The Advanced dashboard workspace (Screen H). The dashboard module
+  // (web/dashboard.js) owns the views; app.js only shows/hides the
+  // shell and hands it the container.
+  function openAdvancedDashboard() {
+    const overlay = $("dashOverlay");
+    if (overlay.hidden) {
+      overlay.hidden = false;
+      if (window.JerryDashboard && typeof window.JerryDashboard.mount === "function") {
+        window.JerryDashboard.mount(overlay.querySelector("#dashRoot"));
+      }
+    } else {
+      const root = overlay.querySelector("#dashRoot");
+      if (root && typeof window.JerryDashboard.destroy === "function") {
+        window.JerryDashboard.destroy();
+      }
+      overlay.hidden = true;
+    }
+  }
+
+  function closeAdvancedDashboard() {
+    const overlay = $("dashOverlay");
+    overlay.hidden = true;
   }
 
   /* ---------------- wiring ---------------- */
@@ -1756,7 +1836,47 @@
     });
     $("statsClose").addEventListener("click", () => setStatsVisible(false));
 
-    $("advBtn").addEventListener("click", openAdvanced);
+    $("advBtn").addEventListener("click", openGeneral);
+    $("sideSettingsBtn").addEventListener("click", openGeneral);
+    $("genAdvancedOpen").addEventListener("click", () => {
+      advancedFromGeneral = true;
+      openAdvanced();
+    });
+    $("genDone").addEventListener("click", closeGeneral);
+    $("genClose").addEventListener("click", closeGeneral);
+    $("genOverlay").addEventListener("click", (event) => {
+      if (event.target === $("genOverlay")) closeGeneral();
+    });
+    $("advReset").addEventListener("click", resetAdvanced);
+    $("advDashBtn").addEventListener("click", openAdvancedDashboard);
+    $("sideDashBtn").addEventListener("click", openAdvancedDashboard);
+    $("dashClose").addEventListener("click", closeAdvancedDashboard);
+    $("dashCloseX").addEventListener("click", closeAdvancedDashboard);
+    $("dashOverlay").addEventListener("click", (event) => {
+      if (event.target === $("dashOverlay")) closeAdvancedDashboard();
+    });
+    for (const button of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
+      button.addEventListener("click", () => {
+        for (const other of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        window.JerryTheme.set(button.dataset.genTheme);
+        const label =
+          button.dataset.genTheme === "light"
+            ? "Light"
+            : button.dataset.genTheme === "dark"
+              ? "Dark"
+              : "Match system";
+        toast("Theme: " + label);
+      });
+    }
+    $("genStatsDefault").addEventListener("change", () => {
+      try {
+        localStorage.setItem("jerry.statsDefault", String($("genStatsDefault").checked));
+      } catch {
+        /* preview-only storage; ignore failures */
+      }
+    });
     $("advDone").addEventListener("click", closeAdvanced);
     $("advClose").addEventListener("click", closeAdvanced);
     $("advOverlay").addEventListener("click", (event) => {
@@ -1825,6 +1945,8 @@
         // then backs out of the download popup — but never mid-download.
         if (!$("msgMenu").hidden) {
           closeMsgMenu();
+        } else if (!$("genOverlay").hidden) {
+          closeGeneral();
         } else if (!$("advOverlay").hidden) {
           closeAdvanced();
         } else if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
@@ -1852,6 +1974,14 @@
       storedStats = localStorage.getItem("jerry.stats");
     } catch {
       storedStats = null;
+    }
+    if (storedStats === null) {
+      // No explicit choice yet — honor the General settings default.
+      try {
+        storedStats = localStorage.getItem("jerry.statsDefault");
+      } catch {
+        storedStats = null;
+      }
     }
     setStatsVisible(storedStats !== "off");
     try {
@@ -2102,6 +2232,20 @@
             return {
               kv_quant: (config && config.kv_quant) || "auto",
               target_ctx: (config && config.target_ctx) || null,
+            };
+          }
+          case "reset_advanced": {
+            // Mirror the real backend: the standing recommendation —
+            // first-run sizing, held to the standing 20k-80k
+            // preferences, with KV quality back to Auto.
+            if (config) {
+              config.kv_quant = null;
+              config.target_ctx = 48828;
+            }
+            persist();
+            return {
+              kv_quant: "auto",
+              target_ctx: 48828,
             };
           }
           default:
