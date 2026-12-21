@@ -1161,6 +1161,9 @@
       setGenerating(false);
       setComposerSpectrum("completed");
       dashLastError = null;
+      // A stop or a failure is announced by its own toast; only an
+      // uneventful finish gets the plain "complete" announcement.
+      if (!wasStopped) announcePhase("complete");
       if (wasStopped) {
         toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
       }
@@ -1233,6 +1236,7 @@
       setGenerating(false);
       setComposerSpectrum("completed");
       dashLastError = null;
+      if (!wasStopped) announcePhase("complete");
       if (wasStopped) toast("Stopped — the partial reply was kept.");
     } catch (error) {
       settleLiveSpeed();
@@ -1319,6 +1323,7 @@
       setGenerating(false);
       setComposerSpectrum("completed");
       dashLastError = null;
+      if (!wasStopped) announcePhase("complete");
       if (wasStopped) {
         // A stopped regeneration always falls back to the reply it was
         // replacing — a fragment never replaces a finished answer.
@@ -1743,6 +1748,29 @@
 
   // The busy strip: reading the prompt (with progress when the engine
   // reports it) versus writing the reply.
+  //
+  // The same phase is mirrored into #srStatus as coarse steps — "reading",
+  // "writing", "complete" — never as the percentage, which changes on every
+  // poll and would read out as a stream of numbers. The strip itself lives
+  // in the collapsible performance panel, so it cannot be the only way a
+  // screen reader learns that work is happening.
+  let announcedPhase = null;
+
+  function announcePhase(phase) {
+    if (phase === announcedPhase) return;
+    announcedPhase = phase;
+    const text =
+      phase === "reading"
+        ? "Reading your message…"
+        : phase === "writing"
+          ? "Writing a reply…"
+          : phase === "complete"
+            ? "Reply complete."
+            : "";
+    const box = $("srStatus");
+    if (box && box.textContent !== text) box.textContent = text;
+  }
+
   function renderBusyStrip(snapshot) {
     const box = $("statProcessing");
     if (stats.phase === "reading") {
@@ -1753,12 +1781,14 @@
         total > 0 && done > 0 && done < total
           ? `Reading your message… ${Math.min(99, Math.round((done / total) * 100))}%`
           : "Reading your message…";
+      announcePhase("reading");
     } else if (
       stats.phase === "writing" ||
       (stats.phase === null && snapshot && snapshot.processing)
     ) {
       box.hidden = false;
       $("statProcText").textContent = "Writing a reply…";
+      announcePhase("writing");
     } else {
       box.hidden = true;
     }
@@ -1766,8 +1796,11 @@
 
   // Re-render as soon as a reply's phase changes — the strip must appear
   // the moment you send, not up to half a second later on the next poll.
+  // With no telemetry yet there is still a phase to show, so render the
+  // strip on its own rather than skipping it entirely.
   function refreshStats() {
     if (stats.last) renderStats(stats.last);
+    else renderBusyStrip(null);
   }
 
   // Fold the in-flight average into the shown speed just before the live
@@ -1996,6 +2029,66 @@
 
   /* ---------------- wiring ---------------- */
 
+  /* ---------------- keyboard focus containment ----------------
+
+     Every modal surface declares aria-modal="true", which tells assistive
+     technology that Tab cannot reach the page behind it. That promise is
+     only kept if something enforces it, so these helpers cycle focus
+     inside whichever dialog is on top. */
+
+  // Listed in DOM order: later surfaces paint above earlier ones, so the
+  // last visible entry is the one the user is actually looking at.
+  // Bare ids on purpose — $() is getElementById, not querySelector.
+  const MODAL_SELECTORS = ["gate", "wizard", "dlOverlay", "advOverlay", "genOverlay", "dashOverlay"];
+
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]), ' +
+    'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function openModalSurface() {
+    let topmost = null;
+    for (const selector of MODAL_SELECTORS) {
+      const el = $(selector);
+      if (el && !el.hidden && el.getClientRects().length > 0) topmost = el;
+    }
+    return topmost;
+  }
+
+  // Returns true when it has handled Tab (focus was moved and the default
+  // must be suppressed), false when Tab should behave normally.
+  function trapTabInModal(event) {
+    const modal = openModalSurface();
+    if (!modal) return false;
+
+    const items = Array.from(modal.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+      (el) => !el.closest("[hidden]") && el.getClientRects().length > 0,
+    );
+    if (items.length === 0) return false;
+
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+
+    // Focus is outside the dialog, or nowhere at all: pull it in rather
+    // than letting Tab escape into the page behind.
+    if (!modal.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return true;
+    }
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+      return true;
+    }
+    if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+      return true;
+    }
+    return false;
+  }
+
   function wireEvents() {
     $("gateForm").addEventListener("submit", handleGateSubmit);
 
@@ -2195,6 +2288,11 @@
     });
 
     document.addEventListener("keydown", async (event) => {
+      // First: the passcode gate and the setup wizard are modals too, and
+      // they are exactly the moments when Tab must not escape. This runs
+      // before the locked/wizard guards below for that reason.
+      if (event.key === "Tab" && trapTabInModal(event)) return;
+
       if (event.ctrlKey && event.shiftKey && event.altKey && event.key.toLowerCase() === "d") {
         event.preventDefault();
         const panel = $("devPanel");
