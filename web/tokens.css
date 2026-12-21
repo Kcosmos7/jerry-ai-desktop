@@ -16,20 +16,25 @@
   color-scheme: light;
 
   /* --- surfaces & text (light) --- */
+  /* Text tiers are set to a contrast ladder (WCAG AA 4.5:1 for normal
+     text, worst case measured against every surface they sit on):
+     --text ~12.8, --text-2 ~6.3, --text-muted ~4.6. Do not lighten a
+     tier on looks alone — dropping --text-muted below #6E6B63 puts
+     11.5-13px metadata back under 4.5:1. See designsystem.md §1. */
   --bg: #F7F6F2;            /* main application background   */
   --sidebar: #F0EFEA;       /* navigation surface            */
   --surface: #FFFFFF;       /* inputs, dialogs, elevated     */
   --surface-2: #ECEAE4;     /* secondary controls            */
   --text: #292824;          /* main typography               */
-  --text-2: #77756F;        /* supporting text               */
-  --text-muted: #A19E96;    /* metadata and hints            */
+  --text-2: #595753;        /* supporting text               */
+  --text-muted: #6E6B63;    /* metadata and hints            */
   --border: #E6E3DC;        /* subtle separators             */
-  --accent: #7775B8;        /* primary interactive accent    */
-  --accent-hover: #66649F;  /* hover state                   */
+  --accent: #6260AD;        /* primary interactive accent    */
+  --accent-hover: #53519D;  /* hover state                   */
   --accent-soft: #EAE9F6;   /* selected/highlighted states   */
-  --success: #54846B;
-  --warning: #B17B43;
-  --error: #B65D5D;
+  --success: #4A745E;
+  --warning: #8E6336;
+  --error: #AD4E4E;
 
   /* Derived interaction washes — built from --text so they follow
      any future text-color change automatically (color-mix is already
@@ -124,13 +129,15 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
+  /* Same contrast ladder as the light theme: ~13.9 / ~6.6 / ~4.6.
+     Only --text-muted needed moving; the rest already cleared AA. */
   --bg: #191918;
   --sidebar: #151514;
   --surface: #222220;
   --surface-2: #2A2926;
   --text: #F1EFE9;
   --text-2: #AAA79F;
-  --text-muted: #77756E;
+  --text-muted: #8C8A82;
   --border: #363530;
   --accent: #A5A1E5;
   --accent-hover: #B8B4F0;

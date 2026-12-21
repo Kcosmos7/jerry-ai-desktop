@@ -2,6 +2,8 @@ mod crypto;
 mod download;
 mod inference;
 mod llama;
+#[cfg(test)]
+mod palette;
 mod store;
 mod telemetry;
 

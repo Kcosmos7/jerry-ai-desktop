@@ -45,15 +45,15 @@ completely different palette.
 | Surface | `#FFFFFF` | Inputs, dialogs, elevated areas |
 | Surface secondary | `#ECEAE4` | Secondary controls |
 | Text primary | `#292824` | Main typography |
-| Text secondary | `#77756F` | Supporting text |
-| Text muted | `#A19E96` | Metadata and hints |
+| Text secondary | `#595753` | Supporting text |
+| Text muted | `#6E6B63` | Metadata and hints |
 | Border | `#E6E3DC` | Subtle separators |
-| Accent | `#7775B8` | Primary interactive accent |
-| Accent hover | `#66649F` | Hover state |
+| Accent | `#6260AD` | Primary interactive accent |
+| Accent hover | `#53519D` | Hover state |
 | Accent soft | `#EAE9F6` | Selected and highlighted states |
-| Success | `#54846B` | Successful operations |
-| Warning | `#B17B43` | Warnings |
-| Error | `#B65D5D` | Errors |
+| Success | `#4A745E` | Successful operations |
+| Warning | `#8E6336` | Warnings |
+| Error | `#AD4E4E` | Errors |
 
 ### Dark theme
 
@@ -65,7 +65,7 @@ completely different palette.
 | Surface secondary | `#2A2926` | Secondary controls |
 | Text primary | `#F1EFE9` | Main typography |
 | Text secondary | `#AAA79F` | Supporting text |
-| Text muted | `#77756E` | Metadata |
+| Text muted | `#8C8A82` | Metadata |
 | Border | `#363530` | Subtle separators |
 | Accent | `#A5A1E5` | Primary interactive accent |
 | Accent hover | `#B8B4F0` | Hover state |
@@ -82,7 +82,7 @@ completely different palette.
 - Avoid excessive purple backgrounds.
 - Avoid pure black and pure white as dominant surfaces.
 - Use borders sparingly.
-- Maintain readable contrast.
+- Maintain readable contrast: every text/background pair must reach **WCAG AA 4.5:1** for normal text (the text tiers are a deliberate ladder — roughly 13 / 6 / 4.6 — so a tier may be darkened or lightened but never collapsed into its neighbour), and non-text indicators such as focus rings and status dots need **3:1**. `tokens.css` carries the measured worst-case ratios as comments; re-check them after any palette edit.
 - Every interactive component must have hover, focus, pressed, disabled, and selected states.
 - Theme switching must update every screen and component consistently.
 
