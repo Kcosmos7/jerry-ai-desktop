@@ -337,6 +337,11 @@ async fn run_chat_reply_loaded(
     state: &State<'_, AppState>,
     conversation: Conversation,
 ) -> Result<(Conversation, inference::StreamedReply), String> {
+    // A Stop from an earlier reply must not cancel this one. The flag is
+    // cleared exactly here — before the engine starts — so a Stop pressed
+    // while this request is starting still lands (it is read again below
+    // and by the stream itself).
+    begin_generation(&state.generation_cancel);
     let port = engine_port_for(&model, state).await?;
     // A stop request that arrived while the engine was starting still
     // cancels before any token is requested.
@@ -521,6 +526,13 @@ async fn chat_reply_quiet(
 fn stop_generation(state: State<'_, AppState>) -> Result<(), String> {
     state.generation_cancel.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// Clear the stop flag as a new chat request begins. A Stop meant for an
+/// earlier reply must never cancel the next one; the flag is re-armed by
+/// `stop_generation` whenever the user actually presses Stop.
+fn begin_generation(cancel: &AtomicBool) {
+    cancel.store(false, Ordering::Relaxed);
 }
 
 /// Regenerate the latest reply: the target message (an assistant
@@ -972,5 +984,19 @@ mod tests {
         assert_eq!(format_bytes(253_707_328), "254 MB");
         assert_eq!(format_bytes(1_400), "1 KB");
         assert_eq!(format_bytes(42), "42 bytes");
+    }
+
+    #[test]
+    fn a_stop_from_one_reply_does_not_cancel_the_next() {
+        let cancel = AtomicBool::new(false);
+        // The user stops a reply: the flag goes up...
+        cancel.store(true, Ordering::Relaxed);
+        assert!(cancel.load(Ordering::Relaxed));
+        // ...and the next request clears it before the engine starts.
+        begin_generation(&cancel);
+        assert!(!cancel.load(Ordering::Relaxed));
+        // A Stop pressed while that request is starting still lands.
+        cancel.store(true, Ordering::Relaxed);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

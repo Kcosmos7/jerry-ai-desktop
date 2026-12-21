@@ -484,6 +484,22 @@ body:not(.stats-on) #stats { transform: translateX(102%); }
 }
 #sendBtn.ready { opacity: 1; transform: none; }
 #sendBtn:hover { filter: brightness(1.06); }
+#sendBtn[hidden] { display: none; }
+
+/* Stop takes the send button's place while a reply generates — same
+   geometry, so the composer never shifts. */
+#stopBtn {
+  width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: var(--ink); color: var(--paper);
+  opacity: 1; transform: none;
+  transition: background var(--t-hover), transform .2s var(--spring);
+}
+#stopBtn[hidden] { display: none; }
+#stopBtn:hover { background: var(--error); }
+#stopBtn:active { transform: scale(.94); }
+#stopBtn:disabled { opacity: .5; cursor: default; }
+#stopBtn:disabled:hover { background: var(--ink); }
 
 /* meta row + model chip */
 .meta-row { display: flex; align-items: center; gap: 10px; padding-top: 9px; }

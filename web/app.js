@@ -332,6 +332,33 @@
     btn.classList.toggle("ready", hasText);
   }
 
+  // While a reply generates, Send swaps to Stop in the same spot
+  // (Screen D) — one control, no layout shift.
+  let generating = false;
+  let stopRequested = false;
+
+  function setGenerating(on) {
+    generating = on;
+    stopRequested = false;
+    $("stopBtn").hidden = !on;
+    $("sendBtn").hidden = on;
+    $("stopBtn").disabled = false;
+    setSendReady();
+  }
+
+  async function stopGeneration() {
+    if (!generating || stopRequested) return;
+    stopRequested = true;
+    $("stopBtn").disabled = true;
+    // The stream ends at the next chunk; whatever text already arrived
+    // stays as the reply. The engine itself keeps running.
+    try {
+      await invoke("stop_generation");
+    } catch {
+      /* the reply settles on its own either way */
+    }
+  }
+
   function autosize(textarea) {
     if (!textarea) return;
     textarea.style.height = "auto";
@@ -733,8 +760,9 @@
     $("emptyState").hidden = true;
     if ($("topTitle")) $("topTitle").textContent = conversation.title || "New chat";
 
+    const total = (conversation.messages || []).length;
     (conversation.messages || []).forEach((message, index) => {
-      const row = buildMessageRow(message);
+      const row = buildMessageRow(message, index, total);
       row.dataset.msgIndex = String(index);
       view.appendChild(row);
     });
@@ -746,7 +774,7 @@
   // One row per message. Assistant replies are unbubbled reading
   // columns (no avatar, no bubble — designsystem.md §8): markdown
   // paragraphs at a comfortable width with hover-revealed actions.
-  function buildMessageRow(message) {
+  function buildMessageRow(message, index, total) {
     const row = document.createElement("div");
     row.className = "msg-row " + (message.role || "assistant");
 
@@ -790,7 +818,11 @@
     article.appendChild(body);
 
     if (!message.pending) {
-      article.appendChild(buildActions());
+      // Regenerate only ever applies to the latest reply — the backend
+      // refuses anything else, so older replies never offer a button
+      // that could only fail.
+      const isLatest = index === total - 1;
+      article.appendChild(buildActions(isLatest));
     }
 
     row.appendChild(article);
@@ -801,14 +833,22 @@
     '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 3.5v-1a1.6 1.6 0 0 0-1.6-1.6H4a1.6 1.6 0 0 0-1.6 1.6v4.9c0 .9.7 1.6 1.6 1.6h1"/></svg>';
   const ICON_MORE =
     '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor"><circle cx="3.4" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.6" cy="8" r="1.2"/></svg>';
+  const ICON_REGEN =
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.6V5.4H10.7"/></svg>';
 
-  function buildActions() {
+  function buildActions(isLatest) {
     const bar = document.createElement("div");
     bar.className = "msg-actions";
     bar.innerHTML =
       '<button type="button" class="act-btn" data-act="copy" title="Copy" aria-label="Copy reply">' +
       ICON_COPY +
-      '</button><button type="button" class="act-btn" data-act="more" title="More actions" aria-label="More actions" aria-haspopup="menu">' +
+      "</button>" +
+      (isLatest
+        ? '<button type="button" class="act-btn" data-act="regenerate" title="Regenerate" aria-label="Regenerate this reply">' +
+          ICON_REGEN +
+          "</button>"
+        : "") +
+      '<button type="button" class="act-btn" data-act="more" title="More actions" aria-label="More actions" aria-haspopup="menu">' +
       ICON_MORE +
       "</button>";
     return bar;
@@ -871,6 +911,9 @@
     if (button.dataset.act === "copy") {
       const text = reply.querySelector(".msg-md").innerText;
       copyText(text, "Copied.");
+    } else if (button.dataset.act === "regenerate") {
+      const index = Number(reply.closest(".msg-row").dataset.msgIndex);
+      regenerateReply(index);
     } else if (button.dataset.act === "more") {
       if (!$("msgMenu").hidden && msgMenuTarget === reply) closeMsgMenu();
       else openMsgMenu(button, reply);
@@ -1071,6 +1114,7 @@
     const view = beginReplyBubble();
     let received = "";
     stats.phase = "reading";
+    setGenerating(true);
     setComposerSpectrum("thinking");
     stats.live = null;
     refreshStats();
@@ -1113,16 +1157,27 @@
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
+      const wasStopped = stopRequested;
+      setGenerating(false);
       setComposerSpectrum("completed");
       dashLastError = null;
+      if (wasStopped) {
+        toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
+      }
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
       stats.live = null;
       refreshStats();
       dropPendingReply();
+      const wasStopped = stopRequested;
+      setGenerating(false);
       setComposerSpectrum("error");
       dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
+      if (wasStopped && !received.trim()) {
+        setComposerSpectrum("idle");
+        return; // a deliberate stop before the first token, not a failure
+      }
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1135,6 +1190,7 @@
     const reply =
       "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
     stats.phase = "reading";
+    setGenerating(true);
     setComposerSpectrum("thinking");
     stats.live = null;
     refreshStats();
@@ -1146,17 +1202,24 @@
       stats.phase = "writing";
       setComposerSpectrum("generating");
       refreshStats();
+      let typed = "";
       for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
+        if (stopRequested) break; // Stop keeps whatever has been typed
         await new Promise((resolve) => setTimeout(resolve, 26));
         if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
         stats.live.tokens += 1;
-        view.append(reply.slice(0, upTo));
+        typed = reply.slice(0, upTo);
+        view.append(typed);
       }
       view.finish();
+      if (stopRequested && !typed.trim()) {
+        // Stopped before the first character — there is no reply to keep.
+        throw "Stopped before the reply began.";
+      }
       const updated = await invoke("append_message", {
         id: conversation.id,
         role: "assistant",
-        content: reply,
+        content: stopRequested ? typed : reply,
       });
       settleLiveSpeed();
       stats.phase = null;
@@ -1166,17 +1229,124 @@
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
+      const wasStopped = stopRequested;
+      setGenerating(false);
       setComposerSpectrum("completed");
       dashLastError = null;
+      if (wasStopped) toast("Stopped — the partial reply was kept.");
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
       stats.live = null;
       refreshStats();
       dropPendingReply();
+      const wasStopped = stopRequested;
+      setGenerating(false);
       setComposerSpectrum("error");
       dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
+      if (error === "Stopped before the reply began.") {
+        setComposerSpectrum("idle");
+        return; // a deliberate stop, not a failure — no error toast
+      }
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
+    }
+  }
+
+  // Regenerate the latest reply: the old reply is dropped (locally and
+  // on disk by the backend) and the model re-runs on the same preceding
+  // history. Only the latest reply may be regenerated — the guards below
+  // mirror the backend's plain-language errors.
+  async function regenerateReply(index) {
+    const conversation = app.current;
+    if (!conversation || app.busy || generating) return;
+    const messages = conversation.messages || [];
+    if (index < 0 || index >= messages.length) {
+      toast("That reply doesn't exist in this conversation.");
+      return;
+    }
+    if (messages[index].role !== "assistant") {
+      toast("That message isn't a reply.");
+      return;
+    }
+    if (index !== messages.length - 1) {
+      toast("Only the latest reply can be regenerated.");
+      return;
+    }
+
+    app.busy = true;
+    // Drop the old reply first so the pending bubble replaces it.
+    conversation.messages = messages.slice(0, index);
+    const view = beginReplyBubble();
+    let received = "";
+    stats.phase = "reading";
+    setGenerating(true);
+    setComposerSpectrum("thinking");
+    stats.live = null;
+    refreshStats();
+    try {
+      const Core = window.__TAURI__ && window.__TAURI__.core;
+      const channel =
+        Core && typeof Core.Channel === "function"
+          ? new Core.Channel()
+          : { onmessage: null }; // browser preview: the mock ticks into this
+      channel.onmessage = (delta) => {
+        if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
+        stats.live.tokens += 1;
+        if (stats.phase !== "writing") {
+          stats.phase = "writing";
+          setComposerSpectrum("generating");
+          refreshStats();
+        }
+        received += delta;
+        view.append(received);
+      };
+      const updated = await invoke("regenerate_reply", {
+        id: conversation.id,
+        index,
+        model: app.selectedModel,
+        channel,
+      });
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
+      app.current = updated;
+      upsertSummary(updated);
+      renderConversation(updated);
+      renderSidebar();
+      const wasStopped = stopRequested;
+      setGenerating(false);
+      setComposerSpectrum("completed");
+      dashLastError = null;
+      if (wasStopped) {
+        toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
+      }
+    } catch (error) {
+      settleLiveSpeed();
+      stats.phase = null;
+      stats.live = null;
+      refreshStats();
+      // The backend may have already dropped the old reply — re-read the
+      // conversation so what's on screen matches what's on disk.
+      try {
+        const fresh = await invoke("load_conversation", { id: conversation.id });
+        app.current = fresh;
+        renderConversation(fresh);
+        renderSidebar();
+      } catch {
+        dropPendingReply();
+      }
+      const wasStopped = stopRequested;
+      setGenerating(false);
+      setComposerSpectrum("error");
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't regenerate that reply.";
+      if (wasStopped && !received.trim()) {
+        setComposerSpectrum("idle");
+        return; // a deliberate stop, not a failure
+      }
+      toast(typeof error === "string" ? error : "Jerry couldn't regenerate that reply.");
+    } finally {
+      app.busy = false;
     }
   }
 
@@ -1845,6 +2015,7 @@
 
     $("newChatBtn").addEventListener("click", createConversation);
     $("composer").addEventListener("submit", handleSend);
+    $("stopBtn").addEventListener("click", stopGeneration);
     wireChatView();
     wireMsgMenu();
 
@@ -2131,6 +2302,7 @@
     let mockUsed = 48;
     let mockPhase = null;
     let mockRead = 0;
+    let mockStopped = false;
     const MOCK_CTX = 4096;
 
     // The engine's room follows the user's target setting — the real
@@ -2341,6 +2513,58 @@
               kv_quant: "auto",
               target_ctx: 48828,
             };
+          }
+          case "stop_generation": {
+            // The preview's typing loop notices this on its next tick.
+            mockStopped = true;
+            return null;
+          }
+          case "regenerate_reply": {
+            const conversation = conversations.get(args.id);
+            if (!conversation) throw "Conversation not found.";
+            const idx = args.index;
+            if (idx >= conversation.messages.length) {
+              throw "That reply doesn't exist in this conversation.";
+            }
+            if (conversation.messages[idx].role !== "assistant") {
+              throw "That message isn't a reply.";
+            }
+            if (idx + 1 !== conversation.messages.length) {
+              throw "Only the latest reply can be regenerated.";
+            }
+            // Drop the old reply, then stream a fresh one — the same
+            // shape the real backend produces.
+            conversation.messages = conversation.messages.slice(0, idx);
+            persist();
+            const fresh =
+              "Here is a fresh answer — the previous reply was dropped and the model ran again over the same conversation.";
+            const channel = args.channel;
+            let kept = "";
+            mockStopped = false;
+            if (channel && typeof channel.onmessage === "function") {
+              // Incremental deltas, exactly what the real stream sends.
+              let sent = 0;
+              for (let upTo = 3; upTo <= fresh.length + 2; upTo += 3) {
+                if (mockStopped) break;
+                await new Promise((resolve) => setTimeout(resolve, 24));
+                const chunk = fresh.slice(sent, upTo);
+                sent = upTo;
+                kept += chunk;
+                channel.onmessage(chunk);
+              }
+            }
+            const content = mockStopped && !kept.trim() ? null : kept || fresh;
+            if (content) {
+              conversation.messages.push({
+                role: "assistant",
+                content,
+                ts: now(),
+              });
+              recordMockRequest(true);
+            }
+            conversation.updated = now();
+            persist();
+            return clone(conversation);
           }
           case "get_telemetry": {
             // Preview only: a few shaped records so the dashboard's
