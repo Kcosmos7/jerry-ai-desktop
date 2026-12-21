@@ -1274,7 +1274,8 @@
     }
 
     app.busy = true;
-    // Drop the old reply first so the pending bubble replaces it.
+    // Drop the old reply on screen so the pending bubble takes its
+    // place. The copy on disk is untouched until a new reply arrives.
     conversation.messages = messages.slice(0, index);
     const view = beginReplyBubble();
     let received = "";
@@ -1319,15 +1320,18 @@
       setComposerSpectrum("completed");
       dashLastError = null;
       if (wasStopped) {
-        toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
+        // A stopped regeneration always falls back to the reply it was
+        // replacing — a fragment never replaces a finished answer.
+        toast("Stopped — the previous reply was kept.");
       }
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
       stats.live = null;
       refreshStats();
-      // The backend may have already dropped the old reply — re-read the
-      // conversation so what's on screen matches what's on disk.
+      // The old reply is still on disk — a failed regenerate never
+      // touches it — so re-read the conversation to put it back on
+      // screen in place of the pending bubble.
       try {
         const fresh = await invoke("load_conversation", { id: conversation.id });
         app.current = fresh;
@@ -2532,10 +2536,9 @@
             if (idx + 1 !== conversation.messages.length) {
               throw "Only the latest reply can be regenerated.";
             }
-            // Drop the old reply, then stream a fresh one — the same
-            // shape the real backend produces.
-            conversation.messages = conversation.messages.slice(0, idx);
-            persist();
+            // The old reply stays exactly where it is until there is a
+            // replacement for it — mirroring the real backend, so a
+            // stopped or failed regenerate keeps the previous answer.
             const fresh =
               "Here is a fresh answer — the previous reply was dropped and the model ran again over the same conversation.";
             const channel = args.channel;
@@ -2547,23 +2550,22 @@
               for (let upTo = 3; upTo <= fresh.length + 2; upTo += 3) {
                 if (mockStopped) break;
                 await new Promise((resolve) => setTimeout(resolve, 24));
+                // A stop that arrived during the wait still counts.
+                if (mockStopped) break;
                 const chunk = fresh.slice(sent, upTo);
                 sent = upTo;
                 kept += chunk;
                 channel.onmessage(chunk);
               }
             }
-            const content = mockStopped && !kept.trim() ? null : kept || fresh;
+            // Stopped: write nothing at all, so the previous reply stays.
+            const content = mockStopped ? null : kept || fresh;
             if (content) {
-              conversation.messages.push({
-                role: "assistant",
-                content,
-                ts: now(),
-              });
+              conversation.messages[idx] = { role: "assistant", content, ts: now() };
               recordMockRequest(true);
+              conversation.updated = now();
+              persist();
             }
-            conversation.updated = now();
-            persist();
             return clone(conversation);
           }
           case "get_telemetry": {

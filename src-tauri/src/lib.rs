@@ -324,18 +324,65 @@ async fn run_chat_reply(
 ) -> Result<(Conversation, inference::StreamedReply), String> {
     let key = state.unlocked_key()?;
     let conversation = state.store.load_conversation(&key, &id)?;
-    run_chat_reply_loaded(&key, id, model, channel, state, conversation).await
+    run_chat_reply_loaded(
+        &key,
+        id,
+        model,
+        channel,
+        state,
+        conversation,
+        ReplyWrite::Append,
+    )
+    .await
 }
 
-/// Same as `run_chat_reply` but with an already-loaded conversation —
-/// the regenerate path passes the truncated history here.
+/// Where a finished reply lands on disk.
+enum ReplyWrite {
+    /// Normal chat: the reply becomes a new message at the end.
+    Append,
+    /// Regenerate: the reply is written over message `index`. `keep` is
+    /// the conversation exactly as it stands on disk right now, handed
+    /// back untouched whenever nothing was produced — so a failed or
+    /// stopped regeneration never loses the previous reply.
+    Replace { index: usize, keep: Conversation },
+}
+
+impl ReplyWrite {
+    /// The conversation to return when no reply was produced.
+    fn untouched(&self, history: &Conversation) -> Conversation {
+        match self {
+            ReplyWrite::Append => history.clone(),
+            ReplyWrite::Replace { keep, .. } => keep.clone(),
+        }
+    }
+
+    /// Persist a produced reply, returning the updated conversation.
+    fn persist(
+        &self,
+        store: &Store,
+        key: &[u8; 32],
+        id: &str,
+        text: &str,
+    ) -> Result<Conversation, String> {
+        match self {
+            ReplyWrite::Append => store.append_message(key, id, "assistant", text),
+            ReplyWrite::Replace { index, .. } => store.replace_message(key, id, *index, text),
+        }
+    }
+}
+
+/// Run one reply over `history` — the messages the model actually sees —
+/// and land it where `write` says. Nothing reaches the disk until there
+/// is a reply to write, which is what makes Regenerate safe: a failure
+/// or a stop leaves the previous reply exactly where it was.
 async fn run_chat_reply_loaded(
     key: &[u8; 32],
     id: String,
     model: String,
     channel: &Option<tauri::ipc::Channel<String>>,
     state: &State<'_, AppState>,
-    conversation: Conversation,
+    history: Conversation,
+    write: ReplyWrite,
 ) -> Result<(Conversation, inference::StreamedReply), String> {
     // A Stop from an earlier reply must not cancel this one. The flag is
     // cleared exactly here — before the engine starts — so a Stop pressed
@@ -347,7 +394,7 @@ async fn run_chat_reply_loaded(
     // cancels before any token is requested.
     if state.generation_cancel.load(Ordering::Relaxed) {
         return Ok((
-            conversation,
+            write.untouched(&history),
             inference::StreamedReply {
                 text: String::new(),
                 ttft_ms: None,
@@ -356,23 +403,25 @@ async fn run_chat_reply_loaded(
             },
         ));
     }
-    let body = inference::chat_request(&model, &conversation.messages);
+    let body = inference::chat_request(&model, &history.messages);
     let streamed = inference::stream_chat(port, &body, channel, &state.generation_cancel).await?;
     if streamed.cancelled {
-        // Stopped: keep whatever partial text arrived as the reply.
-        if !streamed.text.trim().is_empty() {
-            let conversation = state.store.append_message(key, &id, "assistant", &streamed.text)?;
+        // Stopped. A normal send keeps whatever arrived — there is
+        // nothing to fall back to. A regenerate falls back to the reply
+        // it was replacing: a stopped regeneration means "never mind",
+        // and a short fragment is never worth trading a finished answer
+        // for. Either way nothing is lost.
+        if matches!(write, ReplyWrite::Append) && !streamed.text.trim().is_empty() {
+            let conversation = write.persist(&state.store, key, &id, &streamed.text)?;
             return Ok((conversation, streamed));
         }
-        return Ok((conversation, streamed));
+        return Ok((write.untouched(&history), streamed));
     }
     if streamed.text.trim().is_empty() {
         return Err("The model didn't send a reply. Please try again.".to_string());
     }
 
-    let conversation = state
-        .store
-        .append_message(key, &id, "assistant", &streamed.text)?;
+    let conversation = write.persist(&state.store, key, &id, &streamed.text)?;
     Ok((conversation, streamed))
 }
 
@@ -452,8 +501,41 @@ async fn engine_port_for(model: &str, state: &State<'_, AppState>) -> Result<u16
     Ok(port)
 }
 
-/// Regenerate the latest reply: drop its message and re-run the model on
-/// the same preceding history. The new reply streams into the UI like a
+/// Work out what a regeneration should do: the history the model runs
+/// over (everything before the old reply) and where a produced reply
+/// lands (written over the old one). Pure — it never touches disk, which
+/// is the whole point: the old reply is only overwritten once a new one
+/// exists, so a failure or a stop further down can't lose it.
+fn plan_regeneration(
+    conversation: &Conversation,
+    index: usize,
+) -> Result<(Conversation, ReplyWrite), String> {
+    if index >= conversation.messages.len() {
+        return Err("That reply doesn't exist in this conversation.".to_string());
+    }
+    if conversation.messages[index].role != "assistant" {
+        return Err("That message isn't a reply.".to_string());
+    }
+    if index + 1 != conversation.messages.len() {
+        return Err("Only the latest reply can be regenerated.".to_string());
+    }
+    let history = Conversation {
+        id: conversation.id.clone(),
+        title: conversation.title.clone(),
+        messages: conversation.messages[..index].to_vec(),
+        updated: conversation.updated,
+    };
+    let write = ReplyWrite::Replace {
+        index,
+        keep: conversation.clone(),
+    };
+    Ok((history, write))
+}
+
+/// Regenerate the latest reply: re-run the model on the same preceding
+/// history and write the new reply over the old one — but only once a new
+/// reply exists. The old answer stays on disk until then, so a failure or
+/// a stop can never lose it. The new reply streams into the UI like a
 /// normal one, and the result lands in the dashboard history.
 async fn regenerate_message(
     id: String,
@@ -464,26 +546,8 @@ async fn regenerate_message(
 ) -> Result<(Conversation, inference::StreamedReply), String> {
     let key = state.unlocked_key()?;
     let conversation = state.store.load_conversation(&key, &id)?;
-    let idx = index as usize;
-    if idx >= conversation.messages.len() {
-        return Err("That reply doesn't exist in this conversation.".to_string());
-    }
-    if conversation.messages[idx].role != "assistant" {
-        return Err("That message isn't a reply.".to_string());
-    }
-    if idx + 1 != conversation.messages.len() {
-        return Err("Only the latest reply can be regenerated.".to_string());
-    }
-    // Drop the target reply: the new one is generated from the same
-    // preceding history (everything before it).
-    let truncated = Conversation {
-        id: conversation.id.clone(),
-        title: conversation.title.clone(),
-        messages: conversation.messages[..idx].to_vec(),
-        updated: conversation.updated,
-    };
-    state.store.save_conversation(&key, &truncated)?;
-    run_chat_reply_loaded(&key, id.clone(), model, channel, state, truncated).await
+    let (history, write) = plan_regeneration(&conversation, index as usize)?;
+    run_chat_reply_loaded(&key, id, model, channel, state, history, write).await
 }
 
 async fn regenerate_message_inner(
@@ -998,5 +1062,93 @@ mod tests {
         // A Stop pressed while that request is starting still lands.
         cancel.store(true, Ordering::Relaxed);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_reply_that_never_arrives_leaves_the_conversation_as_it_was() {
+        let message = |role: &str, content: &str| store::Message {
+            role: role.to_string(),
+            content: content.to_string(),
+            ts: 0,
+        };
+        // The conversation on disk: a question and its answer.
+        let on_disk = Conversation {
+            id: "c1".to_string(),
+            title: "New chat".to_string(),
+            messages: vec![message("user", "question"), message("assistant", "first answer")],
+            updated: 7,
+        };
+        // What the model is shown: everything before the old answer.
+        let history = Conversation {
+            messages: on_disk.messages[..1].to_vec(),
+            ..on_disk.clone()
+        };
+
+        // Regenerate: when nothing was produced, the caller is handed the
+        // conversation exactly as it stands on disk — old reply intact.
+        let write = ReplyWrite::Replace {
+            index: 1,
+            keep: on_disk.clone(),
+        };
+        let untouched = write.untouched(&history);
+        assert_eq!(
+            untouched.messages.len(),
+            2,
+            "a failed or stopped regenerate must keep the previous reply"
+        );
+        assert_eq!(untouched.messages[1].content, "first answer");
+
+        // Normal chat: nothing written yet either, so the history *is*
+        // the on-disk conversation and comes back unchanged.
+        let append = ReplyWrite::Append;
+        assert_eq!(append.untouched(&history).messages.len(), 1);
+        assert_eq!(append.untouched(&history).updated, 7);
+    }
+
+    #[test]
+    fn the_regenerate_plan_splits_history_from_the_reply_it_replaces() {
+        let message = |role: &str, content: &str| store::Message {
+            role: role.to_string(),
+            content: content.to_string(),
+            ts: 0,
+        };
+        let conversation = Conversation {
+            id: "c1".to_string(),
+            title: "Topic".to_string(),
+            messages: vec![
+                message("user", "first question"),
+                message("assistant", "first answer"),
+                message("user", "second question"),
+                message("assistant", "second answer"),
+            ],
+            updated: 3,
+        };
+
+        // Only the last reply may be regenerated.
+        let (history, write) = plan_regeneration(&conversation, 3).expect("plan");
+        assert_eq!(
+            history.messages.len(),
+            3,
+            "the model must not be shown the reply it is replacing"
+        );
+        assert_eq!(history.messages[2].content, "second question");
+
+        // If nothing comes back, the caller gets the conversation with
+        // the old reply still in it.
+        let untouched = write.untouched(&history);
+        assert_eq!(untouched.messages.len(), 4);
+        assert_eq!(untouched.messages[3].content, "second answer");
+
+        for (index, expected) in [
+            (4, "That reply doesn't exist in this conversation."),
+            (1, "Only the latest reply can be regenerated."),
+            (0, "That message isn't a reply."),
+        ] {
+            let error = match plan_regeneration(&conversation, index) {
+                Ok(_) => panic!("index {index} should have been rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(error, expected, "index {index}");
+        }
     }
 }

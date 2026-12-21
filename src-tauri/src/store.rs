@@ -398,6 +398,29 @@ impl Store {
         Ok(conversation)
     }
 
+    /// Write a new reply over an existing message. Regenerate uses this
+    /// instead of truncating first: the previous reply stays on disk
+    /// until there is a replacement for it, so a failed or stopped
+    /// regeneration can never lose the answer that was already there.
+    pub fn replace_message(
+        &self,
+        master: &[u8; 32],
+        id: &str,
+        index: usize,
+        content: &str,
+    ) -> Result<Conversation, String> {
+        let mut conversation = self.load_conversation(master, id)?;
+        let message = conversation
+            .messages
+            .get_mut(index)
+            .ok_or_else(|| "That reply doesn't exist in this conversation.".to_string())?;
+        message.content = content.to_string();
+        message.ts = now_ms();
+        conversation.updated = now_ms();
+        self.save_conversation(master, &conversation)?;
+        Ok(conversation)
+    }
+
     /// Conversation ids become file names, so only path-safe characters are allowed.
     fn valid_conversation_id(id: &str) -> bool {
         !id.is_empty()
@@ -1132,6 +1155,41 @@ mod tests {
 
         let raw = fs::read_to_string(store.conversation_path(&conversation.id)).expect("raw");
         assert!(!raw.contains("hello world"), "conversation must be encrypted on disk");
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn replace_message_overwrites_in_place_and_keeps_the_rest() {
+        let store = temp_store("replace");
+        let (master, _config) = store.create_config("1234").expect("config");
+        let conversation = store.new_conversation(&master).expect("new conversation");
+        store
+            .append_message(&master, &conversation.id, "user", "question")
+            .expect("append user");
+        store
+            .append_message(&master, &conversation.id, "assistant", "first answer")
+            .expect("append assistant");
+
+        let updated = store
+            .replace_message(&master, &conversation.id, 1, "second answer")
+            .expect("replace");
+        assert_eq!(updated.messages.len(), 2, "replace must not add or drop messages");
+        assert_eq!(updated.messages[0].content, "question");
+        assert_eq!(updated.messages[1].content, "second answer");
+
+        let loaded = store
+            .load_conversation(&master, &conversation.id)
+            .expect("reload");
+        assert_eq!(loaded.messages[1].content, "second answer");
+
+        // Out-of-range targets fail without touching the file.
+        assert!(store.replace_message(&master, &conversation.id, 7, "nope").is_err());
+        assert!(store.replace_message(&master, &conversation.id, 2, "nope").is_err());
+        let unchanged = store
+            .load_conversation(&master, &conversation.id)
+            .expect("reload");
+        assert_eq!(unchanged.messages.len(), 2);
 
         let _ = fs::remove_dir_all(&store.data_dir);
     }
