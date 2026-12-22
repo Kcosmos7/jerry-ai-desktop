@@ -246,4 +246,17 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - prefers-reduced-motion: static gradient fallback, no animation
    - Reduced motion respected, CPU <2% idle, <10% active
 
+## Stage 9 — Button Micro-interactions (manual native check)
+
+19. **Stage 9 — Button micro-interactions:** Every button and interactive control has consistent, polished hover/press/focus states driven by design tokens:
+   - Hover: subtle lift (`--scale-hover: 1.02`) + elevated shadow (`--shadow-pop`)
+   - Press: spring compression (`--scale-press: 0.96`) with bouncy `--ease-spring`
+   - Focus: visible ring, no outline jump (transform: none on focus-visible)
+   - All variants covered: `.btn-primary`, `.btn-ghost`, `.icon-btn`, `.icon-btn-sm`, `.act-btn`, `.conv-del`, `.confirm-btn`, `.seg button`, `#sendBtn`, `#stopBtn`, `#modelChip`, `#msgMenu button`, `#popover button`, `.dl-x`, `#dlActions button`, `.gate-btn`, `.update-banner-btn`, `.update-banner-dismiss`, `.dash-tab`, `.dash-graph-bar`, `.download-link`
+   - Checkboxes: press spring + focus ring (`.gen-check input`)
+   - Copy-success toast: checkmark draw animation + color flash (`--accent` → `--success`)
+   - Voice buttons (future-proofing): `.voice-btn.recording` (pulse ring), `.voice-btn.playing` (rotate), `.voice-btn.paused` (hold), `.voice-btn.stopping` (spring back)
+   - Reduced motion: all transitions → 0.01ms, transforms → none, animations → none
+   - Tokens used everywhere: `--t-hover`, `--t-press`, `--t-menu`, `--ease`, `--ease-spring`, `--scale-hover`, `--scale-press`, `--shadow-pop`, `--shadow-press`
+
 ```
