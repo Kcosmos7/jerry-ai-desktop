@@ -100,13 +100,13 @@ Commit: b2d9379 (release.yml)
 
 Commits: pending (lib.rs + app.js + styles.css)
 
-### 7e — GitHub Pages Deployment (for version.json)
+### 7e — GitHub Pages Deployment (for version.json) ✅
 **Goal**: Serve `version.json` from Pages for zero-rate-limit update checks.
 
-- [ ] Add `.github/workflows/pages.yml`:
-  - On release publish: extract `version.json` from release assets
-  - Deploy to `gh-pages` branch (or `docs/` folder)
+- [x] Implemented in `release.yml` publish-release job:
+  - Uses `peaceiris/actions-gh-pages@v3` to deploy `version.json` to `gh-pages` branch
   - URL: `https://Kcosmos7.github.io/jerry-ai-desktop/version.json`
+  - Runs after successful release publish
 
 ### 7f — Security Hardening
 - [ ] Least-privilege permissions in all workflows (`contents: read`, `actions: read`, etc.)
