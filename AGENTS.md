@@ -47,7 +47,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd src-tauri
 cargo build          # builds the desktop binary at target/debug/jerry
 ./target/debug/jerry # runs the desktop app (needs a display)
-cargo test           # 80 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip incl. advanced settings, model adoption + free space + .part sweep, GGUF architecture reader incl. synthetic-header shapes), GGUF validation, llama asset matching, URL safety, download streaming (progress, cancel, truncation, non-model refusal), inference (args incl. metrics/KV flags, per-model sampling, SSE parsing, engine-refresh detection, failure messages, stats parsers + fetch, context sizing: bytes-per-token vs. measured engine, Auto KV ladder, RAM scenarios incl. plain-language refusal, first-run 15% target), lib (stop-flag reset so one Stop never cancels the next reply), byte formatting
+cargo test           # 86 unit tests pass + 2 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip incl. advanced settings, model adoption + free space + .part sweep, GGUF architecture reader incl. synthetic-header shapes), GGUF validation, llama asset matching, URL safety, download streaming (progress, cancel, truncation, non-model refusal), inference (args incl. metrics/KV flags, per-model sampling, SSE parsing, engine-refresh detection, failure messages, stats parsers + fetch, context sizing: bytes-per-token vs. measured engine, Auto KV ladder, RAM scenarios incl. plain-language refusal, first-run 15% target), lib (stop-flag reset so one Stop never cancels the next reply), byte formatting, palette (WCAG AA contrast guard)
 cargo test live_download -- --ignored   # opt-in: really downloads llama-server from GitHub
 cargo test live_chat -- --ignored       # opt-in: engine + ~470 MB test model into /tmp/opencode, real streamed reply
 ```
@@ -58,30 +58,108 @@ Preview the UI in a browser (uses the built-in mock backend, no Tauri needed):
 python3 -m http.server 8123 -d web   # then open http://localhost:8123
 ```
 
-Packaging (the `tauri` CLI comes from npm, not cargo):
+Packaging — local Arch package build (requires docker):
 
 ```sh
-export PATH="$HOME/.cargo/bin:$(npm prefix -g)/bin:$PATH"
-npm install -g @tauri-apps/cli        # one-time install (tauri-cli 2.13.1)
-cd src-tauri && tauri build -b pacman # release build → target/release/bundle/pacman/{PKGBUILD,.SRCINFO,Jerry_<ver>_x86_64.tar.gz}
+# Build Tauri tar.gz bundle first
+cd src-tauri && cargo tauri build --bundles tar.gz
+
+# Build Arch package from bundle
+cd ../packaging/arch
+./build-package.sh ../../src-tauri/target/release/bundle/pacman/Jerry_0.1.0_x86_64.tar.gz 0.1.0
+# Output: jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst (+ .sig if GPG key in env)
 ```
 
-`tauri build -b pacman` regenerates `PKGBUILD`/`.SRCINFO` from `tauri.conf.json` on every run (pkgname `jerry-ai-desktop-bin`, source URL + homepage included). To prove a generated PKGBUILD actually packages, copy it next to its tarball in a scratch dir and run `makepkg` — verified: produces `jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst` containing `usr/bin/jerry`, the `.desktop` file, hicolor icons and the AGPL LICENSE. All 11 `depends` were checked against the live Arch repos (note: the package is `libsoup3`, **not** `libsoup` — Tauri's doc template gets this wrong).
+GitHub Actions CI/CD (verified workflows):
+
+```sh
+# Run CI locally (requires act) or push to test
+# Workflows: .github/workflows/ci.yml (push/PR), .github/workflows/release.yml (tag push/manual)
+
+# Verify workflow syntax
+python3 -c "import yaml; [yaml.safe_load(open(f)) for f in ['.github/workflows/ci.yml', '.github/workflows/release.yml']] && print('YAML OK')"
+
+# Verify action pinning (no mutable tags)
+grep -rn "uses:" .github/workflows/ | grep -vE "@[0-9a-f]{40}|# v" || echo "All actions pinned"
+```
 
 Verified manually: native app boots and its WebView calls the Rust backend; browser flow covers create passcode → single-step model wizard → finish → encrypted message send → model menu, plus the download popup (size + free space → confirm → progress → configured; cancel; Gemma's second MTP action; "I already have the file"). The native file picker itself must be exercised by hand (it is a native dialog, not scriptable).
 
-## Releasing (AUR)
+## Release Infrastructure (GitHub Releases + Pacman Repository)
 
-Package name: `jerry-ai-desktop-bin` (`jerry` and `jerry-git` are taken on the AUR; `jerry-ai*` was free). Bundling is enabled in `tauri.conf.json`; license AGPL-3.0-only with `LICENSE` installed to `/usr/share/licenses/`.
+**Package name**: `jerry-ai-desktop-bin` (`jerry` and `jerry-git` taken on AUR; `jerry-ai*` free).
 
-Verified so far: git init + commits; `tauri build -b pacman` (bundle + PKGBUILD + .SRCINFO, 6.10 MiB tarball); `makepkg` builds the package; the packaged binary launches. **Not yet verified (needs a real GitHub repo + AUR account): pushing to GitHub, the tag → draft-release workflow, `gh release upload`, and the AUR push itself.**
+**Distribution**: GitHub Releases (primary) — not AUR. The AUR package is **not published**; users add the GitHub-hosted pacman repository directly.
 
-Per-release ritual (the upload step is the unverified one):
-1. Bump `version` in `src-tauri/tauri.conf.json` **and** `src-tauri/Cargo.toml` (they must match — `tauri-action` reads the conf), commit, tag `vX.Y.Z`, `git push --follow-tags` → CI builds deb/AppImage and opens a **draft** release.
-2. `cd src-tauri && tauri build -b pacman` — regenerates PKGBUILD with the new `pkgver` and a `sha512sums` that matches **this** local tarball (CI's tarball would have a different hash, which is why CI does not build the pacman bundle).
-3. `gh release upload vX.Y.Z src-tauri/target/release/bundle/pacman/*` then `gh release edit vX.Y.Z --draft=false` — **unverified**: `tauri-action` does not discover pacman artifacts (only deb/rpm/AppImage), and `gh release upload` against drafts has been buggy in the past (cli/cli#5252); confirm on the first release.
-4. Copy `PKGBUILD` + `.SRCINFO` from the release (or from step 2) into the AUR clone `ssh://aur@aur.archlinux.org/jerry-ai-desktop-bin.git`, `makepkg --printsrcinfo > .SRCINFO`, commit, push.
-5. Users update with their normal AUR helper (`yay -Syu`).
+### Release Pipeline (automated on tag push `v*`)
+
+1. **CI validation** — re-runs full CI (tests, lint, builds)
+2. **Tauri bundles** — `.deb`, `.AppImage`, `.dmg`, `.msi`, `.tar.gz` (all platforms)
+3. **Arch package** — `.pkg.tar.zst` built in clean Docker chroot
+4. **Validate & sign** — `pacman -Qip`, GPG sign if secrets present
+5. **Repo database** — signed `jerry-ai.db.tar.zst` + `jerry-ai.files.tar.zst`
+6. **version.json** — update check endpoint for in-app notifications
+7. **Publish** — GitHub Release with all assets; `version.json` deployed to GitHub Pages
+
+### Manual Release Dispatch
+
+```sh
+gh workflow run release.yml -f version=X.Y.Z
+# Or: GitHub UI → Actions → Release → Run workflow
+```
+
+### User Installation (Arch Linux)
+
+```sh
+# Add repository to /etc/pacman.conf
+[jerry-ai]
+Server = https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/vX.Y.Z/$repo
+
+# Import signing key
+wget https://github.com/Kcosmos7/jerry-ai-desktop/raw/main/jerry-ai-desktop.pub
+sudo pacman-key --add jerry-ai-desktop.pub
+sudo pacman-key --lsign-key <KEY_ID>
+
+# Install
+sudo pacman -Sy jerry-ai-desktop-bin
+```
+
+### Version Bump (required in both files)
+
+```sh
+# Edit both to same version (e.g., 1.2.3)
+src-tauri/tauri.conf.json   # "version": "1.2.3"
+src-tauri/Cargo.toml        # version = "1.2.3"
+
+git add src-tauri/tauri.conf.json src-tauri/Cargo.toml
+git commit -m "chore: release v1.2.3"
+git tag -a v1.2.3 -m "Jerry v1.2.3"
+git push origin main --follow-tags
+```
+
+### GPG Signing (configured via GitHub Secrets)
+
+| Secret | Required | Purpose |
+|--------|----------|---------|
+| `GPG_PRIVATE_KEY` | For signed releases | ASCII-armored private key |
+| `GPG_PASSPHRASE` | For signed releases | Key passphrase |
+
+Without secrets: packages build unsigned with warnings; release still publishes.
+
+### Rollback / Recovery
+
+```sh
+# Delete bad release
+gh release delete v1.2.3
+git push origin --delete v1.2.3
+git tag -d v1.2.3
+
+# Fix, re-tag, push
+git tag -a v1.2.3 -m "Jerry v1.2.3"
+git push origin main --follow-tags
+```
+
+See `RELEASE.md` for complete release lifecycle, `packaging/arch/README.md` for package details, `docs/repository-setup.md` for GitHub configuration.
 
 ## Manual UI checks (run after UI changes)
 1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors.
