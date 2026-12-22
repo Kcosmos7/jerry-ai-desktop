@@ -2815,6 +2815,10 @@
             // always shows numbers measured by the engine.
             return { records: mockTelemetry() };
           }
+          case "check_update": {
+            // Preview: pretend we're up to date (no update banner in preview)
+            return { update_available: false, current_version: "0.1.0", latest_version: "0.1.0" };
+          }
           default:
             throw "Unknown mock command: " + command;
         }
