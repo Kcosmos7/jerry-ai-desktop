@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="vendor/highlight-github.css" id="hljsTheme" />
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="spectrum.css" />
+  <link rel="stylesheet" href="ambient/ambient.css" />
   <link rel="stylesheet" href="dashboard.css" />
   <script>
     /* Apply the stored theme before first paint so there is no light/dark
@@ -140,7 +141,7 @@
     </button>
   </header>
 
-  <div id="chatScroller">
+  <div id="chatScroller" class="ambient-host">
     <!-- Empty / splash state -->
     <section id="emptyState" class="empty" aria-hidden="false"></section>
 
@@ -388,6 +389,7 @@
 <script src="vendor/marked.min.js"></script>
 <script src="vendor/highlight.min.js"></script>
 <script src="spectrum.js"></script>
+<script src="ambient/ambient.js"></script>
 <script src="dashboard.js"></script>
 <script src="app.js"></script>
 </body>

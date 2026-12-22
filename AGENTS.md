@@ -182,6 +182,16 @@ See `RELEASE.md` for complete release lifecycle, `packaging/arch/README.md` for 
 
 17. **Stage 7f — Security hardening (CI/CD):** all workflows use least-privilege job-level permissions; all third-party actions pinned to immutable commit SHAs; GPG signing keys never echoed in logs (imported via `printf`); fork PRs cannot access signing secrets (conditional on `github.repository == 'Kcosmos7/jerry-ai-desktop'`); key management documented in `docs/key-management.md`.
 
+18. **Stage 7a — JerryV2 voice asset compatibility:** The `JerryV2.safetensors` file at `assets/voice/JerryV2.safetensors` is **fully compatible** with Phonon 31M's voice conditioning format. It contains a `speaker_wavs` tensor of shape `[1, 512, 125]` (float32) with metadata `sig: ba7a5a45, epoch: 300`, matching Phonon 31M's `embeddings_ext: ["ba7a5a45@300"]` and `speaker_mimi.encoder_latent_dim: 512`. No conversion required — loads directly via `ptts::loader::load_voice_emb()`. File moved to `assets/voice/JerryV2.safetensors` (original preserved). License verification pending.
+
+19. **Stage 7b — Phonon 31M runtime:** Native Rust via `ptts` crate (candle/xn backend). No Python service, no WASM, no FFI. Model: `gradium/phonon-31m-en` (Apache-2.0), q8 GGUF 64.5 MB. Dependencies: `ptts` crate (features: `audio`, `hf`), `candle`/`xn` tensor framework, `tokenizers`, `symphonia`, `rubato`, `kaudio`, `safetensors`, `hf-hub`. All dependencies MIT/Apache-2.0. Voice format: `speaker_wavs` latents `[1, 512, T]` projected via `speaker_proj` to `[1, T, 512]`. JerryV2 compatible as-is.
+
+20. **Stage 7c — Google Search MCP:** Selected `pranavms13/web-search-mcp` (Python, FastMCP, Selenium + headless Chrome). Multi-engine fallback (Google → DuckDuckGo → Bing), CAPTCHA detection, engine status API, pluggable backends (Selenium/Obscura), MIT license. Bundled as standalone binary via pyinstaller in `src-tauri/bin/`. Rust MCP client over stdio (JSON-RPC 2.0). Tools: `search_web`, `get_webpage_content`, `get_search_engine_status`, `reset_search_engines`.
+
+21. **Stage 7d — Ambient animation rendering:** Canvas 2D with curl noise flow field + particle system (not WebGL, not CSS-only). 80-150 particles, curl noise flow field (3D Perlin, z-time evolution), 8 states (idle/receiving/thinking/searching/generating/speaking/completed/error), audio-reactive via RMS. Canvas 2D chosen for: visual fidelity for fluid organic motion, audio reactivity via JS, simpler maintenance vs WebGL, better reduced-motion support. Target: <2% CPU idle, <10% active. Module: `web/ambient/` following `spectrum.js` pattern.
+
+22. **Stage 7e — Architecture contracts:** Defined in `docs/architecture/ambient-contracts.md`. Covers: global AppState machine (8 states), AmbientController TS/Rust interfaces, VoiceController TS/Rust interfaces, SearchController TS/Rust interfaces, MCP client JSON-RPC 2.0 over stdio, AudioBuffer format, Settings schema (Ambient/Voice/Search/Welcome), Audio playback contract, Settings persistence/migration, Error handling, Testing contracts, Security boundaries. All interfaces versioned and documented.
+
 ## CI/CD Security Verification Commands
 
 ```sh

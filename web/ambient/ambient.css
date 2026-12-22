@@ -1,0 +1,198 @@
+/**
+ * Ambient Animation Styles
+ * Design token driven, reduced-motion compliant
+ */
+
+/* Host container for ambient animation */
+.ambient-host {
+    position: relative;
+    overflow: hidden;
+    /* Creates padding rim for composer-host like spectrum */
+}
+
+/* Canvas element */
+#ambient-canvas {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    z-index: 0;
+    /* Smooth theme transitions */
+    transition: background-color var(--t-theme) var(--ease),
+                opacity var(--t-theme) var(--ease);
+}
+
+/* Reduced motion: static fallback */
+@media (prefers-reduced-motion: reduce) {
+    #ambient-canvas {
+        /* Show static gradient instead of animation */
+        animation: none !important;
+        transition: none !important;
+    }
+    
+    .ambient-host::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: 0;
+        /* Static gradient matching current ambient state */
+        background: var(--ambient-static-gradient, 
+            linear-gradient(135deg, 
+                var(--spec-violet), 
+                var(--spec-blue)
+            )
+        );
+        opacity: 0.15;
+    }
+}
+
+/* Chat area host for ambient integration */
+.chat-area.ambient-host {
+    /* Ensure chat content sits above ambient */
+}
+.chat-area.ambient-host > * {
+    position: relative;
+    z-index: 1;
+}
+
+/* Composer host - already has spectrum rim */
+/* Ambient does NOT go behind composer - only chat area */
+
+/* State-specific static gradients for reduced motion */
+.ambient-host[data-ambient-state="idle"]::before {
+    --ambient-static-gradient: linear-gradient(135deg, 
+        var(--spec-violet), 
+        var(--spec-blue)
+    );
+}
+
+.ambient-host[data-ambient-state="receiving"]::before {
+    --ambient-static-gradient: radial-gradient(circle at center, 
+        var(--spec-coral) 0%, 
+        transparent 70%
+    );
+}
+
+.ambient-host[data-ambient-state="thinking"]::before {
+    --ambient-static-gradient: conic-gradient(from 180deg, 
+        var(--spec-blue), 
+        var(--spec-violet), 
+        var(--spec-jade), 
+        var(--spec-blue)
+    );
+}
+
+.ambient-host[data-ambient-state="searching"]::before {
+    --ambient-static-gradient: radial-gradient(ellipse at center, 
+        var(--spec-yellow) 0%, 
+        var(--spec-jade) 50%, 
+        transparent 100%
+    );
+}
+
+.ambient-host[data-ambient-state="generating"]::before {
+    --ambient-static-gradient: conic-gradient(from 0deg, 
+        var(--spec-coral), 
+        var(--spec-yellow), 
+        var(--spec-jade), 
+        var(--spec-blue), 
+        var(--spec-violet), 
+        var(--spec-coral)
+    );
+}
+
+.ambient-host[data-ambient-state="speaking"]::before {
+    --ambient-static-gradient: radial-gradient(circle at center, 
+        var(--spec-coral) 0%, 
+        var(--spec-yellow) 50%, 
+        transparent 100%
+    );
+}
+
+.ambient-host[data-ambient-state="completed"]::before {
+    --ambient-static-gradient: linear-gradient(135deg, 
+        var(--spec-violet), 
+        var(--spec-blue)
+    );
+}
+
+.ambient-host[data-ambient-state="error"]::before {
+    --ambient-static-gradient: radial-gradient(circle at center, 
+        var(--error) 0%, 
+        transparent 70%
+    );
+}
+
+/* Subtle overlay for when ambient is active */
+.ambient-active .chat-view {
+    /* Ensure text remains readable */
+}
+
+/* Intensity variations */
+.ambient-host.intensity-subtle #ambient-canvas {
+    opacity: 0.5;
+}
+
+.ambient-host.intensity-expressive #ambient-canvas {
+    opacity: 1.2;
+}
+
+/* Focus visible for accessibility */
+.ambient-host:focus-within #ambient-canvas {
+    /* No outline on canvas itself */
+}
+
+/* Smooth theme transitions for ambient */
+#ambient-canvas,
+.ambient-host::before {
+    transition: background-color var(--t-theme) var(--ease),
+                opacity var(--t-theme) var(--ease);
+}
+
+/* Composer rim integration note:
+   The spectrum animation attaches to .composer-host with a padding rim.
+   The ambient animation attaches to the chat-area (chat scroll area).
+   They are separate and complementary - never overlapping in a way
+   that compromises readability.
+*/
+
+/* Welcome/Unlock screen ambient */
+.welcome-screen.ambient-host #ambient-canvas,
+.unlock-screen.ambient-host #ambient-canvas {
+    z-index: 1; /* Behind content but above background */
+}
+
+/* Gate screen ambient */
+#gate.ambient-host #ambient-canvas {
+    z-index: 1;
+}
+
+/* Ensure chat scroller has proper stacking */
+#chatScroller.ambient-host {
+    position: relative;
+    z-index: 1;
+}
+#chatScroller.ambient-host #ambient-canvas {
+    z-index: 0;
+}
+#chatScroller.ambient-host > *:not(#ambient-canvas) {
+    position: relative;
+    z-index: 1;
+}
+
+/* Performance hint for GPU acceleration */
+#ambient-canvas {
+    will-change: transform, opacity;
+    transform: translateZ(0); /* Promote to own layer */
+}
+
+/* Print styles */
+@media print {
+    #ambient-canvas {
+        display: none !important;
+    }
+    .ambient-host::before {
+        display: none !important;
+    }
+}

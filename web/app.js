@@ -118,6 +118,22 @@
     }
     if (!spectrum.composer) return;
     spectrum.composer.setState(state);
+    
+    // Dispatch ambient state event
+    const ambientStateMap = {
+      thinking: 'thinking',
+      generating: 'generating',
+      completed: 'completed',
+      error: 'error',
+      idle: 'idle'
+    };
+    const ambientState = ambientStateMap[state];
+    if (ambientState) {
+      window.dispatchEvent(new CustomEvent('app:state', { 
+        detail: { state: ambientState } 
+      }));
+    }
+    
     if (state === "completed" || state === "error") {
       composerSpectrumTimer = setTimeout(() => {
         composerSpectrumTimer = null;
@@ -690,6 +706,30 @@
     setTimeout(() => $("input").focus(), 120);
     // Non-blocking update check after the app is fully visible.
     if (hasTauri) checkForUpdate();
+    
+    // Initialize ambient animation after app is fully visible
+    if (hasTauri) initAmbient();
+  }
+
+  // Initialize ambient animation module
+  async function initAmbient() {
+    if (!window.attachAmbient) return;
+    try {
+      const chatScroller = $("chatScroller");
+      if (!chatScroller) return;
+      
+      app.ambient = window.attachAmbient(chatScroller, {
+        intensity: 'normal'
+      });
+      
+      // Initialize audio analyzer for voice playback
+      await app.ambient.initAudio();
+      
+      // Set initial state
+      app.ambient.setState('idle');
+    } catch (error) {
+      console.warn('Failed to initialize ambient animation:', error);
+    }
   }
 
   function showEmpty() {
@@ -1089,6 +1129,12 @@
     if (!content || app.busy) return;
 
     app.busy = true;
+    
+    // Dispatch receiving state for ambient animation
+    window.dispatchEvent(new CustomEvent('app:state', { 
+      detail: { state: 'receiving' } 
+    }));
+    
     try {
       if (!app.current) {
         const conversation = await invoke("new_conversation");
