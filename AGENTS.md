@@ -265,15 +265,33 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
 
 ## Stage 10 — Web Search (manual native check)
 
-20. **Stage 10 — Web search (Rust-native):** Lightweight search backend integrated via Tauri command:
+20. **Stage 10 — Web search (complete):** Full search integration with frontend:
    - `search_web_cmd(query: String) -> SearchResponse` — no MCP server, no headless browser
    - Multi-engine fallback: DuckDuckGo (HTML, no JS) → Bing → Google
    - Rate limited: 2s minimum between requests, 15s timeout per engine
    - Returns structured `SearchResponse` with `query`, `results[]` (title, url, snippet, source), `engine_used`, `timestamp`
    - Tauri command registered in `invoke_handler`
-   - Rust unit tests pass (`cargo test`: 86 pass, 6 ignored)
-   - Frontend integration pending: search button, results panel, citations, ambient `searching` state
-   - Settings toggle pending in General settings
-   - Security: all content treated as untrusted, escaped before render
+   - Rust unit tests pass (`cargo test`: 89 pass, 6 ignored)
+   - **Frontend complete:** Search button in composer, results panel with source badges, clickable URLs
+   - **Citations:** Results injected as system message, inline `[¹]` citations in replies, source attribution line
+   - **Settings:** Web Search toggle in General settings (Screen I)
+   - **Ambient:** Dispatches `app:state` with `searching` → `completed` states
+   - **Mock:** Browser preview works with mock SearchResponse
+   - **Security:** All content treated as untrusted, escaped before render
+
+## Stage 11 — Voice Synthesis (manual native check)
+
+21. **Stage 11 — Phonon 31M Voice (complete):** Local TTS fully integrated:
+   - Rust engine: `src-tauri/src/voice.rs` using `ptts` crate (candle/xn, Apache-2.0)
+   - Model: `gradium/phonon-31m-en` q8 GGUF (~64.5 MB), downloaded on first use
+   - VoiceId: BuiltIn (default-voice.safetensors) + JerryV2 (bundled 252 KB .safetensors)
+   - Tauri commands: `get_voice_assets_status`, `synthesize_voice`, `download_voice_assets`, `cancel_voice_download`
+   - **Frontend playback:** `AudioContext` + `AudioBufferSourceNode`, play/pause/stop/seek, progress, volume
+   - **Message controls:** Speaker icon on assistant messages (hover-revealed), progress ring, stop button
+   - **Auto-play:** Toggle in General settings, speaks on reply completion
+   - **Voice settings:** Enable, Auto-play, Default voice (BuiltIn/JerryV2), Volume slider
+   - **Ambient integration:** RMS envelope → `ambient:audio` events (~30fps), `speaking` state with coral particles, `app:state` transitions `speaking` → `completed` → `idle`
+   - **Mock:** Browser preview works with silent audio buffer
+   - **Tests:** 3 new Rust unit tests, Playwright 8/8 suites PASS
 
 ```
