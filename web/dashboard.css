@@ -52,10 +52,13 @@
   border-radius: var(--r-sm, 8px) var(--r-sm, 8px) 0 0;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  transition: color var(--t-hover, 140ms), background var(--t-hover, 140ms);
+  transition: color var(--t-hover) var(--ease),
+              background var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.dash-tab:hover { color: var(--ink); background: var(--hover); }
-.dash-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.dash-tab:hover { color: var(--ink); background: var(--hover); transform: scale(var(--scale-hover)); }
+.dash-tab:active { transform: scale(var(--scale-press)); }
+.dash-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; transform: none; }
 .dash-tab[aria-selected="true"] {
   color: var(--accent); border-bottom-color: var(--accent);
 }
@@ -170,9 +173,11 @@
   flex: 1; min-width: 6px; max-width: 26px;
   background: var(--accent); border-radius: 3px 3px 0 0;
   opacity: 0.85;
-  transition: opacity var(--t-hover, 140ms);
+  transition: opacity var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.dash-graph-bar:hover { opacity: 1; }
+.dash-graph-bar:hover { opacity: 1; transform: scaleY(1.05); transform-origin: bottom; }
+.dash-graph-bar:active { transform: scaleY(0.98) scaleX(var(--scale-press)); transform-origin: bottom; }
 .dash-graph-bar[data-ok="false"] { background: var(--error); }
 .dash-graph-legend { display: flex; justify-content: space-between; gap: var(--sp-3, 12px); }
 .dash-graph-caption { font-size: var(--fs-meta, 12px); color: var(--muted); }

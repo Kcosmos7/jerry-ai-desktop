@@ -118,13 +118,14 @@ body.stats-on #main { margin-right: var(--stats-w); }
   min-height: var(--h-btn-compact);
   border-radius: var(--r-btn); font-size: var(--fs-ui); font-weight: 500;
   color: var(--ink);
-  transition: background var(--t-hover), transform var(--t-press) var(--ease);
+  transition: background var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
 }
 .btn-new svg { stroke: currentColor; fill: none; stroke-width: 1.7; }
-.btn-new:hover { background: var(--hover); }
-.btn-new:active {
-  transform: scale(.985);
-}
+.btn-new:hover { background: var(--hover); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.btn-new:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+.btn-new:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 .btn-new.big {
   font-size: 16px;
   padding: 14px 20px;
@@ -163,11 +164,15 @@ body.stats-on #main { margin-right: var(--stats-w); }
   display: grid; place-items: center;
   color: var(--faint); background: transparent;
   opacity: 0;
-  transition: opacity var(--t-hover), background var(--t-hover), color var(--t-hover);
+  transition: opacity var(--t-hover), background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
 .conv-item:hover .conv-del,
 .conv-del:focus-visible { opacity: 1; }
-.conv-del:hover { background: var(--hover); color: var(--ink); }
+.conv-del:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); }
+.conv-del:active { transform: translateY(-50%) scale(var(--scale-press)); }
+.conv-del:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (hover: none) { .conv-del { opacity: 1; } }
 
 /* inline confirmation strip — replaces the row's subtitle area */
@@ -180,12 +185,17 @@ body.stats-on #main { margin-right: var(--stats-w); }
 .confirm-btn {
   padding: 2px 8px; border-radius: 7px;
   font-size: 11.5px; font-weight: 600;
-  transition: background var(--t-hover), color var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
 .confirm-del { color: var(--accent); }
-.confirm-del:hover { background: var(--accent-soft); }
+.confirm-del:hover { background: var(--accent-soft); transform: scale(var(--scale-hover)); }
+.confirm-del:active { transform: scale(var(--scale-press)); }
 .confirm-cancel { color: var(--muted); }
-.confirm-cancel:hover { background: var(--hover); color: var(--ink); }
+.confirm-cancel:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); }
+.confirm-cancel:active { transform: scale(var(--scale-press)); }
+.confirm-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 .side-foot {
   padding-top: 8px; border-top: 1px solid var(--line);
@@ -223,13 +233,18 @@ body.stats-on #main { margin-right: var(--stats-w); }
 .icon-btn {
   width: 30px; height: 30px; border-radius: var(--r-sm);
   display: grid; place-items: center; color: var(--muted);
-  transition: background var(--t-hover), color var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
 }
 .icon-btn svg path, .icon-btn svg circle, .icon-btn svg line,
 .icon-btn svg polyline, .icon-btn svg rect {
   stroke: currentColor; fill: none; stroke-width: 1.5;
 }
-.icon-btn:hover { background: var(--hover); color: var(--ink); }
+.icon-btn:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.icon-btn:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+.icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 /* ============ Stats sidebar (right) ============ */
 
@@ -435,9 +450,13 @@ body:not(.stats-on) #stats {
   width: 28px; height: 28px; border-radius: var(--r-sm);
   display: grid; place-items: center;
   color: var(--muted); background: transparent;
-  transition: background var(--t-hover), color var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.act-btn:hover { background: var(--hover); color: var(--ink); }
+.act-btn:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); }
+.act-btn:active { transform: scale(var(--scale-press)); }
+.act-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 /* ---- collapsible reasoning (only when the message carries it) ---- */
 
@@ -452,7 +471,7 @@ body:not(.stats-on) #stats {
   padding: 7px 12px;
   font-size: var(--fs-label); font-weight: 600; color: var(--muted);
   display: flex; align-items: center; gap: 7px;
-  transition: color var(--t-hover);
+  transition: color var(--t-hover) var(--ease);
 }
 .thinking summary::-webkit-details-marker { display: none; }
 .thinking summary::before {
@@ -464,6 +483,7 @@ body:not(.stats-on) #stats {
 }
 .thinking[open] summary::before { transform: rotate(90deg); }
 .thinking summary:hover { color: var(--ink); }
+.thinking summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-sm); }
 .thinking-body {
   padding: 0 12px 10px 27px;
   font-size: var(--fs-ui); line-height: 1.6; color: var(--muted);
@@ -512,10 +532,12 @@ body:not(.stats-on) #stats {
   display: grid; place-items: center;
   background: var(--ink); color: var(--paper);
   opacity: .28; transform: scale(.92);
-  transition: opacity .2s, transform .2s var(--spring), background .2s;
+  transition: opacity .2s var(--ease), transform .2s var(--ease-spring), background var(--t-hover) var(--ease);
 }
 #sendBtn.ready { opacity: 1; transform: none; }
-#sendBtn:hover { filter: brightness(1.06); }
+#sendBtn:hover { filter: brightness(1.06); transform: scale(var(--scale-hover)); }
+#sendBtn:active { transform: scale(var(--scale-press)); }
+#sendBtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 #sendBtn[hidden] { display: none; }
 
 /* Stop takes the send button's place while a reply generates — same
@@ -525,13 +547,15 @@ body:not(.stats-on) #stats {
   display: grid; place-items: center;
   background: var(--ink); color: var(--paper);
   opacity: 1; transform: none;
-  transition: background var(--t-hover), transform .2s var(--spring);
+  transition: background var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
 #stopBtn[hidden] { display: none; }
-#stopBtn:hover { background: var(--error); }
-#stopBtn:active { transform: scale(.94); }
-#stopBtn:disabled { opacity: .5; cursor: default; }
+#stopBtn:hover { background: var(--error); transform: scale(var(--scale-hover)); }
+#stopBtn:active { transform: scale(var(--scale-press)); }
+#stopBtn:disabled { opacity: .5; cursor: default; transform: none; }
 #stopBtn:disabled:hover { background: var(--ink); }
+#stopBtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 /* meta row + model chip */
 .meta-row { display: flex; align-items: center; gap: 10px; padding-top: 9px; }
@@ -543,19 +567,61 @@ body:not(.stats-on) #stats {
   border-radius: 99px; font-size: 12.5px; font-weight: 500;
   background: var(--surface); box-shadow: var(--shadow-card);
   border: 1px solid transparent;
-  transition: border-color var(--t-hover), transform var(--t-press);
+  transition: border-color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
 }
-#modelChip:hover { border-color: var(--line); }
+#modelChip:hover { border-color: var(--line); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+#modelChip:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
 #modelChip[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+#modelChip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 .chip-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot-gemma); transition: background var(--t-theme); }
-#modelChip svg { color: var(--muted); stroke-width: 0; overflow: visible; transform: translateY(1px) rotate(0deg); transition: transform var(--t-menu) var(--ease-out); }
+#modelChip svg { color: var(--muted); stroke-width: 0; overflow: visible; transform: translateY(1px) rotate(0deg); transition: transform var(--t-menu) var(--ease); }
 #modelChip svg path { fill: none; stroke: currentColor; stroke-width: 1.4; }
 #modelChip[aria-expanded="true"] svg { transform: translateY(1px) rotate(180deg); }
 
 .hint { font-size: 11.5px; color: var(--faint); margin-left: auto; padding-right: 2px; }
 
-.icon-btn-sm { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--surface); box-shadow: var(--shadow-card); color: var(--ink); transition: transform .12s, opacity .3s; }
+.icon-btn-sm { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--surface); box-shadow: var(--shadow-card); color: var(--ink); transition: transform var(--t-press) var(--ease-spring), opacity var(--t-hover) var(--ease), box-shadow var(--t-hover) var(--ease); }
+.icon-btn-sm:hover { transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.icon-btn-sm:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+.icon-btn-sm:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
+
+/* ---- voice recording/playback button states (Task 9.8, future-proofing) ---- */
+.voice-btn {
+  width: 44px; height: 44px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--surface); box-shadow: var(--shadow-card);
+  color: var(--ink); border: 2px solid transparent;
+  transition: transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease),
+              border-color var(--t-hover) var(--ease),
+              background var(--t-hover) var(--ease);
+}
+.voice-btn:hover { transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.voice-btn:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+.voice-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
+
+/* Recording: pulsing accent ring */
+.voice-btn.recording {
+  border-color: var(--voice-ring);
+  animation: voice-pulse var(--voice-ring-pulse) ease-in-out infinite;
+}
+@keyframes voice-pulse {
+  0%, 100% { box-shadow: var(--shadow-card), 0 0 0 0 color-mix(in srgb, var(--voice-ring) 40%, transparent); }
+  50% { box-shadow: var(--shadow-pop), 0 0 0 8px color-mix(in srgb, var(--voice-ring) 0%, transparent); }
+}
+
+/* Playing: rotating waveform/progress */
+.voice-btn.playing { animation: voice-rotate 1.2s linear infinite; }
+@keyframes voice-rotate { to { transform: rotate(360deg); } }
+
+/* Paused: hold state (no animation) */
+.voice-btn.paused { animation: none; }
+
+/* Stop: spring back to idle */
+.voice-btn.stopping { animation: none; transform: scale(var(--scale-press)); }
 
 /* ============ Model picker popover ============ */
 
@@ -588,17 +654,24 @@ body:not(.stats-on) #stats {
   width: 100%; text-align: left;
   padding: 8px 10px; border-radius: var(--r-sm);
   font-size: var(--fs-ui); color: var(--ink);
-  transition: background var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-#msgMenu button:hover { background: var(--hover); }
+#msgMenu button:hover { background: var(--hover); transform: scale(var(--scale-hover)); }
+#msgMenu button:active { transform: scale(var(--scale-press)); }
+#msgMenu button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; transform: none; }
 @keyframes pop { from { opacity: 0; transform: scale(.94) translateY(5px); } to { opacity: 1; transform: none; } }
 @keyframes pop-out { to { opacity: 0; transform: scale(.96) translateY(4px); } }
 
 #popover button[role="menuitemradio"] {
   width: 100%; display: grid; gap: 2px; text-align: left;
   padding: 8px 10px; border-radius: 9px; cursor: pointer;
+  transition: background var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-#popover button:hover { background: var(--hover); }
+#popover button:hover { background: var(--hover); transform: scale(var(--scale-hover)); }
+#popover button:active { transform: scale(var(--scale-press)); }
+#popover button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; transform: none; }
 
 .p-dot { width: 7px; height: 7px; border-radius: 50%; justify-self: start; margin-top: 5px; }
 .p-dot.g { background: var(--dot-gemma); } .p-dot.r { background: var(--dot-ministral); } .p-dot.u { background: var(--dot-lunaris); } .p-dot.t { background: var(--dot-lfm3); }
@@ -657,13 +730,20 @@ body:not(.stats-on) #stats {
 }
 #dlActions[hidden] { display: none; }
 #dlActions .download-link { margin-top: 2px; }
+#dlActions button {
+  transition: transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
+}
+#dlActions button:hover { transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+#dlActions button:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+#dlActions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 .dl-bar {
   height: 8px; border-radius: 99px; overflow: hidden;
   background: var(--active); margin-bottom: 12px;
 }
 .dl-bar-fill {
   height: 100%; width: 0%; border-radius: 99px;
-  background: var(--accent); transition: width .2s ease-out;
+  background: var(--accent); transition: width var(--t-hover) var(--ease-out);
 }
 .dl-status { font-size: var(--fs-ui); color: var(--muted); margin-bottom: 14px; }
 .dl-x {
@@ -671,8 +751,13 @@ body:not(.stats-on) #stats {
   background: none; border: none; color: var(--faint);
   font-size: 20px; line-height: 1; cursor: pointer;
   padding: 4px 6px; border-radius: 8px;
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.dl-x:hover { background: var(--hover); color: var(--ink); }
+.dl-x:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); }
+.dl-x:active { transform: scale(var(--scale-press)); }
+.dl-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 .dl-x[hidden] { display: none; }
 
 /* ---- advanced settings ---- */
@@ -702,13 +787,18 @@ body:not(.stats-on) #stats {
 .seg button {
   flex: 1; padding: 8px 4px; border-radius: 8px;
   font-size: 13px; font-weight: 600; color: var(--muted);
-  transition: background var(--t-hover), color var(--t-hover), box-shadow var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              box-shadow var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.seg button:hover { color: var(--ink); }
+.seg button:hover { color: var(--ink); transform: scale(var(--scale-hover)); }
+.seg button:active { transform: scale(var(--scale-press)); }
 .seg button[aria-checked="true"] {
   background: var(--surface); color: var(--ink);
   box-shadow: var(--shadow-card);
 }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 .adv-slider-row { display: flex; align-items: center; gap: 12px; }
 #advCtx { flex: 1; accent-color: var(--accent); }
 #advCtxOut {
@@ -753,7 +843,10 @@ body:not(.stats-on) #stats {
 }
 .gen-check input {
   width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+  transition: transform var(--t-press) var(--ease-spring);
 }
+.gen-check input:active { transform: scale(var(--scale-press)); }
+.gen-check input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .gen-card .btn-primary { width: 100%; margin-top: 4px; }
 .gen-card #genError { text-align: center; }
 
@@ -785,11 +878,15 @@ body:not(.stats-on) #stats {
   height: var(--h-input); padding: 0 16px; border-radius: var(--r-btn);
   border: 1px solid var(--line); background: var(--surface);
   font: inherit; color: var(--ink);
-  outline: none; transition: border-color var(--t-hover), box-shadow var(--t-hover);
+  outline: none; transition: border-color var(--t-hover) var(--ease),
+              box-shadow var(--t-hover) var(--ease);
 }
 .gate-input:focus {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.gate-input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .gate-input::placeholder { color: var(--faint); }
 
@@ -798,12 +895,15 @@ body:not(.stats-on) #stats {
   min-height: var(--h-btn); padding: 0 20px; border-radius: var(--r-btn);
   background: var(--ink); color: var(--paper);
   font-weight: 600; font-size: 14.5px;
-  transition: opacity var(--t-hover), transform var(--t-press) var(--ease),
-              filter var(--t-hover);
+  transition: opacity var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              filter var(--t-hover) var(--ease),
+              box-shadow var(--t-hover) var(--ease);
 }
-.gate-btn:hover { filter: brightness(1.07); }
-.gate-btn:active { transform: scale(.97); }
+.gate-btn:hover { filter: brightness(1.07); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.gate-btn:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
 .gate-btn:disabled { opacity: .55; cursor: default; transform: none; }
+.gate-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 .gate-error {
   margin-top: 14px; padding: 8px 13px;
@@ -866,28 +966,40 @@ body:not(.stats-on) #stats {
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--r-btn); font-size: 14.5px; font-weight: 600;
   background: var(--ink); color: var(--paper);
-  transition: opacity var(--t-hover), transform var(--t-press) var(--ease),
-              filter var(--t-hover);
+  transition: opacity var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              filter var(--t-hover) var(--ease),
+              box-shadow var(--t-hover) var(--ease);
 }
-.btn-primary:hover { filter: brightness(1.07); }
-.btn-primary:active { transform: scale(.98); }
+.btn-primary:hover { filter: brightness(1.07); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.btn-primary:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
 .btn-primary:disabled { opacity: .4; cursor: default; transform: none; }
+.btn-primary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 
 .btn-ghost {
   min-height: var(--h-btn); padding: 0 16px;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--r-btn);
   font-size: var(--fs-ui); font-weight: 500; color: var(--muted);
-  transition: background var(--t-hover), color var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
 }
-.btn-ghost:hover { background: var(--hover); color: var(--ink); }
+.btn-ghost:hover { background: var(--hover); color: var(--ink); transform: scale(var(--scale-hover)); box-shadow: var(--shadow-pop); }
+.btn-ghost:active { transform: scale(var(--scale-press)); box-shadow: var(--shadow-press); }
+.btn-ghost:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; transform: none; }
 .btn-ghost[hidden] { display: none; }
 
 .download-link {
   display: inline-block; margin-top: 13px;
   font-size: 12.5px; color: var(--accent); text-decoration: none;
+  transition: color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring);
 }
-.download-link:hover { text-decoration: underline; }
+.download-link:hover { text-decoration: underline; color: var(--accent-hover); transform: scale(var(--scale-hover)); }
+.download-link:active { transform: scale(var(--scale-press)); }
+.download-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .download-link[hidden] { display: none; }
 
 .wizard-actions { display: flex; gap: 10px; margin-top: 20px; }
@@ -904,8 +1016,29 @@ body:not(.stats-on) #stats {
   font-size: 13px; line-height: 1.45; text-align: center;
   box-shadow: var(--shadow-pop);
   animation: rise .25s var(--ease-out) both;
+  display: flex; align-items: center; justify-content: center; gap: 8px;
 }
 .toast[hidden] { display: none; }
+
+/* Copy-success toast variant (Task 9.6) */
+.toast.copy-success {
+  background: var(--success); color: var(--paper);
+  animation: rise .25s var(--ease-out) both, copy-flash .6s var(--ease-spring) both;
+}
+@keyframes copy-flash {
+  0% { background: var(--success); }
+  50% { background: var(--accent); }
+  100% { background: var(--success); }
+}
+.toast.copy-success::before {
+  content: ""; width: 16px; height: 16px; flex-shrink: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'%3E%3C/polyline%3E%3C/svg%3E") center/contain no-repeat;
+  animation: check-draw .3s var(--ease-spring) both;
+}
+@keyframes check-draw {
+  from { stroke-dashoffset: 100; stroke-dasharray: 100; opacity: 0; }
+  to { stroke-dashoffset: 0; opacity: 1; }
+}
 
 /* Visually hidden but still announced — used by #srStatus. A live region
    has to exist in the DOM from the start to catch its first update, so
@@ -956,17 +1089,29 @@ body:not(.stats-on) #stats {
   font-size: 12px; font-weight: 600;
   color: var(--ink);
   background: var(--active);
-  transition: background var(--t-hover), color var(--t-hover);
+  transition: background var(--t-hover) var(--ease),
+              color var(--t-hover) var(--ease),
+              transform var(--t-press) var(--ease-spring),
+              box-shadow var(--t-hover) var(--ease);
 }
 
 .update-banner-btn:hover,
 .update-banner-dismiss:hover {
   background: var(--hover);
+  transform: scale(var(--scale-hover));
+  box-shadow: var(--shadow-pop);
+}
+
+.update-banner-btn:active,
+.update-banner-dismiss:active {
+  transform: scale(var(--scale-press));
+  box-shadow: var(--shadow-press);
 }
 
 .update-banner-btn:focus-visible,
 .update-banner-dismiss:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
+  transform: none;
 }
 
 .update-banner-dismiss {
@@ -996,7 +1141,26 @@ body:not(.stats-on) #stats {
 /* ============ Motion preferences & narrow windows ============ */
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+  /* Ensure transforms are neutralized */
+  .btn-new:hover, .conv-del:hover, .confirm-btn:hover, .icon-btn:hover,
+  .act-btn:hover, #sendBtn:hover, #stopBtn:hover, .icon-btn-sm:hover,
+  #modelChip:hover, #msgMenu button:hover, #popover button:hover,
+  .dl-x:hover, #dlActions button:hover, .seg button:hover,
+  .btn-primary:hover, .btn-ghost:hover, .gate-btn:hover,
+  .update-banner-btn:hover, .update-banner-dismiss:hover,
+  .dash-tab:hover, .dash-graph-bar:hover,
+  .voice-btn:hover { transform: none !important; }
+  .voice-btn.recording { animation: none !important; border-color: transparent !important; }
+  .voice-btn.playing { animation: none !important; }
+  .voice-btn.stopping { transform: none !important; }
+  .toast.copy-success { animation: rise .25s var(--ease-out) both !important; }
 }
 
 /* designsystem.md §5: "At narrow widths, sidebars should become overlays
