@@ -108,11 +108,16 @@ Commits: pending (lib.rs + app.js + styles.css)
   - URL: `https://Kcosmos7.github.io/jerry-ai-desktop/version.json`
   - Runs after successful release publish
 
-### 7f — Security Hardening
-- [ ] Least-privilege permissions in all workflows (`contents: read`, `actions: read`, etc.)
-- [ ] No secrets in logs: `set +x` around signing, mask outputs
-- [ ] Pin action versions to full SHA (not `@v1`)
-- [ ] Document key rotation: revoke old, generate new, update secrets, re-sign repo DB
+### 7f — Security Hardening ✅
+- [x] Least-privilege permissions at job level (CI jobs: `contents: read`; release jobs: minimal required)
+- [x] GPG secrets never echoed — imported via `printf '%s' "$GPG_PRIVATE_KEY" | gpg --import`
+- [x] Passphrase via env var, never logged
+- [x] All third-party actions pinned to full commit SHAs with version comments
+- [x] Fork PR protection: signing jobs conditional on `github.repository == 'Kcosmos7/jerry-ai-desktop'`
+- [x] Key management documented in `docs/key-management.md` (generation, rotation, recovery, verification)
+- [x] Repository database signing conditional on GPG key availability
+
+Commits: pending
 
 ### 7g — Documentation
 - [ ] `RELEASE.md`: maintainer guide (tag push, manual dispatch, troubleshooting)

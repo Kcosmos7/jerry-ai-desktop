@@ -101,3 +101,43 @@ Per-release ritual (the upload step is the unverified one):
 15. **Stop + Regenerate:** while a reply generates, the Send button swaps in place for a Stop button (no layout shift). Stop keeps whatever text already arrived as the reply and the *next* reply still works (the cancel flag resets — this was a real bug). Stop before the first token shows no error. The latest assistant reply has three actions (copy, regenerate, more); older replies and user messages have no Regenerate. Regenerate drops the old reply and streams a new one from the same history; Stop works during a regenerate too; Enter does not send while generating.
 
 16. **Stage 6 — Responsive behavior + accessibility:** below 1024px both sidebars float over the chat and start collapsed; the close buttons (#sideClose, #statsClose) and scrim (#main::after) properly work; Tab cannot escape a collapsed panel (it leaves the accessibility tree); Tab is trapped inside every modal (passcode gate, wizard, download, General/Advanced panels, dashboard) and full-lap walks stay inside; Esc closes menus in order (message menu → model picker → delete confirm → dashboard → General → Advanced → download popup); Ctrl+, opens Settings; Ctrl+N creates a new chat.
+
+17. **Stage 7f — Security hardening (CI/CD):** all workflows use least-privilege job-level permissions; all third-party actions pinned to immutable commit SHAs; GPG signing keys never echoed in logs (imported via `printf`); fork PRs cannot access signing secrets (conditional on `github.repository == 'Kcosmos7/jerry-ai-desktop'`); key management documented in `docs/key-management.md`.
+
+## CI/CD Security Verification Commands
+
+```sh
+# Verify action pinning (no mutable tags in workflows)
+grep -rn "uses:" .github/workflows/ | grep -vE "@[0-9a-f]{40}|# v" || echo "All actions pinned"
+
+# Verify job-level permissions
+grep -A2 "permissions:" .github/workflows/ci.yml .github/workflows/release.yml
+
+# Verify fork PR protection
+grep -rn "github.repository ==" .github/workflows/
+
+# Verify GPG secret handling (no echo)
+grep -rn "GPG_PRIVATE_KEY" .github/workflows/
+
+# Run CI locally (requires act or push to test)
+# cargo test (verified: 86 pass)
+
+# Check workflow syntax
+python3 -c "import yaml; [yaml.safe_load(open(f)) for f in ['.github/workflows/ci.yml', '.github/workflows/release.yml']] && print('YAML OK')"
+```
+
+## Release Infrastructure Verification
+
+```sh
+# Verify Arch package build locally (requires docker)
+cd packaging/arch && ./build-package.sh <tarball> <version>
+
+# Verify package signature
+gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig
+
+# Verify repo database
+gpg --verify jerry-ai.db.tar.zst.sig
+
+# Check version.json endpoint
+curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
+```

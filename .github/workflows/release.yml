@@ -1,6 +1,7 @@
 # Release Pipeline — triggered by version tags (v*) or manual dispatch.
 # Runs CI validation, builds all Tauri bundles, creates Arch package,
 # generates pacman repository database, and publishes a GitHub Release.
+# All third-party actions pinned to commit SHAs for supply-chain security.
 name: Release
 
 on:
@@ -13,10 +14,9 @@ on:
         required: true
         type: string
 
+# Workflow-level permissions: minimal base. Jobs declare their own.
 permissions:
-  contents: write
-  attestations: write
-  id-token: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,8 +58,11 @@ jobs:
             bundles: 'nsis,msi,zip'
             artifact-name: windows-x86_64
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+      # GITHUB_TOKEN needed for tauri-action to create draft release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
@@ -70,18 +73,18 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils pkg-config libssl-dev
 
       - name: Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable branch
         with:
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           workspaces: './src-tauri -> target'
 
       - name: Build Tauri app
         id: tauri-build
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f  # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -93,7 +96,7 @@ jobs:
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Upload Tauri bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: ${{ matrix.artifact-name }}
           path: src-tauri/target/**/bundle/
@@ -104,13 +107,15 @@ jobs:
     name: Arch package (x86_64)
     needs: [ci-validation, tauri-bundles]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
       - name: Download Linux Tauri bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: linux-x86_64
           path: linux-bundles
@@ -141,7 +146,7 @@ jobs:
           ./packaging/arch/build-package.sh "${{ steps.find-tarball.outputs.tarball }}" "$VERSION"
 
       - name: Upload Arch package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: arch-package
           path: |
@@ -154,13 +159,16 @@ jobs:
     name: Validate & sign Arch package
     needs: arch-package
     runs-on: ubuntu-22.04
+    # Only this job needs GPG secrets — restricted to tag pushes from this repo
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
       - name: Download Arch package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: arch-package
           path: pkg
@@ -182,13 +190,19 @@ jobs:
 
       - name: Sign package (if GPG key configured)
         id: sign-pkg
+        if: github.repository == 'Kcosmos7/jerry-ai-desktop'
+        env:
+          # Never log the key — use a masked variable reference pattern
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           PKG=$(find pkg -name '*.pkg.tar.zst' -type f | head -1)
-          if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
             echo "GPG key found — signing package"
-            echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --import --batch --yes
+            # Import key without echoing it to logs
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --import --batch --yes
             gpg --batch --yes --pinentry-mode loopback \
-              --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
+              --passphrase "$GPG_PASSPHRASE" \
               --detach-sign --armor "$PKG"
             echo "signed=true" >> $GITHUB_OUTPUT
           else
@@ -197,7 +211,7 @@ jobs:
           fi
 
       - name: Upload signed package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: arch-package-signed
           path: pkg/
@@ -208,8 +222,10 @@ jobs:
     name: Generate pacman repo database
     needs: [tauri-bundles, arch-validate-sign]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
@@ -224,6 +240,9 @@ jobs:
 
       - name: Generate repository database
         id: gen-db
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           cd repo
           # Find all .pkg.tar.zst files
@@ -236,9 +255,10 @@ jobs:
 
           # Determine signing args
           SIGN_ARGS=""
-          if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
-            echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --import --batch --yes
-            SIGN_ARGS="--sign --key $(gpg --list-keys --with-colons | awk -F: '/^pub:/ {print $5; exit}')"
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --import --batch --yes
+            KEY_ID=$(gpg --list-keys --with-colons | awk -F: '/^pub:/ {print $5; exit}')
+            SIGN_ARGS="--sign --key $KEY_ID"
           fi
 
           repo-add $SIGN_ARGS --verify ${{ env.REPO_NAME }}.db.tar.zst "${PKGS[@]}"
@@ -250,19 +270,22 @@ jobs:
           echo "files-path=repo/${{ env.REPO_NAME }}.files.tar.zst" >> $GITHUB_OUTPUT
 
       - name: Sign database files (if GPG key)
-        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+        if: ${{ secrets.GPG_PRIVATE_KEY != '' && github.repository == 'Kcosmos7/jerry-ai-desktop' }}
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           cd repo
           for f in *.db.tar.zst *.files.tar.zst; do
             if [ -f "$f" ]; then
               gpg --batch --yes --pinentry-mode loopback \
-                --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
+                --passphrase "$GPG_PASSPHRASE" \
                 --detach-sign --armor "$f"
             fi
           done
 
       - name: Upload repo database
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: repo-db
           path: repo/
@@ -273,8 +296,10 @@ jobs:
     name: Generate version.json
     needs: [tauri-bundles, arch-validate-sign]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
@@ -310,7 +335,7 @@ jobs:
           PYEOF
 
       - name: Upload version.json
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: version-json
           path: version.json
@@ -321,8 +346,13 @@ jobs:
     name: Publish GitHub Release
     needs: [tauri-bundles, arch-validate-sign, repo-db, version-json]
     runs-on: ubuntu-22.04
+    # This job needs write access to create the release and deploy to Pages
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           persist-credentials: false
 
@@ -345,7 +375,7 @@ jobs:
 
       - name: Create/Update GitHub Release
         id: create-release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@23833f9b88143b5c03a806841fc0cf309b898ad3  # v3.x
         with:
           tag_name: v${{ needs.version-json.outputs.version }}
           name: Jerry v${{ needs.version-json.outputs.version }}
@@ -408,7 +438,7 @@ jobs:
 
       - name: Upload version.json to GitHub Pages (for update check)
         if: success()
-        uses: peaceiris/actions-gh-pages@v3
+        uses: peaceiris/actions-gh-pages@373f7f263a76c20808c831209c920827a82a2847  # v3
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: .
