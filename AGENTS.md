@@ -229,3 +229,21 @@ gpg --verify jerry-ai.db.tar.zst.sig
 # Check version.json endpoint
 curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
 ```
+
+
+
+## Stage 8 — Ambient Animation (manual native check)
+
+18. **Stage 8 — Ambient animation:** The chat area (`#chatScroller`) shows a fluid, organic particle animation that reacts to real application events:
+   - Idle: slow organic swirling (violet→blue)
+   - Sending message: brief coral pulse (receiving)
+   - Thinking: pronounced layered movement (blue→violet)
+   - Searching: radial yellow/jade pulses
+   - Generating: full spectrum cycle
+   - Speaking: coral particles react to audio amplitude (RMS)
+   - Completed: fade to idle
+   - Error: subtle red flash
+   - prefers-reduced-motion: static gradient fallback, no animation
+   - Reduced motion respected, CPU <2% idle, <10% active
+
+```
