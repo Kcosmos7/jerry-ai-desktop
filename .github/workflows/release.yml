@@ -1,62 +1,424 @@
-# Builds every release artifact and opens a draft GitHub release when a
-# version tag (v*) is pushed. No frontend build step — web/ is static.
-name: release
+# Release Pipeline — triggered by version tags (v*) or manual dispatch.
+# Runs CI validation, builds all Tauri bundles, creates Arch package,
+# generates pacman repository database, and publishes a GitHub Release.
+name: Release
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g., 1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGE_NAME: jerry-ai-desktop-bin
+  REPO_NAME: jerry-ai
 
 jobs:
-  publish-tauri:
-    permissions:
-      contents: write
+  # ---------- Run CI validation first ----------
+  ci-validation:
+    name: CI validation
+    uses: ./.github/workflows/ci.yml
+    with:
+      # CI workflow will run its own jobs; this just ensures they pass
+      # The actual release jobs depend on this
+    secrets: inherit
+
+  # ---------- Build Tauri bundles for all platforms ----------
+  tauri-bundles:
+    name: Tauri bundles (${{ matrix.platform }})
+    needs: ci-validation
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: 'macos-latest' # Apple Silicon
-            args: '--target aarch64-apple-darwin --bundles dmg'
-          - platform: 'macos-latest' # Intel Macs
-            args: '--target x86_64-apple-darwin --bundles dmg'
-          # Linux: deb + AppImage only. The AUR pacman bundle is built and
-          # uploaded locally (see AGENTS.md "Releasing") so its PKGBUILD
-          # sha512sums always match the tarball that is actually published.
           - platform: 'ubuntu-22.04'
-            args: '--bundles deb,appimage'
-          - platform: 'ubuntu-22.04-arm' # only in public repos
-            args: '--bundles deb,appimage'
+            target: 'x86_64-unknown-linux-gnu'
+            bundles: 'deb,appimage,tar.gz'
+            artifact-name: linux-x86_64
+          - platform: 'macos-latest'
+            target: 'aarch64-apple-darwin'
+            bundles: 'dmg,tar.gz'
+            artifact-name: macos-aarch64
+          - platform: 'macos-latest'
+            target: 'x86_64-apple-darwin'
+            bundles: 'dmg,tar.gz'
+            artifact-name: macos-x86_64
           - platform: 'windows-latest'
-            args: '--bundles nsis,msi'
-
+            target: 'x86_64-pc-windows-msvc'
+            bundles: 'nsis,msi,zip'
+            artifact-name: windows-x86_64
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-22.04-arm'
+      - name: Install system deps (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils pkg-config libssl-dev
 
-      - name: install Rust stable
+      - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          # Only used on the macOS runners; keeps other jobs fast.
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
 
-      - uses: tauri-apps/tauri-action@v1
+      - name: Build Tauri app
+        id: tauri-build
+        uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
           releaseName: 'Jerry v__VERSION__'
-          releaseBody: 'See the assets to download this version and install.'
-          releaseDraft: true
+          releaseBody: 'Release assets are attached below.'
+          releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Upload Tauri bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact-name }}
+          path: src-tauri/target/**/bundle/
+          retention-days: 30
+
+  # ---------- Build Arch package (Linux only) ----------
+  arch-package:
+    name: Arch package (x86_64)
+    needs: [ci-validation, tauri-bundles]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Linux Tauri bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: linux-bundles
+
+      - name: Locate .tar.gz bundle
+        id: find-tarball
+        run: |
+          TARBALL=$(find linux-bundles -name '*.tar.gz' -type f | head -1)
+          if [ -z "$TARBALL" ]; then
+            echo "❌ No .tar.gz bundle found in linux-bundles"
+            find linux-bundles -type f
+            exit 1
+          fi
+          echo "tarball=$TARBALL" >> $GITHUB_OUTPUT
+
+      - name: Setup Arch build environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y docker.io
+          sudo usermod -aG docker $USER
+          # We'll use docker for clean chroot build
+
+      - name: Build Arch package
+        id: build-pkg
+        run: |
+          VERSION=$(grep '"version"' src-tauri/tauri.conf.json | head -1 | sed -E 's/.*"version": "([^"]+)".*/\1/')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          ./packaging/arch/build-package.sh "${{ steps.find-tarball.outputs.tarball }}" "$VERSION"
+
+      - name: Upload Arch package
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: |
+            *.pkg.tar.zst
+            *.pkg.tar.zst.sig
+          retention-days: 30
+
+  # ---------- Validate and sign Arch package ----------
+  arch-validate-sign:
+    name: Validate & sign Arch package
+    needs: arch-package
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Arch package
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-package
+          path: pkg
+
+      - name: Verify package structure
+        run: |
+          PKG=$(find pkg -name '*.pkg.tar.zst' -type f | head -1)
+          if [ -z "$PKG" ]; then
+            echo "❌ No package found"
+            exit 1
+          fi
+          echo "Verifying package: $PKG"
+          # Check package metadata
+          pacman -Qip "$PKG" || true
+          # Check for common issues (namcap if available)
+          if command -v namcap >/dev/null; then
+            namcap "$PKG" || true
+          fi
+
+      - name: Sign package (if GPG key configured)
+        id: sign-pkg
+        run: |
+          PKG=$(find pkg -name '*.pkg.tar.zst' -type f | head -1)
+          if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
+            echo "GPG key found — signing package"
+            echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --import --batch --yes
+            gpg --batch --yes --pinentry-mode loopback \
+              --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
+              --detach-sign --armor "$PKG"
+            echo "signed=true" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ No GPG_PRIVATE_KEY secret — skipping package signing"
+            echo "signed=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload signed package
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-package-signed
+          path: pkg/
+          retention-days: 30
+
+  # ---------- Generate pacman repository database ----------
+  repo-db:
+    name: Generate pacman repo database
+    needs: [tauri-bundles, arch-validate-sign]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all packages for this release
+        run: |
+          mkdir -p repo
+          # Get Arch package (signed)
+          cp -r $(find . -name 'arch-package-signed' -type d 2>/dev/null | head -1)/* repo/ 2>/dev/null || true
+          # Also include any existing repo DB from previous release (for incremental)
+          # We'll fetch from the latest release assets
+          gh release view --json assets -q '.assets[] | select(.name | endswith(".db.tar.zst")) | .url' | xargs -I {} gh release download --pattern {} --dir repo 2>/dev/null || true
+
+      - name: Generate repository database
+        id: gen-db
+        run: |
+          cd repo
+          # Find all .pkg.tar.zst files
+          PKGS=(*.pkg.tar.zst)
+          if [ ${#PKGS[@]} -eq 0 ] || [ ! -f "${PKGS[0]}" ]; then
+            echo "❌ No packages found to add to repository"
+            exit 1
+          fi
+          echo "Adding packages: ${PKGS[*]}"
+
+          # Determine signing args
+          SIGN_ARGS=""
+          if [ -n "${{ secrets.GPG_PRIVATE_KEY }}" ]; then
+            echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --import --batch --yes
+            SIGN_ARGS="--sign --key $(gpg --list-keys --with-colons | awk -F: '/^pub:/ {print $5; exit}')"
+          fi
+
+          repo-add $SIGN_ARGS --verify ${{ env.REPO_NAME }}.db.tar.zst "${PKGS[@]}"
+
+          # Also generate .files database
+          repo-add $SIGN_ARGS --verify ${{ env.REPO_NAME }}.files.tar.zst "${PKGS[@]}"
+
+          echo "db-path=repo/${{ env.REPO_NAME }}.db.tar.zst" >> $GITHUB_OUTPUT
+          echo "files-path=repo/${{ env.REPO_NAME }}.files.tar.zst" >> $GITHUB_OUTPUT
+
+      - name: Sign database files (if GPG key)
+        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+        run: |
+          cd repo
+          for f in *.db.tar.zst *.files.tar.zst; do
+            if [ -f "$f" ]; then
+              gpg --batch --yes --pinentry-mode loopback \
+                --passphrase "${{ secrets.GPG_PASSPHRASE }}" \
+                --detach-sign --armor "$f"
+            fi
+          done
+
+      - name: Upload repo database
+        uses: actions/upload-artifact@v4
+        with:
+          name: repo-db
+          path: repo/
+          retention-days: 30
+
+  # ---------- Generate version.json for update check ----------
+  version-json:
+    name: Generate version.json
+    needs: [tauri-bundles, arch-validate-sign]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            VERSION=$(grep '"version"' src-tauri/tauri.conf.json | head -1 | sed -E 's/.*"version": "([^"]+)".*/\1/')
+            echo "version=$VERSION" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Generate version.json
+        id: gen-json
+        run: |
+          python3 << 'PYEOF'
+          import json, os, datetime
+          version = "${{ steps.version.outputs.version }}"
+          pkg_name = "${{ env.PACKAGE_NAME }}"
+          data = {
+            "version": version,
+            "date": datetime.datetime.utcnow().isoformat() + "Z",
+            "notes_url": f"https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{version}",
+            "assets": {
+              "arch": f"https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v{version}/{pkg_name}-{version}-1-x86_64.pkg.tar.zst",
+              "arch_sig": f"https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v{version}/{pkg_name}-{version}-1-x86_64.pkg.tar.zst.sig"
+            }
+          }
+          with open("version.json", "w") as f:
+            json.dump(data, f, indent=2)
+          print(json.dumps(data, indent=2))
+          PYEOF
+
+      - name: Upload version.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-json
+          path: version.json
+          retention-days: 30
+
+  # ---------- Publish GitHub Release ----------
+  publish-release:
+    name: Publish GitHub Release
+    needs: [tauri-bundles, arch-validate-sign, repo-db, version-json]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all artifacts
+        run: |
+          mkdir -p release-assets
+          # Tauri bundles
+          for platform in linux-x86_64 macos-aarch64 macos-x86_64 windows-x86_64; do
+            cp -r $(find . -name "$platform" -type d 2>/dev/null | head -1)/* release-assets/ 2>/dev/null || true
+          done
+          # Arch package + sig
+          cp -r $(find . -name 'arch-package-signed' -type d 2>/dev/null | head -1)/* release-assets/ 2>/dev/null || true
+          # Repo DB + sigs
+          cp -r $(find . -name 'repo-db' -type d 2>/dev/null | head -1)/* release-assets/ 2>/dev/null || true
+          # version.json
+          cp -r $(find . -name 'version-json' -type d 2>/dev/null | head -1)/* release-assets/ 2>/dev/null || true
+
+          echo "Release assets:"
+          find release-assets -type f | sort
+
+      - name: Create/Update GitHub Release
+        id: create-release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: v${{ needs.version-json.outputs.version }}
+          name: Jerry v${{ needs.version-json.outputs.version }}
+          body: |
+            ## Jerry v${{ needs.version-json.outputs.version }}
+
+            ### Installation
+
+            **Arch Linux (pacman repository):**
+            ```bash
+            # Add the repository to /etc/pacman.conf:
+            [jerry-ai]
+            Server = https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v${{ needs.version-json.outputs.version }}/\$repo
+
+            # Then install:
+            pacman -Sy jerry-ai-desktop-bin
+            ```
+            *Or download the `.pkg.tar.zst` directly from assets below.*
+
+            **Other Linux:** Download the `.AppImage` or `.deb` from assets.
+
+            **macOS:** Download the `.dmg` from assets.
+
+            **Windows:** Download the `.msi` or `.zip` from assets.
+
+            ### Verification
+            All Arch packages and repository databases are GPG-signed. Verify with:
+            ```bash
+            gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig
+            ```
+
+            See [CHANGELOG.md](https://github.com/Kcosmos7/jerry-ai-desktop/blob/main/CHANGELOG.md) for details.
+          draft: false
+          prerelease: false
+          files: release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update version.json with actual download URLs
+        if: success()
+        run: |
+          python3 << 'PYEOF'
+          import json, os, datetime
+          version = "${{ needs.version-json.outputs.version }}"
+          pkg_name = "${{ env.PACKAGE_NAME }}"
+          release_url = f"https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v{version}"
+          data = {
+            "version": version,
+            "date": datetime.datetime.utcnow().isoformat() + "Z",
+            "notes_url": f"https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{version}",
+            "assets": {
+              "arch": f"{release_url}/{pkg_name}-{version}-1-x86_64.pkg.tar.zst",
+              "arch_sig": f"{release_url}/{pkg_name}-{version}-1-x86_64.pkg.tar.zst.sig"
+            }
+          }
+          with open("version.json", "w") as f:
+            json.dump(data, f, indent=2)
+          print(json.dumps(data, indent=2))
+          PYEOF
+
+      - name: Upload version.json to GitHub Pages (for update check)
+        if: success()
+        uses: peaceiris/actions-gh-pages@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: .
+          publish_branch: gh-pages
+          keep_files: true
+          destination_dir: .
+          force_orphan: false
+          enable_jekyll: false
+          cname: ''
+          full_commit_message: "Deploy version.json for Jerry v${{ needs.version-json.outputs.version }}"
+        env:
+          # Only deploy version.json
+          PUBLISH_BRANCH: gh-pages

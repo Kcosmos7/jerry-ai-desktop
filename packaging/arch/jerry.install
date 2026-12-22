@@ -1,0 +1,43 @@
+# jerry.install — pacman install/upgrade/remove hooks for jerry-ai-desktop-bin
+
+post_install() {
+  # Update icon cache
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+  fi
+
+  # Update desktop database
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+  fi
+
+  # Update MIME database
+  if command -v update-mime-database >/dev/null 2>&1; then
+    update-mime-database -q /usr/share/mime 2>/dev/null || true
+  fi
+
+  echo ":: Jerry AI Desktop installed. Launch from your application menu or run 'jerry'."
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  # Nothing to do before removal
+  :
+}
+
+post_remove() {
+  # Clean up icon cache
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+  fi
+
+  # Clean up desktop database
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications 2>/dev/null || true
+  fi
+
+  echo ":: Jerry AI Desktop removed."
+}
