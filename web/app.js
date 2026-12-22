@@ -365,6 +365,57 @@
     textarea.style.height = Math.min(textarea.scrollHeight, 200) + "px";
   }
 
+  /* ---------------- update check ---------------- */
+
+  // Non-blocking update check. Runs once per session after app enters.
+  // Shows a subtle banner if an update is available.
+  let updateCheckDone = false;
+  async function checkForUpdate() {
+    if (updateCheckDone) return;
+    updateCheckDone = true;
+
+    try {
+      const info = await invoke("check_update");
+      if (!info || !info.update_available) return;
+
+      // Build update banner
+      const banner = document.createElement("div");
+      banner.className = "update-banner";
+      banner.setAttribute("role", "status");
+      banner.setAttribute("aria-live", "polite");
+      banner.innerHTML = `
+        <span class="update-banner-text">
+          Jerry ${info.latest_version} is available
+          ${info.is_arch_package ? " — update via <code>pacman -Syu jerry-ai-desktop-bin</code>" : ""}
+        </span>
+        <button class="update-banner-btn" aria-label="View release notes">
+          Release notes
+        </button>
+        <button class="update-banner-dismiss" aria-label="Dismiss">×</button>
+      `;
+
+      // Wire buttons
+      const notesBtn = banner.querySelector(".update-banner-btn");
+      const dismissBtn = banner.querySelector(".update-banner-dismiss");
+
+      if (info.notes_url) {
+        notesBtn.onclick = () => invoke("open_external_link", info.notes_url);
+      } else {
+        notesBtn.hidden = true;
+      }
+      dismissBtn.onclick = () => banner.remove();
+
+      // Insert at top of main content
+      const main = $("main");
+      if (main) {
+        main.insertBefore(banner, main.firstChild);
+      }
+    } catch (error) {
+      // Update check failed silently — never block the user.
+      console.debug("Update check failed:", error);
+    }
+  }
+
   /* ---------------- gate (create passcode / unlock) ---------------- */
 
   function setGateBusy(busy) {
@@ -637,6 +688,8 @@
     updateModelChip();
     startStatsWatch();
     setTimeout(() => $("input").focus(), 120);
+    // Non-blocking update check after the app is fully visible.
+    if (hasTauri) checkForUpdate();
   }
 
   function showEmpty() {

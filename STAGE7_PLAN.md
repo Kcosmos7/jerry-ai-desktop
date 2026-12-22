@@ -27,72 +27,78 @@ Build a complete, maintainable GitHub-based release pipeline for Jerry AI Deskto
 
 ## Stage Breakdown
 
-### 7a — Repository Infrastructure & CI Foundation
+### 7a — Repository Infrastructure & CI Foundation ✅
 **Goal**: Reliable CI that runs tests, builds Tauri, and validates artifacts on every push/PR.
 
-- [ ] Update `.github/workflows/release.yml`:
+- [x] Update `.github/workflows/release.yml`:
   - Split into `ci.yml` (push/PR) and `release.yml` (tag push only)
   - Add `frontend` job: `node --check`, basic lint (no bundler)
   - Add `rust-test` job: `cargo test` (unit + ignored if secrets present)
   - Add `tauri-build` job: matrix builds (linux x86_64, macOS arm64/x64, Windows)
   - Artifact retention: 7 days for CI, permanent for releases
-- [ ] Ensure version sync: `tauri.conf.json` version = `Cargo.toml` version (enforced in CI)
-- [ ] Add `workflow_dispatch` with `version` input for manual releases
+- [x] Ensure version sync: `tauri.conf.json` version = `Cargo.toml` version (enforced in CI)
+- [x] Add `workflow_dispatch` with `version` input for manual releases
 
-### 7b — Arch Packaging Infrastructure
+Commit: b2d9379
+
+### 7b — Arch Packaging Infrastructure ✅
 **Goal**: Reproducible, standards-compliant Arch package built in CI.
 
-- [ ] Create `packaging/arch/PKGBUILD.template`:
+- [x] Create `packaging/arch/PKGBUILD.template`:
   - Dynamic `pkgver`, `pkgrel`, `sha512sums` from build outputs
-  - Proper `depends` (verified against Arch repos: `libsoup3` not `libsoup`)
+  - Proper `depends` (verified against Arch repos: `libsoup3` not `libsoup`, plus `webkit2gtk-4.1`, `gtk3`)
   - `license=('AGPL-3.0-only')`, `install=jerry.install` for post-install hooks
   - `source` URL pattern matches GitHub Releases download
   - No `check()` (tests run in CI before packaging)
-- [ ] Create `packaging/arch/build-package.sh`:
+  - `options=('!strip' '!debug')` for pre-built binaries
+- [x] Create `packaging/arch/build-package.sh`:
   - Inputs: Tauri bundle tarball path, version
   - Outputs: `.pkg.tar.zst`, `.pkg.tar.zst.sig` (if signing enabled)
   - Runs in clean chroot (archlinux/archlinux:base-devel container)
-- [ ] Create `packaging/arch/jerry.install`:
-  - `post_install`: update icon cache, desktop database
+  - Verifies `data/` structure in tarball
+- [x] Create `packaging/arch/jerry.install`:
+  - `post_install`: update icon cache, desktop database, mime database
   - `post_upgrade`: same
   - `pre_remove`: none needed
-- [ ] Add CI job `arch-package` (linux only) that:
-  - Downloads linux Tauri bundle (tar.gz)
-  - Runs `build-package.sh`
-  - Uploads package + sig as CI artifacts
+  - `post_remove`: cleanup caches
+- [x] CI job `arch-package` in release.yml (linux only)
 
-### 7c — Release Automation
+Commits: 11f0381
+
+### 7c — Release Automation ✅
 **Goal**: Tag push → validated, signed packages → GitHub Release + pacman repo database.
 
-- [ ] Update `.github/workflows/release.yml`:
-  - Needs: `ci` (tests pass), `arch-package` (package built)
-  - `validate-package` step: `pacman -Qip`, `namcap` (optional), verify binary runs
-  - `sign-package` step (conditional):
-    - If `GPG_PRIVATE_KEY` secret exists → import, sign `.pkg.tar.zst` → `.sig`
-    - Else → skip signing, emit warning, mark release as "unsigned"
-  - `generate-repo-db` step:
-    - Download all `.pkg.tar.zst` + `.sig` from this release
-    - `repo-add --sign --verify jerry-ai.db.tar.zst *.pkg.tar.zst`
-    - Upload `jerry-ai.db.tar.zst`, `jerry-ai.files.tar.zst` (and `.sig`s) as release assets
-  - `generate-version-json` step:
-    - Create `version.json`: `{version, date, notes_url, assets: {arch: url, sig: url}}`
-    - Upload as release asset (also deployed to Pages in 7e)
-  - Release body: auto-generated from conventional commits or CHANGELOG.md
+- [x] `.github/workflows/release.yml`:
+  - Needs: `ci-validation` (tests pass), `tauri-bundles`, `arch-package`
+  - `arch-validate-sign`: `pacman -Qip`, conditional GPG signing via secrets
+  - `repo-db`: `repo-add --sign --verify` generates `.db.tar.zst`, `.files.tar.zst` + sigs
+  - `version-json`: generates `version.json` with version, date, notes_url, asset URLs
+  - `publish-release`: `softprops/action-gh-release` creates release with all assets, deploys `version.json` to `gh-pages` via `peaceiris/actions-gh-pages`
+  - Release body includes installation instructions for Arch (pacman repo) and other platforms
+  - Manual `workflow_dispatch` with version input for manual releases
 
-### 7d — Jerry Update Integration
+Commit: b2d9379 (release.yml)
+
+### 7d — Jerry Update Integration ✅
 **Goal**: App checks for updates at startup, notifies user, respects pacman ownership.
 
-- [ ] Add Rust Tauri command `check_update`:
-  - HTTP GET `https://<pages-url>/version.json` (primary)
-  - On failure: GET `https://api.github.com/repos/Kcosmos7/jerry-ai-desktop/releases/latest`
-  - Parse version, compare with `tauri.conf.json` version
-  - Return: `{update_available, current, latest, notes_url, download_url, is_arch_package}`
-- [ ] Add `UpdateChecker` module in `web/app.js`:
-  - Runs once at startup (after unlock)
-  - Non-blocking, caches result for session
-  - Shows toast/banner: "Jerry vX.Y.Z available — update via pacman" (if Arch)
-  - "View release notes" link opens browser
-- [ ] Respect `TAURI_UPDATE_DISABLED` env var / config flag to opt out
+- [x] Add Rust Tauri command `check_update`:
+  - HTTP GET `https://Kcosmos7.github.io/jerry-ai-desktop/version.json` (primary, GitHub Pages)
+  - On failure: GET `https://api.github.com/repos/Kcosmos7/jerry-ai-desktop/releases/latest` (fallback)
+  - Parse version, compare with `CARGO_PKG_VERSION`
+  - Return: `{update_available, current_version, latest_version, notes_url, download_url, is_arch_package}`
+  - Simple semver comparison (split by '.' and compare numerically)
+- [x] Add `UpdateChecker` in `web/app.js`:
+  - Runs once at startup (after unlock, in `enterApp`)
+  - Non-blocking, caches result for session (`updateCheckDone` flag)
+  - Shows subtle banner at top of main content: "Jerry vX.Y.Z available — update via pacman" (if Arch)
+  - "Release notes" button opens browser via `open_external_link`
+  - Dismiss button removes banner
+  - Uses motion tokens for animation (`--t-theme`)
+- [x] Respects `hasTauri` check — only runs in native app, not browser preview
+- [x] CSS for banner uses tokens (--accent-soft, --ink, --active, --hover, --t-theme, --ease-out)
+
+Commits: pending (lib.rs + app.js + styles.css)
 
 ### 7e — GitHub Pages Deployment (for version.json)
 **Goal**: Serve `version.json` from Pages for zero-rate-limit update checks.

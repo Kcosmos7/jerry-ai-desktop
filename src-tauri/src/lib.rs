@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -970,6 +970,155 @@ async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|_| "Jerry couldn't open that link in your browser.".to_string())
 }
 
+/// Response for the update check command.
+#[derive(Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub notes_url: String,
+    pub download_url: Option<String>,
+    pub is_arch_package: bool,
+}
+
+/// Check for updates by querying version.json (GitHub Pages) with fallback
+/// to GitHub Releases API. Returns update info or current version if no update.
+#[tauri::command]
+async fn check_update() -> Result<UpdateInfo, String> {
+    const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+    const PAGES_URL: &str = "https://Kcosmos7.github.io/jerry-ai-desktop/version.json";
+    const API_URL: &str = "https://api.github.com/repos/Kcosmos7/jerry-ai-desktop/releases/latest";
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    // Try GitHub Pages first (no rate limits)
+    let update_info = try_fetch_version(&client, PAGES_URL, CURRENT_VERSION, true).await;
+
+    // Fallback to GitHub Releases API
+    if update_info.is_err() {
+        match try_fetch_version(&client, API_URL, CURRENT_VERSION, false).await {
+            Ok(info) => return Ok(info),
+            Err(_) => {}
+        }
+    }
+
+    // Both failed — return current version, no update
+    Ok(UpdateInfo {
+        update_available: false,
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: CURRENT_VERSION.to_string(),
+        notes_url: format!("https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{CURRENT_VERSION}"),
+        download_url: None,
+        is_arch_package: cfg!(target_os = "linux"),
+    })
+}
+
+async fn try_fetch_version(
+    client: &reqwest::Client,
+    url: &str,
+    current_version: &str,
+    is_pages: bool,
+) -> Result<UpdateInfo, String> {
+    let response = client
+        .get(url)
+        .header("User-Agent", format!("Jerry/{}", current_version))
+        .send()
+        .await
+        .map_err(|e| format!("Request failed: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+
+    #[derive(Deserialize)]
+    struct VersionJson {
+        version: String,
+        date: String,
+        notes_url: String,
+        assets: Assets,
+    }
+
+    #[derive(Deserialize)]
+    struct Assets {
+        arch: Option<String>,
+        arch_sig: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct GitHubRelease {
+        tag_name: String,
+        html_url: String,
+        assets: Vec<GitHubAsset>,
+    }
+
+    #[derive(Deserialize)]
+    struct GitHubAsset {
+        name: String,
+        browser_download_url: String,
+    }
+
+    // Read response body once as text, then parse as needed
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Body read error: {e}"))?;
+
+    let (latest_version, arch_url) = if is_pages {
+        let vj: VersionJson = serde_json::from_str(&body)
+            .map_err(|e| format!("JSON parse error: {e}"))?;
+        (vj.version, vj.assets.arch)
+    } else {
+        let rel: GitHubRelease = serde_json::from_str(&body)
+            .map_err(|e| format!("JSON parse error: {e}"))?;
+        let latest = rel.tag_name.trim_start_matches('v').to_string();
+        let arch_url = rel
+            .assets
+            .iter()
+            .find(|a| a.name.ends_with(".pkg.tar.zst"))
+            .map(|a| a.browser_download_url.clone());
+        (latest, arch_url)
+    };
+
+    // Compare versions (simple semantic version comparison)
+    let update_available = compare_versions(current_version, &latest_version) < 0;
+
+    Ok(UpdateInfo {
+        update_available,
+        current_version: current_version.to_string(),
+        latest_version: latest_version.clone(),
+        notes_url: format!("https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{latest_version}"),
+        download_url: arch_url,
+        is_arch_package: cfg!(target_os = "linux"),
+    })
+}
+
+fn compare_versions(current: &str, latest: &str) -> i8 {
+    // Simple semver comparison: split by '.' and compare each component numerically
+    let current_parts: Vec<u64> = current
+        .split('.')
+        .map(|s| s.parse().unwrap_or(0))
+        .collect();
+    let latest_parts: Vec<u64> = latest
+        .split('.')
+        .map(|s| s.parse().unwrap_or(0))
+        .collect();
+
+    let max_len = current_parts.len().max(latest_parts.len());
+    for i in 0..max_len {
+        let c = current_parts.get(i).copied().unwrap_or(0);
+        let l = latest_parts.get(i).copied().unwrap_or(0);
+        if c < l {
+            return -1;
+        } else if c > l {
+            return 1;
+        }
+    }
+    0
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1022,6 +1171,7 @@ pub fn run() {
             cancel_download,
             debug_info,
             open_external_link,
+            check_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jerry");
