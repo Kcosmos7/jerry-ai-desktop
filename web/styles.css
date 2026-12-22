@@ -37,6 +37,11 @@ button {
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
 
+/* Selected text takes the periwinkle wash instead of the OS default blue —
+   --accent-soft is the token reserved for exactly this, and --ink keeps
+   AA contrast on it in both themes. */
+::selection { background: var(--accent-soft); color: var(--ink); }
+
 /* ============ App shell ============ */
 
 #sidebar {
@@ -158,7 +163,7 @@ body.stats-on #main { margin-right: var(--stats-w); }
   display: grid; place-items: center;
   color: var(--faint); background: transparent;
   opacity: 0;
-  transition: opacity .16s, background .16s, color .16s;
+  transition: opacity var(--t-hover), background var(--t-hover), color var(--t-hover);
 }
 .conv-item:hover .conv-del,
 .conv-del:focus-visible { opacity: 1; }
@@ -175,7 +180,7 @@ body.stats-on #main { margin-right: var(--stats-w); }
 .confirm-btn {
   padding: 2px 8px; border-radius: 7px;
   font-size: 11.5px; font-weight: 600;
-  transition: background .16s, color .16s;
+  transition: background var(--t-hover), color var(--t-hover);
 }
 .confirm-del { color: var(--accent); }
 .confirm-del:hover { background: var(--accent-soft); }
@@ -538,13 +543,13 @@ body:not(.stats-on) #stats {
   border-radius: 99px; font-size: 12.5px; font-weight: 500;
   background: var(--surface); box-shadow: var(--shadow-card);
   border: 1px solid transparent;
-  transition: border-color .2s, transform .12s;
+  transition: border-color var(--t-hover), transform var(--t-press);
 }
 #modelChip:hover { border-color: var(--line); }
 #modelChip[aria-expanded="true"] { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 
-.chip-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot-gemma); transition: background .2s; }
-#modelChip svg { color: var(--muted); stroke-width: 0; overflow: visible; transform: translateY(1px) rotate(0deg); transition: transform .2s var(--ease-out); }
+.chip-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot-gemma); transition: background var(--t-theme); }
+#modelChip svg { color: var(--muted); stroke-width: 0; overflow: visible; transform: translateY(1px) rotate(0deg); transition: transform var(--t-menu) var(--ease-out); }
 #modelChip svg path { fill: none; stroke: currentColor; stroke-width: 1.4; }
 #modelChip[aria-expanded="true"] svg { transform: translateY(1px) rotate(180deg); }
 
@@ -697,7 +702,7 @@ body:not(.stats-on) #stats {
 .seg button {
   flex: 1; padding: 8px 4px; border-radius: 8px;
   font-size: 13px; font-weight: 600; color: var(--muted);
-  transition: background .15s, color .15s, box-shadow .15s;
+  transition: background var(--t-hover), color var(--t-hover), box-shadow var(--t-hover);
 }
 .seg button:hover { color: var(--ink); }
 .seg button[aria-checked="true"] {
