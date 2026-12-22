@@ -674,6 +674,20 @@
     }
   }
 
+  // Cancelling the inline delete confirmation (its Cancel button, or
+  // Escape) re-renders the sidebar and throws the focused button away —
+  // focus would land on <body> and the next Tab would restart from the
+  // top of the page. Put it back on the row that owns the confirmation.
+  function cancelPendingDelete() {
+    const id = app.pendingDelete;
+    app.pendingDelete = null;
+    renderSidebar();
+    if (id) {
+      const del = $("convList").querySelector(`[data-conv="${id}"]`);
+      if (del) del.focus();
+    }
+  }
+
   function renderSidebar() {
     const list = $("convList");
     list.innerHTML = "";
@@ -714,8 +728,7 @@
         cancelBtn.textContent = "Cancel";
         cancelBtn.onclick = (event) => {
           event.stopPropagation();
-          app.pendingDelete = null;
-          renderSidebar();
+          cancelPendingDelete();
         };
 
         confirm.append(text, delBtn, cancelBtn);
@@ -735,6 +748,7 @@
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "conv-del";
+        delBtn.dataset.conv = conversation.id;
         delBtn.setAttribute("aria-label", `Delete ${conversation.title || "New chat"}`);
         delBtn.innerHTML =
           '<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M2.5 4h11M6 4V2.7h4V4M3.8 4l.7 9.3h7l.7-9.3"/></svg>';
@@ -880,10 +894,12 @@
   }
 
   let msgMenuTarget = null; // the .reply the open menu belongs to
+  let msgMenuOpener = null; // the "more" button that opened it
 
   function openMsgMenu(button, reply) {
     const menu = $("msgMenu");
     msgMenuTarget = reply;
+    msgMenuOpener = button;
     menu.hidden = false;
     const rect = button.getBoundingClientRect();
     const menuWidth = 210;
@@ -901,6 +917,7 @@
   function closeMsgMenu() {
     $("msgMenu").hidden = true;
     msgMenuTarget = null;
+    msgMenuOpener = null;
   }
 
   function handleActionClick(event) {
@@ -1461,6 +1478,10 @@
       popover.classList.remove("closing");
       updateModelChip();
       positionPopover();
+      // Menu behaviour: opening lands focus on the first item, and the
+      // Escape handler below hands it back to the chip that opened it.
+      const firstItem = popover.querySelector('button[role="menuitemradio"]');
+      if (firstItem) firstItem.focus();
     }
   }
 
@@ -2277,6 +2298,9 @@
       localStorage.setItem("jerry.model", app.selectedModel);
       updateModelChip();
       closePopover();
+      // Menu activation returns focus to the menu button, so the next
+      // Tab continues from the chip instead of restarting at <body>.
+      $("modelChip").focus();
     });
 
     document.addEventListener("click", (event) => {
@@ -2303,11 +2327,22 @@
       if (document.body.classList.contains("locked")) return;
       if ($("wizard").hidden === false) return;
       if (event.key === "Escape") {
-        // Esc closes the message menu first, then the Advanced
-        // dashboard, then General settings, then the Advanced panel —
-        // but never mid-download.
+        // Esc unwinds from the topmost surface down: floating menus
+        // first (they sit above everything), then the inline delete
+        // confirmation, then the dialogs — and never mid-download.
         if (!$("msgMenu").hidden) {
+          // Escape returns focus to the "more" button that opened it.
+          const opener = msgMenuOpener;
           closeMsgMenu();
+          if (opener && opener.isConnected) opener.focus();
+        } else if (!$("popover").hidden && !$("popover").classList.contains("closing")) {
+          // "closing" excluded: opening a dialog from a popover item
+          // (the download popup) starts the popover's 150ms fade-out
+          // first, and Esc during that window belongs to the dialog.
+          closePopover();
+          $("modelChip").focus();
+        } else if (app.pendingDelete) {
+          cancelPendingDelete();
         } else if (!$("dashOverlay").hidden) {
           closeAdvancedDashboard();
         } else if (!$("genOverlay").hidden) {
@@ -2322,6 +2357,12 @@
       if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
         createConversation();
+      }
+      // Ctrl+, opens Settings (designsystem.md §15). The comma needs its
+      // own check because e.key is "," on this combo, not a letter.
+      if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key === ",") {
+        event.preventDefault();
+        if ($("genOverlay").hidden) openGeneral();
       }
       if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
         event.preventDefault();
