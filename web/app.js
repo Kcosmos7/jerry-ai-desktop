@@ -307,6 +307,19 @@
     busy: false,
     enginePoll: null,
     pendingDelete: null,
+    // Web search state
+    webSearchEnabled: true,
+    searchResults: null,        // last SearchResponse
+    searchQuery: null,          // query that produced searchResults
+    searchPanelOpen: false,
+    // Voice playback state
+    voiceEnabled: false,
+    voiceAutoPlay: false,
+    voiceDefaultVoice: "builtin", // "builtin" or "jerryv2"
+    voiceVolume: 1.0,
+    audioContext: null,
+    voiceCache: new Map(), // key: `${messageId}|${voiceId}` -> AudioBuffer
+    currentVoicePlayback: null, // { source, gainNode, buffer, startTime, duration, onEnd }
   };
 
   /* ---------------- small helpers ---------------- */
@@ -360,6 +373,7 @@
     $("sendBtn").hidden = on;
     $("stopBtn").disabled = false;
     setSendReady();
+    updateSearchButtonVisibility();
   }
 
   async function stopGeneration() {
@@ -379,6 +393,276 @@
     if (!textarea) return;
     textarea.style.height = "auto";
     textarea.style.height = Math.min(textarea.scrollHeight, 200) + "px";
+  }
+
+  /* ---------------- voice playback engine ---------------- */
+
+  // Initialize AudioContext (must be triggered by user interaction)
+  function ensureAudioContext() {
+    if (!app.audioContext) {
+      app.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+    }
+    if (app.audioContext.state === "suspended") {
+      app.audioContext.resume();
+    }
+    return app.audioContext;
+  }
+
+  // Decode audio data and play it
+  async function playVoice(audioBuffer, options = {}) {
+    const { onEnd, onProgress, volume = 1.0 } = options;
+    const ctx = ensureAudioContext();
+
+    // Stop any currently playing voice
+    stopVoice();
+
+    try {
+      // Decode the audio buffer
+      const decoded = await ctx.decodeAudioData(
+        new Float32Array(audioBuffer.samples).buffer.slice(0), // Create ArrayBuffer from samples
+        // Actually, we need to create proper AudioBuffer
+      );
+
+      // Create proper AudioBuffer from samples
+      const buffer = ctx.createBuffer(
+        audioBuffer.channels,
+        audioBuffer.samples.length / audioBuffer.channels,
+        audioBuffer.sample_rate
+      );
+      for (let ch = 0; ch < audioBuffer.channels; ch++) {
+        const channelData = buffer.getChannelData(ch);
+        for (let i = 0; i < channelData.length; i++) {
+          channelData[i] = audioBuffer.samples[i * audioBuffer.channels + ch];
+        }
+      }
+
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = Math.max(0, Math.min(1, volume * app.voiceVolume));
+
+      source.connect(gainNode);
+      gainNode.connect(ctx.destination);
+
+      const startTime = ctx.currentTime;
+      const duration = buffer.duration;
+      source.start(0);
+
+      // Progress reporting for ambient animation (~30fps = ~33ms)
+      let progressInterval = null;
+      if (onProgress) {
+        progressInterval = setInterval(() => {
+          const elapsed = ctx.currentTime - startTime;
+          const progress = Math.min(1, elapsed / duration);
+          onProgress(progress, elapsed, duration);
+          // Compute RMS for ambient
+          if (app.ambient && app.ambient.getRMS) {
+            const rms = computeRMS(buffer, elapsed, duration);
+            if (rms > 0) {
+              window.dispatchEvent(new CustomEvent("ambient:audio", { detail: rms }));
+            }
+          }
+        }, 33);
+      }
+
+      const playback = {
+        source,
+        gainNode,
+        buffer,
+        startTime,
+        duration,
+        progressInterval,
+        onEnd,
+      };
+      app.currentVoicePlayback = playback;
+
+      // Handle completion
+      source.onended = () => {
+        if (progressInterval) clearInterval(progressInterval);
+        app.currentVoicePlayback = null;
+        if (onEnd) onEnd();
+        // Notify ambient that speaking ended
+        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+      };
+
+      // Notify ambient that speaking started
+      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "speaking" } }));
+
+      return playback;
+    } catch (error) {
+      console.error("Voice playback failed:", error);
+      throw error;
+    }
+  }
+
+  // Compute RMS envelope from audio buffer at a given time
+  function computeRMS(buffer, currentTime, totalDuration) {
+    const channelData = buffer.getChannelData(0);
+    const sampleRate = buffer.sampleRate;
+    const startSample = Math.floor(currentTime * sampleRate);
+    const windowSize = Math.floor(0.05 * sampleRate); // 50ms window
+    const endSample = Math.min(startSample + windowSize, channelData.length);
+
+    if (startSample >= endSample) return 0;
+
+    let sum = 0;
+    for (let i = startSample; i < endSample; i++) {
+      sum += channelData[i] * channelData[i];
+    }
+    return Math.sqrt(sum / (endSample - startSample));
+  }
+
+  // Stop current voice playback
+  function stopVoice() {
+    if (app.currentVoicePlayback) {
+      const { source, progressInterval } = app.currentVoicePlayback;
+      if (progressInterval) clearInterval(progressInterval);
+      try {
+        source.stop();
+      } catch (e) {
+        // Already stopped
+      }
+      app.currentVoicePlayback = null;
+      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+    }
+  }
+
+  // Pause current voice playback
+  function pauseVoice() {
+    if (app.currentVoicePlayback && app.audioContext) {
+      app.currentVoicePlayback.source.stop();
+      app.currentVoicePlayback.pausedAt = app.audioContext.currentTime - app.currentVoicePlayback.startTime;
+    }
+  }
+
+  // Resume voice playback
+  async function resumeVoice() {
+    if (!app.currentVoicePlayback) return;
+    const { buffer, gainNode, pausedAt, onEnd, onProgress, volume } = app.currentVoicePlayback;
+    const ctx = ensureAudioContext();
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(gainNode);
+    gainNode.connect(ctx.destination);
+    source.start(0, pausedAt);
+    app.currentVoicePlayback.source = source;
+    app.currentVoicePlayback.startTime = ctx.currentTime - pausedAt;
+    delete app.currentVoicePlayback.pausedAt;
+
+    source.onended = () => {
+      if (app.currentVoicePlayback?.progressInterval) clearInterval(app.currentVoicePlayback.progressInterval);
+      app.currentVoicePlayback = null;
+      if (onEnd) onEnd();
+      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+    };
+  }
+
+  // Synthesize and play voice for a message
+  async function synthesizeAndPlay(messageId, text, voiceId, options = {}) {
+    const cacheKey = `${messageId}|${voiceId}`;
+    let audioBuffer = app.voiceCache.get(cacheKey);
+
+    if (!audioBuffer) {
+      // Show loading state
+      if (options.onLoading) options.onLoading(true);
+      try {
+        audioBuffer = await invoke("synthesize_voice", { text, voice: voiceId });
+        app.voiceCache.set(cacheKey, audioBuffer);
+      } finally {
+        if (options.onLoading) options.onLoading(false);
+      }
+    }
+
+    if (audioBuffer) {
+      await playVoice(audioBuffer, {
+        volume: app.voiceVolume,
+        onEnd: options.onEnd,
+        onProgress: options.onProgress,
+      });
+    }
+  }
+
+  // Load voice settings from localStorage
+  function loadVoiceSettings() {
+    try {
+      app.voiceEnabled = localStorage.getItem("jerry.voiceEnabled") === "true";
+      app.voiceAutoPlay = localStorage.getItem("jerry.voiceAutoPlay") === "true";
+      app.voiceDefaultVoice = localStorage.getItem("jerry.voiceDefaultVoice") || "builtin";
+      app.voiceVolume = parseFloat(localStorage.getItem("jerry.voiceVolume")) || 1.0;
+    } catch {
+      // Defaults
+      app.voiceEnabled = false;
+      app.voiceAutoPlay = false;
+      app.voiceDefaultVoice = "builtin";
+      app.voiceVolume = 1.0;
+    }
+  }
+
+  // Download voice assets with progress
+  async function downloadVoiceAssets() {
+    const btn = $("genVoiceDownload");
+    const hint = $("genVoiceHint");
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = "Downloading voice model (~66 MB)…";
+    }
+
+    try {
+      const channel = new (window.__TAURI__.core.Channel)();
+      channel.onmessage = (progress) => {
+        const pct = progress.total > 0 ? Math.round((progress.received / progress.total) * 100) : 0;
+        if (btn) btn.textContent = `Downloading… ${pct}%`;
+        if (hint) hint.textContent = `Downloading voice model… ${pct}%`;
+      };
+      await invoke("download_voice_assets", { channel });
+      app.voiceEnabled = true;
+      $("genVoiceEnabled").checked = true;
+      saveVoiceSettings();
+      updateVoiceUI();
+      btn.textContent = "Download voice model (~66 MB)";
+      btn.hidden = true;
+      if (hint) hint.hidden = true;
+      toast("Voice model downloaded. Voice is ready.");
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = "Download voice model (~66 MB)";
+      if (hint) hint.textContent = "Download failed. Click to retry.";
+      toast(typeof error === "string" ? error : "Couldn't download voice model.");
+    }
+  }
+
+  // Save voice settings to localStorage
+  function saveVoiceSettings() {
+    try {
+      localStorage.setItem("jerry.voiceEnabled", String(app.voiceEnabled));
+      localStorage.setItem("jerry.voiceAutoPlay", String(app.voiceAutoPlay));
+      localStorage.setItem("jerry.voiceDefaultVoice", app.voiceDefaultVoice);
+      localStorage.setItem("jerry.voiceVolume", String(app.voiceVolume));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  // Update voice UI based on enabled state
+  function updateVoiceUI() {
+    const enabled = app.voiceEnabled;
+    const hint = $("genVoiceHint");
+    const downloadBtn = $("genVoiceDownload");
+    const voiceRow = document.querySelectorAll("#genOverlay .gen-voice-row");
+    const autoPlayCheck = $("genVoiceAutoPlay").parentElement;
+    const volumeRow = document.querySelector("#genOverlay #genVoiceVolume").parentElement;
+
+    if (hint) hint.hidden = enabled;
+    if (downloadBtn) downloadBtn.hidden = enabled;
+    voiceRow.forEach(row => row.style.opacity = enabled ? "1" : "0.5");
+    if (autoPlayCheck) autoPlayCheck.style.opacity = enabled ? "1" : "0.5";
+    if (volumeRow) volumeRow.style.opacity = enabled ? "1" : "0.5";
+    $("genVoiceAutoPlay").disabled = !enabled;
+    $("genVoiceVolume").disabled = !enabled;
+    document.querySelectorAll("#genOverlay [data-voice]").forEach(btn => btn.disabled = !enabled);
   }
 
   /* ---------------- update check ---------------- */
@@ -942,6 +1226,10 @@
     '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor"><circle cx="3.4" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.6" cy="8" r="1.2"/></svg>';
   const ICON_REGEN =
     '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.6V5.4H10.7"/></svg>';
+  const ICON_VOICE =
+    '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
+  const ICON_VOICE_STOP =
+    '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor"><rect x="4" y="4" width="8" height="8" rx="1"/></svg>';
 
   function buildActions(isLatest) {
     const bar = document.createElement("div");
@@ -955,6 +1243,9 @@
           ICON_REGEN +
           "</button>"
         : "") +
+      '<button type="button" class="act-btn voice-btn" data-act="voice" title="Read aloud" aria-label="Read reply aloud">' +
+      ICON_VOICE +
+      "</button>" +
       '<button type="button" class="act-btn" data-act="more" title="More actions" aria-label="More actions" aria-haspopup="menu">' +
       ICON_MORE +
       "</button>";
@@ -1024,9 +1315,71 @@
     } else if (button.dataset.act === "regenerate") {
       const index = Number(reply.closest(".msg-row").dataset.msgIndex);
       regenerateReply(index);
+    } else if (button.dataset.act === "voice") {
+      const row = reply.closest(".msg-row");
+      const index = Number(row.dataset.msgIndex);
+      const message = app.current && app.current.messages[index];
+      if (message) handleVoiceClick(button, reply, message, index);
     } else if (button.dataset.act === "more") {
       if (!$("msgMenu").hidden && msgMenuTarget === reply) closeMsgMenu();
       else openMsgMenu(button, reply);
+    }
+  }
+
+  // Handle voice button click on an assistant message
+  async function handleVoiceClick(button, reply, message, index) {
+    if (!app.voiceEnabled) {
+      toast("Voice is disabled. Enable it in Settings → Voice.");
+      return;
+    }
+
+    const voiceId = app.voiceDefaultVoice;
+    const messageId = `${app.current.id}-${index}`;
+    const isPlaying = app.currentVoicePlayback && app.currentVoicePlayback.button === button;
+
+    if (isPlaying) {
+      // Stop current playback
+      stopVoice();
+      button.innerHTML = ICON_VOICE;
+      button.classList.remove("playing");
+      button.title = "Read aloud";
+      button.setAttribute("aria-label", "Read reply aloud");
+      return;
+    }
+
+    // Stop any other playing voice
+    stopVoice();
+
+    // Update button to loading state
+    button.classList.add("loading");
+    button.title = "Loading…";
+
+    try {
+      await synthesizeAndPlay(messageId, message.content, voiceId, {
+        onLoading: (loading) => {
+          button.classList.toggle("loading", loading);
+        },
+        onProgress: (progress, elapsed, duration) => {
+          // Update button to show progress
+          button.classList.add("playing");
+          button.innerHTML = ICON_VOICE_STOP;
+          button.title = "Stop";
+          button.setAttribute("aria-label", "Stop playback");
+        },
+        onEnd: () => {
+          button.classList.remove("playing");
+          button.innerHTML = ICON_VOICE;
+          button.title = "Read aloud";
+          button.setAttribute("aria-label", "Read reply aloud");
+        },
+      });
+      button.dataset.voicePlaying = "true";
+    } catch (error) {
+      button.classList.remove("loading", "playing");
+      button.innerHTML = ICON_VOICE;
+      button.title = "Read aloud";
+      button.setAttribute("aria-label", "Read reply aloud");
+      toast(typeof error === "string" ? error : "Couldn't play voice.");
     }
   }
 
@@ -1077,6 +1430,198 @@
     invoke("open_external_link", { url }).catch(() => {
       toast("Couldn't open that link.");
     });
+  }
+
+  /* ---------------- Web Search ---------------- */
+
+  // Load web search preference from config
+  async function loadWebSearchSetting() {
+    try {
+      const config = await invoke("get_config");
+      if (config && typeof config.web_search_enabled === "boolean") {
+        app.webSearchEnabled = config.web_search_enabled;
+      }
+    } catch {
+      // Fallback to localStorage for preview
+      try {
+        const stored = localStorage.getItem("jerry.webSearch");
+        if (stored !== null) app.webSearchEnabled = stored === "true";
+      } catch {}
+    }
+    updateSearchButtonVisibility();
+    // Sync checkbox in General settings
+    const checkbox = $("genWebSearch");
+    if (checkbox) checkbox.checked = app.webSearchEnabled;
+  }
+
+  // Save web search preference
+  async function saveWebSearchSetting(enabled) {
+    app.webSearchEnabled = enabled;
+    try {
+      await invoke("save_config", { web_search_enabled: enabled });
+    } catch {
+      try { localStorage.setItem("jerry.webSearch", String(enabled)); } catch {}
+    }
+    updateSearchButtonVisibility();
+  }
+
+  function updateSearchButtonVisibility() {
+    const btn = $("searchBtn");
+    if (!btn) return;
+    // Show search button when web search is enabled AND not currently generating
+    btn.hidden = !app.webSearchEnabled || generating;
+  }
+
+  // Format search results for display
+  function renderSearchResults(results) {
+    const list = $("searchResults");
+    const empty = $("searchEmpty");
+    const loading = $("searchLoading");
+    const body = $("searchPanelBody");
+    const title = $("searchPanelTitle");
+
+    loading.hidden = true;
+
+    if (!results || !results.results || results.results.length === 0) {
+      list.innerHTML = "";
+      empty.hidden = false;
+      empty.textContent = "No results found.";
+      return;
+    }
+
+    empty.hidden = true;
+    title.textContent = `Web search results for "${escapeHtml(results.query)}" (${results.engine_used})`;
+
+    list.innerHTML = results.results.map((r, i) => `
+      <li class="search-result" data-index="${i}" tabindex="0" role="button" aria-label="Open result ${i + 1}: ${escapeHtml(r.title)}">
+        <div class="search-result-title">${escapeHtml(r.title)}</div>
+        ${r.snippet ? `<div class="search-result-snippet">${escapeHtml(r.snippet)}</div>` : ""}
+        <div class="search-result-meta">
+          <span class="search-result-source">${escapeHtml(r.source || "web")}</span>
+          <a class="search-result-url" href="${escapeHtml(r.url)}" target="_blank" rel="noopener noreferrer" data-url="${escapeHtml(r.url)}">${escapeHtml(r.url)}</a>
+        </div>
+      </li>
+    `).join("");
+
+    // Wire click handlers for result URLs
+    for (const link of list.querySelectorAll(".search-result-url")) {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openExternal(link.getAttribute("data-url"));
+      });
+    }
+
+    // Wire click/keyboard handlers for result items (open URL)
+    for (const item of list.querySelectorAll(".search-result")) {
+      const url = item.querySelector(".search-result-url")?.getAttribute("data-url");
+      if (!url) continue;
+      const open = () => openExternal(url);
+      item.addEventListener("click", open);
+      item.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          open();
+        }
+      });
+    }
+  }
+
+  // Show/hide search panel
+  function showSearchPanel() {
+    const panel = $("searchPanel");
+    if (!panel) return;
+    panel.hidden = false;
+    app.searchPanelOpen = true;
+    // Focus the close button for accessibility
+    setTimeout(() => $("searchPanelClose")?.focus(), 50);
+  }
+
+  function hideSearchPanel() {
+    const panel = $("searchPanel");
+    if (!panel) return;
+    panel.hidden = true;
+    app.searchPanelOpen = false;
+    // Return focus to search button
+    $("searchBtn")?.focus();
+  }
+
+  // Perform web search
+  async function performWebSearch(query) {
+    if (!query.trim()) return;
+
+    const panel = $("searchPanel");
+    const loading = $("searchLoading");
+    const body = $("searchPanelBody");
+    const resultsList = $("searchResults");
+    const empty = $("searchEmpty");
+
+    // Show panel with loading state
+    panel.hidden = false;
+    app.searchPanelOpen = true;
+    loading.hidden = false;
+    resultsList.innerHTML = "";
+    empty.hidden = true;
+    $("searchPanelTitle").textContent = "Searching…";
+
+    // Dispatch searching state for ambient animation
+    window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "searching" } }));
+
+    try {
+      const response = await invoke("search_web_cmd", { query });
+      app.searchResults = response;
+      app.searchQuery = query;
+      renderSearchResults(response);
+      // After search completes, transition to completed then idle
+      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "idle" } }));
+      }, 2000);
+    } catch (error) {
+      loading.hidden = true;
+      empty.hidden = false;
+      empty.textContent = typeof error === "string" ? error : "Search failed. Please try again.";
+      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "error" } }));
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "idle" } }));
+      }, 2400);
+      toast(typeof error === "string" ? error : "Search failed.");
+    }
+  }
+
+  // Build citation system message from search results
+  function buildSearchCitationMessage() {
+    if (!app.searchResults || !app.searchResults.results?.length) return null;
+    const results = app.searchResults.results;
+    let message = `Web search results for "${app.searchQuery}":\n`;
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      message += `[${i + 1}] ${r.title} - ${r.url}\n`;
+    }
+    return message;
+  }
+
+  // Inject search citations as a system message before sending user message
+  async function injectSearchCitations() {
+    const citationMessage = buildSearchCitationMessage();
+    if (!citationMessage || !app.current) return;
+
+    try {
+      const updated = await invoke("append_message", {
+        id: app.current.id,
+        role: "system",
+        content: citationMessage,
+      });
+      app.current = updated;
+      upsertSummary(updated);
+      renderConversation(updated);
+      // Clear search results after injection so they're not re-injected
+      app.searchResults = null;
+      app.searchQuery = null;
+      hideSearchPanel();
+    } catch (error) {
+      console.warn("Failed to inject search citations:", error);
+    }
   }
 
   async function openConversation(id) {
@@ -1141,6 +1686,11 @@
         app.current = conversation;
         upsertSummary(conversation);
       }
+
+      // Inject search citations as a system message BEFORE the user message
+      // so the model has the search results as context
+      await injectSearchCitations();
+
       const updated = await invoke("append_message", {
         id: app.current.id,
         role: "user",
@@ -1283,6 +1833,17 @@
       if (wasStopped) {
         toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
       }
+      // Auto-play voice if enabled
+      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
+        const lastIndex = updated.messages.length - 1;
+        const lastMessage = updated.messages[lastIndex];
+        if (lastMessage && lastMessage.role === "assistant") {
+          const messageId = `${updated.id}-${lastIndex}`;
+          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
+            // Silent fail - don't interrupt the chat flow
+          });
+        }
+      }
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
@@ -1354,6 +1915,15 @@
       dashLastError = null;
       if (!wasStopped) announcePhase("complete");
       if (wasStopped) toast("Stopped — the partial reply was kept.");
+      // Auto-play voice if enabled (preview mode)
+      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
+        const lastIndex = updated.messages.length - 1;
+        const lastMessage = updated.messages[lastIndex];
+        if (lastMessage && lastMessage.role === "assistant") {
+          const messageId = `${updated.id}-${lastIndex}`;
+          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {});
+        }
+      }
     } catch (error) {
       settleLiveSpeed();
       stats.phase = null;
@@ -1444,6 +2014,17 @@
         // A stopped regeneration always falls back to the reply it was
         // replacing — a fragment never replaces a finished answer.
         toast("Stopped — the previous reply was kept.");
+      }
+      // Auto-play voice if enabled
+      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
+        const lastIndex = updated.messages.length - 1;
+        const lastMessage = updated.messages[lastIndex];
+        if (lastMessage && lastMessage.role === "assistant") {
+          const messageId = `${updated.id}-${lastIndex}`;
+          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
+            // Silent fail - don't interrupt the chat flow
+          });
+        }
       }
     } catch (error) {
       settleLiveSpeed();
@@ -2060,6 +2641,18 @@
       button.setAttribute("aria-checked", String(button.dataset.genTheme === theme));
     }
     $("genStatsDefault").checked = storedStatsDefault();
+    
+    // Load voice settings
+    loadVoiceSettings();
+    $("genVoiceEnabled").checked = app.voiceEnabled;
+    $("genVoiceAutoPlay").checked = app.voiceAutoPlay;
+    $("genVoiceVolume").value = String(app.voiceVolume);
+    $("genVoiceVolumeOut").textContent = `${Math.round(app.voiceVolume * 100)}%`;
+    for (const button of document.querySelectorAll("#genOverlay [data-voice]")) {
+      button.setAttribute("aria-checked", String(button.dataset.voice === app.voiceDefaultVoice));
+    }
+    updateVoiceUI();
+    
     $("genOverlay").hidden = false;
     $("genDone").focus();
   }
@@ -2251,6 +2844,12 @@
     $("newChatBtn").addEventListener("click", createConversation);
     $("composer").addEventListener("submit", handleSend);
     $("stopBtn").addEventListener("click", stopGeneration);
+    $("searchBtn").addEventListener("click", () => {
+      const query = $("input").value.trim();
+      if (query) performWebSearch(query);
+      else toast("Type something to search for first.");
+    });
+    $("searchPanelClose").addEventListener("click", hideSearchPanel);
     wireChatView();
     wireMsgMenu();
 
@@ -2354,6 +2953,46 @@
         /* preview-only storage; ignore failures */
       }
     });
+    $("genWebSearch").addEventListener("change", () => {
+      saveWebSearchSetting($("genWebSearch").checked);
+    });
+    $("genVoiceEnabled").addEventListener("change", async () => {
+      app.voiceEnabled = $("genVoiceEnabled").checked;
+      saveVoiceSettings();
+      updateVoiceUI();
+      if (app.voiceEnabled) {
+        // Trigger download if assets not present
+        const status = await invoke("get_voice_assets_status").catch(() => ({ status: "missing" }));
+        if (status.status !== "ready") {
+          downloadVoiceAssets();
+        }
+      }
+      toast(app.voiceEnabled ? "Voice enabled. Model will download if needed." : "Voice disabled.");
+    });
+    $("genVoiceAutoPlay").addEventListener("change", () => {
+      app.voiceAutoPlay = $("genVoiceAutoPlay").checked;
+      saveVoiceSettings();
+    });
+    $("genVoiceVolume").addEventListener("input", () => {
+      app.voiceVolume = parseFloat($("genVoiceVolume").value);
+      $("genVoiceVolumeOut").textContent = `${Math.round(app.voiceVolume * 100)}%`;
+    });
+    $("genVoiceVolume").addEventListener("change", () => {
+      saveVoiceSettings();
+    });
+    for (const button of document.querySelectorAll("#genOverlay [data-voice]")) {
+      button.addEventListener("click", () => {
+        for (const other of document.querySelectorAll("#genOverlay [data-voice]")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        app.voiceDefaultVoice = button.dataset.voice;
+        saveVoiceSettings();
+        toast(`Default voice: ${button.dataset.voice === "builtin" ? "Built-in" : "JerryV2"}`);
+      });
+    }
+    $("genVoiceDownload").addEventListener("click", () => {
+      downloadVoiceAssets();
+    });
     $("advDone").addEventListener("click", closeAdvanced);
     $("advClose").addEventListener("click", closeAdvanced);
     $("advOverlay").addEventListener("click", (event) => {
@@ -2429,7 +3068,9 @@
         // Esc unwinds from the topmost surface down: floating menus
         // first (they sit above everything), then the inline delete
         // confirmation, then the dialogs — and never mid-download.
-        if (!$("msgMenu").hidden) {
+        if (app.searchPanelOpen) {
+          hideSearchPanel();
+        } else if (!$("msgMenu").hidden) {
           // Escape returns focus to the "more" button that opened it.
           const opener = msgMenuOpener;
           closeMsgMenu();
@@ -2506,6 +3147,8 @@
     // The stats default is applied above, so the narrow-window override
     // has to run after it to win.
     applyNarrowDefaults();
+    // Load web search preference
+    await loadWebSearchSetting();
     try {
       const state = await invoke("get_app_state");
       showGate(state.first_run ? "create" : "unlock");
@@ -2805,6 +3448,27 @@
               target_ctx: 48828,
             };
           }
+          case "get_config": {
+            return {
+              web_search_enabled: config?.web_search_enabled ?? true,
+              // Include other config values for completeness
+              target_ctx: config?.target_ctx,
+              kv_quant: config?.kv_quant,
+              setup_complete: config?.setup_complete,
+              models: config?.models,
+            };
+          }
+          case "save_config": {
+            if (!config) config = {};
+            if (typeof args.web_search_enabled === "boolean") {
+              config.web_search_enabled = args.web_search_enabled;
+            }
+            // Allow saving other config values too
+            if (typeof args.target_ctx === "number") config.target_ctx = args.target_ctx;
+            if (args.kv_quant) config.kv_quant = args.kv_quant;
+            persist();
+            return config;
+          }
           case "stop_generation": {
             // The preview's typing loop notices this on its next tick.
             mockStopped = true;
@@ -2864,6 +3528,63 @@
           case "check_update": {
             // Preview: pretend we're up to date (no update banner in preview)
             return { update_available: false, current_version: "0.1.0", latest_version: "0.1.0" };
+          }
+          case "search_web_cmd": {
+            // Preview: return mock search results
+            await sleep(800); // simulate network delay
+            const query = args.query || "";
+            return {
+              query,
+              results: [
+                {
+                  title: "DuckDuckGo - Privacy, simplified.",
+                  url: "https://duckduckgo.com/",
+                  snippet: "The Internet privacy company that empowers you to seamlessly take control of your personal information online, without any tradeoffs.",
+                  source: "DuckDuckGo"
+                },
+                {
+                  title: "GitHub - Where the world builds software",
+                  url: "https://github.com/",
+                  snippet: "GitHub is where over 100 million developers shape the future of software, together. Contribute to open source projects, manage repositories, and collaborate.",
+                  source: "Bing"
+                },
+                {
+                  title: "MDN Web Docs - Web technology reference",
+                  url: "https://developer.mozilla.org/",
+                  snippet: "Resources for developers, by developers. MDN provides comprehensive documentation for HTML, CSS, JavaScript, and Web APIs.",
+                  source: "Google"
+                }
+              ],
+              engine_used: "DuckDuckGo",
+              timestamp: Date.now()
+            };
+          }
+          case "get_voice_assets_status": {
+            // Preview: pretend voice assets are ready
+            return { status: "ready" };
+          }
+          case "synthesize_voice": {
+            // Preview: return a silent audio buffer
+            const duration = 0.5; // seconds
+            const sampleRate = 24000;
+            const samples = new Float32Array(Math.floor(sampleRate * duration)).fill(0);
+            return { samples: Array.from(samples), sample_rate: sampleRate, channels: 1 };
+          }
+          case "download_voice_assets": {
+            // Preview: simulate download with progress
+            if (args.channel && typeof args.channel.onmessage === "function") {
+              const total = 66_500_000; // ~64.5 MB model + ~2 MB voice
+              const ticks = 10;
+              for (let i = 1; i <= ticks; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 120));
+                args.channel.onmessage({ received: Math.round((total * i) / ticks), total });
+              }
+            }
+            return { status: "ready" };
+          }
+          case "cancel_voice_download": {
+            // Preview: no-op
+            return null;
           }
           default:
             throw "Unknown mock command: " + command;

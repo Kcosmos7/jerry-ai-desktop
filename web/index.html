@@ -149,6 +149,25 @@
     <div id="chatView" class="chat-col" hidden></div>
   </div>
 
+  <!-- Search results panel (collapsible, below chat, above composer) -->
+  <div id="searchPanel" class="search-panel" hidden>
+    <div class="search-panel-header">
+      <span id="searchPanelTitle" class="search-panel-title">Web search results</span>
+      <button id="searchPanelClose" class="icon-btn" type="button" aria-label="Close search results" title="Close">&times;</button>
+    </div>
+    <div id="searchPanelBody" class="search-panel-body">
+      <!-- Loading state -->
+      <div id="searchLoading" class="search-loading" hidden>
+        <span class="stat-spinner" aria-hidden="true"></span>
+        <span>Searching…</span>
+      </div>
+      <!-- Results list -->
+      <ul id="searchResults" class="search-results" role="list"></ul>
+      <!-- No results / error state -->
+      <div id="searchEmpty" class="search-empty" hidden></div>
+    </div>
+  </div>
+
   <footer class="composer-wrap">
     <!-- Spectrum host: padding around the form makes a rim the
          signature animation flows through, so it lives "around the
@@ -157,6 +176,13 @@
     <div class="composer-host">
       <form id="composer" autocomplete="off">
         <textarea id="input" rows="1" placeholder="Message Jerry..."></textarea>
+        <!-- Search button: visible when not generating, triggers web search -->
+        <button type="button" id="searchBtn" class="icon-btn" title="Search the web" aria-label="Search the web" hidden>
+          <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="7"/>
+            <path d="M15.5 15.5l3.5 3.5"/>
+          </svg>
+        </button>
         <!-- Send swaps to Stop while a reply is generating (Screen D):
              one control in place, no layout shift. -->
         <button type="button" id="stopBtn" title="Stop" aria-label="Stop generating" hidden>
@@ -301,6 +327,47 @@
         Show the performance sidebar by default
       </label>
       <p class="adv-hint">Motion is set by your system.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Web Search</span>
+      <label class="gen-check">
+        <input id="genWebSearch" type="checkbox" />
+        Enable web search (DuckDuckGo → Bing → Google fallback)
+      </label>
+      <p class="adv-hint">When enabled, the search button appears in the composer. Results are sent with your next message as context.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Voice</span>
+      <label class="gen-check">
+        <input id="genVoiceEnabled" type="checkbox" />
+        Enable voice replies
+      </label>
+      <p class="adv-hint" id="genVoiceHint" hidden>Download the voice model (~66 MB) to enable voice.</p>
+
+      <label class="gen-check">
+        <input id="genVoiceAutoPlay" type="checkbox" />
+        Auto-play voice on new replies
+      </label>
+      <p class="adv-hint">Automatically speak each reply when it finishes.</p>
+
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genVoiceLabel">Default voice</span>
+        <div class="seg" role="radiogroup" aria-labelledby="genVoiceLabel">
+          <button type="button" role="radio" data-voice="builtin" aria-checked="true">Built-in</button>
+          <button type="button" role="radio" data-voice="jerryv2" aria-checked="false">JerryV2</button>
+        </div>
+        <p class="adv-hint">Built-in is the default Phonon voice. JerryV2 is a custom voice.</p>
+      </div>
+
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genVolumeLabel">Volume</span>
+        <input id="genVoiceVolume" type="range" min="0" max="1" step="0.1" value="1" />
+        <output id="genVoiceVolumeOut" for="genVoiceVolume">100%</output>
+      </div>
+
+      <button id="genVoiceDownload" class="btn-ghost" type="button" hidden>Download voice model (~66 MB)</button>
     </div>
 
     <div class="gen-group">

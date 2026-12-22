@@ -3,6 +3,7 @@ mod download;
 mod inference;
 mod llama;
 mod search;
+mod voice;
 #[cfg(test)]
 mod palette;
 mod store;
@@ -1184,6 +1185,10 @@ pub fn run() {
             open_external_link,
             check_update,
             search_web_cmd,
+            voice::get_voice_assets_status,
+            voice::synthesize_voice,
+            voice::download_voice_assets,
+            voice::cancel_voice_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jerry");

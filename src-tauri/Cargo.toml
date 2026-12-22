@@ -31,3 +31,4 @@ tar = "0.4"
 zip = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "fs"] }
 fs4 = "0.6"
+ptts = { version = "0.10", features = ["audio", "hf"] }
