@@ -32,13 +32,16 @@ echo "   Workdir: $WORKDIR"
 # Extract Tauri bundle
 echo "📂 Extracting Tauri bundle..."
 tar -xzf "$TARBALL" -C "$WORKDIR"
-# Tauri creates a directory like "Jerry_0.1.0_x86_64"
-EXTRACT_DIR=$(find "$WORKDIR" -maxdepth 1 -type d -name "Jerry_*" | head -1)
-if [ -z "$EXTRACT_DIR" ] || [ ! -d "$EXTRACT_DIR" ]; then
-  echo "❌ Expected Jerry_* directory not found in tarball"
-  find "$WORKDIR" -type f
+
+# Tauri tar.gz for pacman extracts to a 'data/' directory at root
+# (verified from existing bundle). Verify this structure.
+if [ ! -d "$WORKDIR/data/usr/bin" ]; then
+  echo "❌ Expected data/usr/bin not found in extracted tarball"
+  echo "Contents:"
+  find "$WORKDIR" -type f | head -30
   exit 1
 fi
+echo "📁 Verified data/ structure in tarball"
 
 # Copy packaging files
 cp "$SCRIPT_DIR/PKGBUILD.template" "$WORKDIR/PKGBUILD"

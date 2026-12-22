@@ -19,6 +19,8 @@ depends=(
   'libsoup3'
   'pango'
   'xdg-utils'
+  'webkit2gtk-4.1'
+  'gtk3'
 )
 optdepends=(
   'libva: hardware video acceleration'
@@ -28,30 +30,14 @@ optdepends=(
 provides=('jerry-ai-desktop')
 conflicts=('jerry-ai-desktop' 'jerry-ai-desktop-git')
 install=jerry.install
-source=("https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v${pkgver}/Jerry_${pkgver}_x86_64.tar.gz")
+# The tar.gz extracts to a 'data/' directory at root. Use cp -a to preserve structure.
+source=("Jerry_${pkgver}_x86_64.tar.gz::https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v${pkgver}/Jerry_${pkgver}_x86_64.tar.gz")
 sha512sums=('__SHA512SUM__')
 validpgpkeys=('__GPG_KEY_ID__')
+# Prevent stripping binaries and debug splitting — they're pre-built
+options=('!strip' '!debug')
 
 package() {
-  cd "Jerry_${pkgver}_x86_64"
-
-  # Binary
-  install -Dm755 "jerry" "${pkgdir}/usr/bin/jerry"
-
-  # Desktop entry
-  install -Dm644 "jerry.desktop" "${pkgdir}/usr/share/applications/jerry.desktop"
-
-  # Icons
-  for size in 32 128 256 512; do
-    if [ -f "icons/${size}x${size}.png" ]; then
-      install -Dm644 "icons/${size}x${size}.png" \
-        "${pkgdir}/usr/share/icons/hicolor/${size}x${size}/apps/jerry.png"
-    fi
-  done
-
-  # License
-  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-
-  # Documentation
-  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md" 2>/dev/null || true
+  # Tauri tar.gz extracts to 'data/' containing the full /usr hierarchy
+  cp -a "$srcdir/data/." "$pkgdir/"
 }
