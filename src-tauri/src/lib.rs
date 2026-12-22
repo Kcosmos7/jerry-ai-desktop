@@ -2,6 +2,7 @@ mod crypto;
 mod download;
 mod inference;
 mod llama;
+mod search;
 #[cfg(test)]
 mod palette;
 mod store;
@@ -19,6 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use download::{DownloadError, DownloadOutcome, DownloadProgress};
+use search::SearchResponse;
 use store::{Conversation, ConversationSummary, ModelPaths, Store};
 
 pub struct AppState {
@@ -981,6 +983,15 @@ pub struct UpdateInfo {
     pub is_arch_package: bool,
 }
 
+/// Search the web using multiple engines (DuckDuckGo → Bing → Google fallback).
+/// Returns structured results with citations for the conversation.
+#[tauri::command]
+async fn search_web_cmd(query: String) -> Result<SearchResponse, String> {
+    search::search_web(&query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Check for updates by querying version.json (GitHub Pages) with fallback
 /// to GitHub Releases API. Returns update info or current version if no update.
 #[tauri::command]
@@ -1172,6 +1183,7 @@ pub fn run() {
             debug_info,
             open_external_link,
             check_update,
+            search_web_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jerry");

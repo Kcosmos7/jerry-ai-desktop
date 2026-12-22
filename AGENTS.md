@@ -260,3 +260,20 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - Tokens used everywhere: `--t-hover`, `--t-press`, `--t-menu`, `--ease`, `--ease-spring`, `--scale-hover`, `--scale-press`, `--shadow-pop`, `--shadow-press`
 
 ```
+
+
+
+## Stage 10 — Web Search (manual native check)
+
+20. **Stage 10 — Web search (Rust-native):** Lightweight search backend integrated via Tauri command:
+   - `search_web_cmd(query: String) -> SearchResponse` — no MCP server, no headless browser
+   - Multi-engine fallback: DuckDuckGo (HTML, no JS) → Bing → Google
+   - Rate limited: 2s minimum between requests, 15s timeout per engine
+   - Returns structured `SearchResponse` with `query`, `results[]` (title, url, snippet, source), `engine_used`, `timestamp`
+   - Tauri command registered in `invoke_handler`
+   - Rust unit tests pass (`cargo test`: 86 pass, 6 ignored)
+   - Frontend integration pending: search button, results panel, citations, ambient `searching` state
+   - Settings toggle pending in General settings
+   - Security: all content treated as untrusted, escaped before render
+
+```
