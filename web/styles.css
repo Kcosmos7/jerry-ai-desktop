@@ -639,19 +639,24 @@ body:not(.stats-on) #stats {
 
 /* Voice settings UI */
 .gen-voice-row {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 6px 0;
 }
 .gen-voice-row .seg {
-  flex: 1; min-width: 200px;
+  flex: 1; min-width: 220px;
 }
 .gen-voice-row input[type="range"] {
-  flex: 1; min-width: 150px; accent-color: var(--accent);
+  flex: 1; min-width: 180px; accent-color: var(--accent);
 }
 .gen-voice-row output {
-  min-width: 50px; text-align: right;
+  min-width: 56px; text-align: right;
   font-size: 13px; font-weight: 600; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.gen-voice-row .gen-select {
+  flex: 1; min-width: 200px; max-width: 100%;
+}
+.gen-voice-row > .adv-label { margin-bottom: 0; }
 
 /* ============ Search button in composer ============ */
 
@@ -906,20 +911,20 @@ body:not(.stats-on) #stats {
   text-align: left;
   animation: fade-in var(--t-dialog) ease-out;
 }
-.adv-sub { font-size: var(--fs-ui); color: var(--muted); margin-bottom: 18px; }
-.adv-group { margin-bottom: 20px; }
+.adv-sub { font-size: var(--fs-ui); color: var(--muted); margin-bottom: 24px; }
+.adv-group { margin-bottom: 24px; }
 .adv-label {
-  display: block; font-size: var(--fs-ui); font-weight: 600; margin-bottom: 9px;
+  display: block; font-size: var(--fs-ui); font-weight: 600; margin-bottom: 12px;
 }
 .adv-hint {
-  font-size: 12.5px; line-height: 1.5; color: var(--faint); margin-top: 9px;
+  font-size: 12.5px; line-height: 1.55; color: var(--faint); margin-top: 12px;
 }
 .seg {
-  display: flex; gap: 4px; padding: 4px;
-  background: var(--active); border-radius: 11px;
+  display: flex; gap: 6px; padding: 6px;
+  background: var(--active); border-radius: 12px;
 }
 .seg button {
-  flex: 1; padding: 8px 4px; border-radius: 8px;
+  flex: 1; padding: 10px 8px; border-radius: 9px;
   font-size: 13px; font-weight: 600; color: var(--muted);
   transition: background var(--t-hover) var(--ease),
               color var(--t-hover) var(--ease),
@@ -954,34 +959,42 @@ body:not(.stats-on) #stats {
 }
 .gen-card {
   position: relative;
-  width: 100%; max-width: 460px;
-  max-height: min(88vh, 680px);
+  width: 100%; max-width: 480px;
+  max-height: min(88vh, 720px);
   overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-dialog);
   box-shadow: var(--shadow-pop);
-  padding: 24px;
+  padding: 32px;
   text-align: left;
   animation: fade-in var(--t-dialog) ease-out;
 }
-.gen-group { margin-bottom: 18px; }
+.gen-group { margin-bottom: 28px; }
+.gen-group + .gen-group::before {
+  content: "";
+  display: block;
+  height: 1px;
+  background: var(--line);
+  margin: -14px 0 20px;
+}
 .gen-note {
-  font-size: 12.5px; line-height: 1.55; color: var(--muted);
+  font-size: 12.5px; line-height: 1.6; color: var(--muted);
   margin: 0;
 }
 .gen-check {
-  display: flex; align-items: center; gap: 9px;
+  display: flex; align-items: center; gap: 10px;
   font-size: 13.5px; color: var(--ink); cursor: pointer;
 }
 .gen-check input {
-  width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer;
+  width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer;
   transition: transform var(--t-press) var(--ease-spring);
 }
 .gen-check input:active { transform: scale(var(--scale-press)); }
 .gen-check input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.gen-card .btn-primary { width: 100%; margin-top: 4px; }
+.gen-card .btn-primary { width: 100%; margin-top: 8px; }
 .gen-card #genError { text-align: center; }
+.gen-card .btn-ghost.gen-reset { margin-top: 16px; }
 
 /* ============ Welcome tour (Screen J) ============ */
 
@@ -1063,8 +1076,8 @@ body:not(.stats-on) #stats {
    type scale and focus ring as every other control in the dialog. The native
    arrow stays (color-scheme on :root themes it per theme). */
 .gen-select {
-  min-height: var(--h-input);
-  padding: 0 12px;
+  min-height: 44px;
+  padding: 0 14px;
   border: 1px solid var(--line);
   border-radius: var(--r-btn);
   background-color: var(--bg);
@@ -1092,8 +1105,11 @@ body:not(.stats-on) #stats {
 .gen-reset {
   display: flex;
   width: 100%;
-  margin-top: 6px;   /* on top of the last .gen-group's 18px bottom margin */
-  margin-bottom: 10px;
+  margin-top: 16px;   /* on top of the last .gen-group's bottom margin */
+  margin-bottom: 16px;
+  padding: 12px 20px;
+  font-size: 13.5px;
+  font-weight: 500;
 }
 /* Confirming state: label turns to the danger token (both themes define
    --error). Specificity beats .btn-ghost:hover's color. */
