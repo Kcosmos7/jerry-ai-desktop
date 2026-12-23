@@ -37,12 +37,13 @@
 <div id="gate" class="overlay" role="dialog" aria-modal="true" aria-labelledby="gateTitle" aria-describedby="gateSub">
   <div class="gate-card">
     <div class="mark-lg" aria-hidden="true"></div>
-    <h1 id="gateTitle" class="gate-title">Unlock Jerry</h1>
-    <p id="gateSub" class="gate-sub">Enter your passcode to continue</p>
+    <h1 id="gateTitle" class="gate-title">Welcome back.</h1>
+    <p id="gateSub" class="gate-sub">Your conversations are waiting.</p>
     <form id="gateForm" class="gate-form" autocomplete="off">
-      <input id="passcode" class="gate-input" type="password" placeholder="Passcode" autocomplete="current-password" />
+      <input id="passcode" class="gate-input" type="password" placeholder="Enter your passcode" autocomplete="current-password" />
       <input id="passcodeConfirm" class="gate-input" type="password" placeholder="Confirm passcode" autocomplete="new-password" hidden />
-      <button id="gateBtn" class="gate-btn" type="submit">Unlock</button>
+      <button id="passcodePeek" class="gate-peek" type="button" aria-pressed="false" hidden>Show passcode</button>
+      <button id="gateBtn" class="gate-btn" type="submit">Unlock Jerry</button>
     </form>
     <div id="gateError" class="gate-error" role="alert" hidden></div>
     <p id="gateNote" class="gate-note">Your passcode protects your conversations and never leaves this computer.</p>

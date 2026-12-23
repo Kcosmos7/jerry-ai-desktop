@@ -260,7 +260,7 @@ impl Store {
         if decoded == CANARY_CONFIG {
             Ok((master, config))
         } else {
-            Err("That passcode doesn't look right. Please try again.".to_string())
+            Err("That passcode didn't work. Try again.".to_string())
         }
     }
 

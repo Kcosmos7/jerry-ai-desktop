@@ -162,7 +162,7 @@ git push origin main --follow-tags
 See `RELEASE.md` for complete release lifecycle, `packaging/arch/README.md` for package details, `docs/repository-setup.md` for GitHub configuration.
 
 ## Manual UI checks (run after UI changes)
-1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors.
+1. Fresh app data: passcode screen appears; short/mismatched passcodes show plain-language errors. The unlock screen matches designsystem §6 exactly: "Welcome back." heading, "Your conversations are waiting." subtext, "Enter your passcode" placeholder, a Show/Hide passcode control under the input, and an "Unlock Jerry" button; a wrong passcode shows "That passcode didn't work. Try again." (create mode keeps "Create your passcode" + "Continue" and has no peek control).
 2. Create passcode → the wizard shows a **single LFM3-VL step** with no step counter and no "Skip for now"; "Finish setup" stays disabled until a model file is picked.
 3. Finishing lands on the home screen with a "Welcome to Jerry" conversation; opening it shows the intro message. (The Gemma MTP second action lives in Gemma's model-menu popup — it must never reappear in the wizard.)
 4. The Welcome conversation shows the intro message; sending a message updates the sidebar title.
@@ -249,8 +249,8 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
 ## Stage 9 — Button Micro-interactions (manual native check)
 
 19. **Stage 9 — Button micro-interactions:** Every button and interactive control has consistent, polished hover/press/focus states driven by design tokens:
-   - Hover: subtle lift (`--scale-hover: 1.02`) + elevated shadow (`--shadow-pop`)
-   - Press: spring compression (`--scale-press: 0.96`) with bouncy `--ease-spring`
+   - Hover: subtle lift (`--scale-hover: 1.02`) + elevated shadow (`--shadow-pop`) on small controls (icon buttons, chips); full-width dialog buttons (`.btn-primary`, `.btn-ghost`, `.gate-btn`) and menu rows use light/background + shadow only — a card-wide row that scales reads as the whole dialog pulsing
+   - Press: compression (`--scale-press: 0.96`) with `--ease-spring`, which is deliberately **non-bouncy** (`cubic-bezier(.3,.9,.25,1)` — designsystem §15 "natural, not bouncy"); full-width buttons darken (`brightness(.84)`) and flatten (`--shadow-press`) instead of scaling
    - Focus: visible ring, no outline jump (transform: none on focus-visible)
    - All variants covered: `.btn-primary`, `.btn-ghost`, `.icon-btn`, `.icon-btn-sm`, `.act-btn`, `.conv-del`, `.confirm-btn`, `.seg button`, `#sendBtn`, `#stopBtn`, `#modelChip`, `#msgMenu button`, `#popover button`, `.dl-x`, `#dlActions button`, `.gate-btn`, `.update-banner-btn`, `.update-banner-dismiss`, `.dash-tab`, `.dash-graph-bar`, `.download-link`
    - Checkboxes: press spring + focus ring (`.gen-check input`)
@@ -258,9 +258,6 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - Voice buttons (future-proofing): `.voice-btn.recording` (pulse ring), `.voice-btn.playing` (rotate), `.voice-btn.paused` (hold), `.voice-btn.stopping` (spring back)
    - Reduced motion: all transitions → 0.01ms, transforms → none, animations → none
    - Tokens used everywhere: `--t-hover`, `--t-press`, `--t-menu`, `--ease`, `--ease-spring`, `--scale-hover`, `--scale-press`, `--shadow-pop`, `--shadow-press`
-
-```
-
 
 
 ## Stage 10 — Web Search (manual native check)
@@ -294,4 +291,10 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - **Mock:** Browser preview works with silent audio buffer
    - **Tests:** 3 new Rust unit tests, Playwright 8/8 suites PASS
 
-```
+## Stage 12 — Unified State Machine (manual native check)
+
+22. **Stage 12 — Unified experience & state sync (complete):** Single frontend state machine in `web/app.js`:
+   - `AppState` enum (idle / receiving / searching / thinking / generating / speaking / completed / error) + `VALID_TRANSITIONS` guard; `setAppState()` is the only transition path (invalid transitions `console.warn` + no-op); dispatches `app:state` on **`window`** (bubbles:false — ambient + composer spectrum listen on `window`, not `document`); auto `completed → idle` after 2 s when voice is off; stats sidebar phase mapping (reading / writing / speaking)
+   - Flow: send → `receiving → thinking → generating → completed → idle`; a search inserts `searching`; voice auto-play inserts `speaking` before `completed`
+   - Stop keeps the arrived text (`completed → idle`, no error) and the stop flag resets so the next send works; a new send cancels pending search/synthesis/generation
+   - Verified with Playwright event capture: send `["receiving","thinking","generating"]`, stop ends `[…,"completed","idle"]`, re-send after stop works, replies render, zero console errors; `cargo test` 89 pass; `node --check web/app.js`

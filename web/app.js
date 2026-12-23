@@ -298,6 +298,170 @@
 
   const WIZARD = MODELS.filter((model) => model.wizard);
 
+  // ============================================================
+  // Stage 12: Unified App State Machine
+  // Single source of truth for: ambient, UI indicators, stats
+  // sidebar, composer state, voice playback, search, generation.
+  // Transitions only via explicit setAppState() — no implicit.
+  // ============================================================
+  const AppState = {
+    IDLE: "idle",
+    RECEIVING: "receiving",
+    THINKING: "thinking",
+    SEARCHING: "searching",
+    GENERATING: "generating",
+    SPEAKING: "speaking",
+    COMPLETED: "completed",
+    ERROR: "error",
+  };
+
+  // Valid transitions: fromState -> Set of allowed toStates
+  const VALID_TRANSITIONS = new Map([
+    [AppState.IDLE, new Set([AppState.RECEIVING])],
+    [AppState.RECEIVING, new Set([AppState.SEARCHING, AppState.THINKING, AppState.ERROR])],
+    [AppState.SEARCHING, new Set([AppState.THINKING, AppState.ERROR])],
+    [AppState.THINKING, new Set([AppState.GENERATING, AppState.ERROR])],
+    [AppState.GENERATING, new Set([AppState.SPEAKING, AppState.COMPLETED, AppState.ERROR])],
+    [AppState.SPEAKING, new Set([AppState.COMPLETED, AppState.ERROR])],
+    [AppState.COMPLETED, new Set([AppState.IDLE, AppState.RECEIVING])],
+    [AppState.ERROR, new Set([AppState.IDLE, AppState.RECEIVING])],
+  ]);
+
+  function canTransition(from, to) {
+    const allowed = VALID_TRANSITIONS.get(from);
+    return allowed ? allowed.has(to) : false;
+  }
+
+  function setAppState(newState, meta = {}) {
+    const oldState = app.state;
+    if (oldState === newState) return false; // no-op
+
+    if (!canTransition(oldState, newState)) {
+      console.warn(`Invalid state transition: ${oldState} -> ${newState}`);
+      return false;
+    }
+
+    app.state = newState;
+    app.stateMeta = meta;
+
+    // Dispatch for ambient animation
+    window.dispatchEvent(new CustomEvent("app:state", {
+      detail: { state: newState, meta }
+    }));
+
+    // Update UI components that react to global state
+    syncUIForState(newState, meta);
+
+    // Stats sidebar phase (must match mock expectations: "reading" for prefill, "writing" for generation)
+    if (newState === AppState.RECEIVING || newState === AppState.SEARCHING || newState === AppState.THINKING) {
+      stats.phase = "reading";
+    } else if (newState === AppState.GENERATING) {
+      stats.phase = "writing";
+    } else if (newState === AppState.SPEAKING) {
+      stats.phase = "speaking";
+    } else {
+      stats.phase = null;
+    }
+    refreshStats();
+
+    // Auto-transition: COMPLETED -> IDLE after 2s (unless voice is speaking)
+    if (newState === AppState.COMPLETED) {
+      clearTimeout(app._idleTimer);
+      app._idleTimer = setTimeout(() => {
+        if (app.state === AppState.COMPLETED && !app.voiceEnabled) {
+          setAppState(AppState.IDLE);
+        }
+      }, 2000);
+    }
+
+    // Auto-transition: SPEAKING -> COMPLETED handled by voice playback onEnd
+    // ERROR -> IDLE after 2.4s (matching original setComposerSpectrum behavior)
+    if (newState === AppState.ERROR) {
+      clearTimeout(app._idleTimer);
+      app._idleTimer = setTimeout(() => {
+        if (app.state === AppState.ERROR) {
+          setAppState(AppState.IDLE);
+        }
+      }, 2400);
+    }
+
+    return true;
+  }
+
+  // Centralized UI sync — all components that reflect global state
+  function syncUIForState(state, meta) {
+    // Composer: send/stop button swap
+    const isGenerating = state === AppState.GENERATING || state === AppState.SPEAKING;
+    const isBusy = state !== AppState.IDLE && state !== AppState.COMPLETED && state !== AppState.ERROR;
+    const sendBtn = $("sendBtn");
+    const stopBtn = $("stopBtn");
+    if (sendBtn) sendBtn.hidden = isGenerating;
+    if (stopBtn) stopBtn.hidden = !isGenerating;
+    if (stopBtn) stopBtn.disabled = false;
+
+    // Search button visibility
+    updateSearchButtonVisibility();
+
+    // Voice button states on latest assistant message
+    updateVoiceButtonsForState(state);
+
+    // Ambient: composer spectrum follows global state for generating/speaking/completed/error
+    // (searching/thinking/receiving handled by setAppState dispatch)
+    if (spectrum.composer) {
+      const composerStateMap = {
+        [AppState.THINKING]: "thinking",
+        [AppState.GENERATING]: "generating",
+        [AppState.COMPLETED]: "completed",
+        [AppState.ERROR]: "error",
+        [AppState.IDLE]: "idle",
+      };
+      const cs = composerStateMap[state];
+      if (cs) spectrum.composer.setState(cs);
+    }
+
+    // Gate/welcome spectrum unchanged
+  }
+
+  function updateVoiceButtonsForState(state) {
+    // Update play/pause/stop buttons on assistant messages
+    const messages = document.querySelectorAll(".msg-row.assistant .msg-md");
+    messages.forEach((msgEl, idx) => {
+      const row = msgEl.closest(".msg-row.assistant");
+      if (!row) return;
+      const voiceBtn = row.querySelector(".act-btn.voice-btn");
+      if (!voiceBtn) return;
+
+      const isLast = idx === messages.length - 1;
+      const isPlaying = app.currentVoicePlayback && app.currentVoicePlayback.messageId === voiceBtn.dataset.messageId;
+
+      if (state === AppState.SPEAKING && isLast && isPlaying) {
+        voiceBtn.classList.add("playing");
+        voiceBtn.title = "Pause";
+        voiceBtn.setAttribute("aria-label", "Pause playback");
+      } else if (state === AppState.COMPLETED || state === AppState.IDLE) {
+        voiceBtn.classList.remove("playing");
+        voiceBtn.title = "Play";
+        voiceBtn.setAttribute("aria-label", "Play reply");
+      }
+    });
+  }
+
+  // Cancel all in-flight async work (search, synthesis, generation)
+  async function cancelAllPending() {
+    // Stop generation
+    if (app.state === AppState.GENERATING || app.state === AppState.SPEAKING) {
+      try { await invoke("stop_generation"); } catch {}
+    }
+    // Stop voice playback
+    stopVoicePlayback();
+    // Cancel search (no backend cancel, but we drop local results)
+    app.searchResults = null;
+    app.searchQuery = null;
+    hideSearchPanel();
+    // Reset generation flag
+    stopRequested = false;
+  }
+
   const app = {
     snapshot: null,
     current: null,
@@ -307,19 +471,22 @@
     busy: false,
     enginePoll: null,
     pendingDelete: null,
+    // Stage 12: unified state
+    state: AppState.IDLE,
+    stateMeta: {},
     // Web search state
     webSearchEnabled: true,
-    searchResults: null,        // last SearchResponse
-    searchQuery: null,          // query that produced searchResults
+    searchResults: null,
+    searchQuery: null,
     searchPanelOpen: false,
     // Voice playback state
     voiceEnabled: false,
     voiceAutoPlay: false,
-    voiceDefaultVoice: "builtin", // "builtin" or "jerryv2"
+    voiceDefaultVoice: "builtin",
     voiceVolume: 1.0,
     audioContext: null,
-    voiceCache: new Map(), // key: `${messageId}|${voiceId}` -> AudioBuffer
-    currentVoicePlayback: null, // { source, gainNode, buffer, startTime, duration, onEnd }
+    voiceCache: new Map(),
+    currentVoicePlayback: null,
   };
 
   /* ---------------- small helpers ---------------- */
@@ -365,6 +532,12 @@
   // (Screen D) — one control, no layout shift.
   let generating = false;
   let stopRequested = false;
+  // Expose for mock backend
+  window.__JERRY_STOP_REQUESTED = false;
+  Object.defineProperty(window, '__JERRY_STOP_REQUESTED', {
+    get() { return stopRequested; },
+    set(v) { stopRequested = v; }
+  });
 
   function setGenerating(on) {
     generating = on;
@@ -377,7 +550,8 @@
   }
 
   async function stopGeneration() {
-    if (!generating || stopRequested) return;
+    // Can stop from GENERATING, SPEAKING, or THINKING states
+    if (![AppState.GENERATING, AppState.SPEAKING, AppState.THINKING].includes(app.state) || stopRequested) return;
     stopRequested = true;
     $("stopBtn").disabled = true;
     // The stream ends at the next chunk; whatever text already arrived
@@ -386,6 +560,10 @@
       await invoke("stop_generation");
     } catch {
       /* the reply settles on its own either way */
+    }
+    // Stop voice playback if speaking
+    if (app.state === AppState.SPEAKING) {
+      stopVoicePlayback();
     }
   }
 
@@ -482,12 +660,16 @@
         if (progressInterval) clearInterval(progressInterval);
         app.currentVoicePlayback = null;
         if (onEnd) onEnd();
-        // Notify ambient that speaking ended
-        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+        // Return to COMPLETED via state machine
+        if (app.state === AppState.SPEAKING) {
+          setAppState(AppState.COMPLETED);
+        }
       };
 
-      // Notify ambient that speaking started
-      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "speaking" } }));
+      // Transition to SPEAKING via state machine
+      if (app.state === AppState.COMPLETED || app.state === AppState.IDLE) {
+        setAppState(AppState.SPEAKING);
+      }
 
       return playback;
     } catch (error) {
@@ -524,7 +706,9 @@
         // Already stopped
       }
       app.currentVoicePlayback = null;
-      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+      if (app.state === AppState.SPEAKING) {
+        setAppState(AppState.COMPLETED);
+      }
     }
   }
 
@@ -533,6 +717,9 @@
     if (app.currentVoicePlayback && app.audioContext) {
       app.currentVoicePlayback.source.stop();
       app.currentVoicePlayback.pausedAt = app.audioContext.currentTime - app.currentVoicePlayback.startTime;
+      if (app.state === AppState.SPEAKING) {
+        setAppState(AppState.COMPLETED, { paused: true });
+      }
     }
   }
 
@@ -550,11 +737,16 @@
     app.currentVoicePlayback.startTime = ctx.currentTime - pausedAt;
     delete app.currentVoicePlayback.pausedAt;
 
+    // Transition back to SPEAKING
+    setAppState(AppState.SPEAKING);
+
     source.onended = () => {
       if (app.currentVoicePlayback?.progressInterval) clearInterval(app.currentVoicePlayback.progressInterval);
       app.currentVoicePlayback = null;
       if (onEnd) onEnd();
-      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+      if (app.state === AppState.SPEAKING) {
+        setAppState(AppState.COMPLETED);
+      }
     };
   }
 
@@ -564,7 +756,6 @@
     let audioBuffer = app.voiceCache.get(cacheKey);
 
     if (!audioBuffer) {
-      // Show loading state
       if (options.onLoading) options.onLoading(true);
       try {
         audioBuffer = await invoke("synthesize_voice", { text, voice: voiceId });
@@ -575,9 +766,20 @@
     }
 
     if (audioBuffer) {
+      // Transition to SPEAKING state
+      if (app.state === AppState.COMPLETED || app.state === AppState.IDLE) {
+        setAppState(AppState.SPEAKING, { messageId, voiceId });
+      }
+      
       await playVoice(audioBuffer, {
         volume: app.voiceVolume,
-        onEnd: options.onEnd,
+        onEnd: () => {
+          if (options.onEnd) options.onEnd();
+          // Return to COMPLETED when playback ends
+          if (app.state === AppState.SPEAKING) {
+            setAppState(AppState.COMPLETED);
+          }
+        },
         onProgress: options.onProgress,
       });
     }
@@ -724,7 +926,7 @@
     btn.textContent = busy
       ? "One moment…"
       : $("passcodeConfirm").hidden
-        ? "Unlock"
+        ? "Unlock Jerry"
         : "Continue";
   }
 
@@ -752,12 +954,17 @@
     document.body.classList.add("locked");
     setBackgroundInert(true);
     $("gate").hidden = false;
-    $("gateTitle").textContent = creating ? "Create your passcode" : "Unlock Jerry";
+    $("gateTitle").textContent = creating ? "Create your passcode" : "Welcome back.";
     $("gateSub").textContent = creating
       ? "Choose a passcode to protect your conversations on this computer."
-      : "Enter your passcode to continue";
+      : "Your conversations are waiting.";
     $("passcodeConfirm").hidden = !creating;
-    $("gateBtn").textContent = creating ? "Continue" : "Unlock";
+    $("gateBtn").textContent = creating ? "Continue" : "Unlock Jerry";
+    // The show/hide control belongs to the unlock screen only (§6).
+    $("passcodePeek").hidden = creating;
+    $("passcode").type = "password";
+    $("passcodePeek").textContent = "Show passcode";
+    $("passcodePeek").setAttribute("aria-pressed", "false");
     $("gateNote").textContent = creating
       ? "There is no password reset — choose something you'll remember."
       : "Your passcode protects your conversations and never leaves this computer.";
@@ -839,6 +1046,11 @@
     const model = WIZARD[app.wizard.step];
     const single = WIZARD.length === 1;
     $("wizardStep").hidden = single;
+    // With the step label hidden the progress row holds only the
+    // engine status — center it so it doesn't hang off the left edge.
+    document
+      .querySelector(".wizard-progress")
+      .classList.toggle("is-single", single);
     if (!single) {
       $("wizardStep").textContent = `Step ${app.wizard.step + 1} of ${WIZARD.length}`;
     }
@@ -1564,26 +1776,29 @@
     empty.hidden = true;
     $("searchPanelTitle").textContent = "Searching…";
 
-    // Dispatch searching state for ambient animation
-    window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "searching" } }));
+    // Transition to SEARCHING state
+    setAppState(AppState.SEARCHING, { query });
 
     try {
       const response = await invoke("search_web_cmd", { query });
       app.searchResults = response;
       app.searchQuery = query;
       renderSearchResults(response);
-      // After search completes, transition to completed then idle
-      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "completed" } }));
+      // Search completed
+      setAppState(AppState.COMPLETED, { searchDone: true });
+      // Auto-close after a delay
       setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "idle" } }));
-      }, 2000);
+        if (app.state === AppState.COMPLETED) {
+          setAppState(AppState.IDLE);
+        }
+      }, 3000);
     } catch (error) {
       loading.hidden = true;
       empty.hidden = false;
       empty.textContent = typeof error === "string" ? error : "Search failed. Please try again.";
-      window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "error" } }));
+      setAppState(AppState.ERROR, { error: String(error), context: "search" });
       setTimeout(() => {
-        window.dispatchEvent(new CustomEvent("app:state", { detail: { state: "idle" } }));
+        if (app.state === AppState.ERROR) setAppState(AppState.IDLE);
       }, 2400);
       toast(typeof error === "string" ? error : "Search failed.");
     }
@@ -1671,15 +1886,22 @@
     event.preventDefault();
     const input = $("input");
     const content = input.value.trim();
-    if (!content || app.busy) return;
+    if (!content) return;
 
-    app.busy = true;
-    
-    // Dispatch receiving state for ambient animation
-    window.dispatchEvent(new CustomEvent('app:state', { 
-      detail: { state: 'receiving' } 
-    }));
-    
+    // Reset stop flag for new message
+    stopRequested = false;
+    window.__JERRY_STOP_REQUESTED = false;
+
+    // Cancel any in-flight work before starting a new request
+    if (app.state !== AppState.IDLE && app.state !== AppState.COMPLETED && app.state !== AppState.ERROR) {
+      await cancelAllPending();
+    }
+
+    // Must start from IDLE
+    if (!setAppState(AppState.RECEIVING, { userMessage: content })) {
+      return;
+    }
+
     try {
       if (!app.current) {
         const conversation = await invoke("new_conversation");
@@ -1688,7 +1910,6 @@
       }
 
       // Inject search citations as a system message BEFORE the user message
-      // so the model has the search results as context
       await injectSearchCitations();
 
       const updated = await invoke("append_message", {
@@ -1704,15 +1925,12 @@
       renderConversation(updated);
       renderSidebar();
 
-      // Get Jerry's reply: real inference inside the app, a preview in the browser.
+      // Get Jerry's reply
       if (hasTauri) await streamReply();
       else await simulateReply();
     } catch (error) {
-      toast(
-        typeof error === "string" ? error : "Jerry couldn't save that message.",
-      );
-    } finally {
-      app.busy = false;
+      setAppState(AppState.ERROR, { error: String(error) });
+      toast(typeof error === "string" ? error : "Jerry couldn't save that message.");
     }
   }
 
@@ -1779,11 +1997,10 @@
     const conversation = app.current;
     const view = beginReplyBubble();
     let received = "";
-    stats.phase = "reading";
-    setGenerating(true);
-    setComposerSpectrum("thinking");
-    stats.live = null;
-    refreshStats();
+    
+    // State: RECEIVING -> THINKING
+    if (!setAppState(AppState.THINKING)) return;
+    
     try {
       const ready = await invoke("engine_ready");
       if (!ready) {
@@ -1798,10 +2015,9 @@
         channel.onmessage = (delta) => {
           if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
           stats.live.tokens += 1;
-          if (stats.phase !== "writing") {
-            stats.phase = "writing";
-            setComposerSpectrum("generating");
-            refreshStats();
+          // State: THINKING -> GENERATING on first token
+          if (app.state === AppState.THINKING) {
+            setAppState(AppState.GENERATING);
           }
           received += delta;
           view.append(received);
@@ -1816,48 +2032,39 @@
         });
       }
       settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
       app.current = updated;
       upsertSummary(updated);
       renderConversation(updated);
       renderSidebar();
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("completed");
-      dashLastError = null;
-      // A stop or a failure is announced by its own toast; only an
-      // uneventful finish gets the plain "complete" announcement.
-      if (!wasStopped) announcePhase("complete");
+      
       if (wasStopped) {
+        setAppState(AppState.COMPLETED, { stopped: true, partial: received.trim() });
         toast(received.trim() ? "Stopped — the partial reply was kept." : "Stopped.");
-      }
-      // Auto-play voice if enabled
-      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
-        const lastIndex = updated.messages.length - 1;
-        const lastMessage = updated.messages[lastIndex];
-        if (lastMessage && lastMessage.role === "assistant") {
-          const messageId = `${updated.id}-${lastIndex}`;
-          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
-            // Silent fail - don't interrupt the chat flow
-          });
+      } else {
+        setAppState(AppState.COMPLETED);
+        announcePhase("complete");
+        // Auto-play voice if enabled
+        if (app.voiceEnabled && app.voiceAutoPlay) {
+          const lastIndex = updated.messages.length - 1;
+          const lastMessage = updated.messages[lastIndex];
+          if (lastMessage && lastMessage.role === "assistant") {
+            const messageId = `${updated.id}-${lastIndex}`;
+            synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
+              // Silent fail - don't interrupt the chat flow
+            });
+          }
         }
       }
     } catch (error) {
-      settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
       dropPendingReply();
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("error");
-      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       if (wasStopped && !received.trim()) {
-        setComposerSpectrum("idle");
+        setAppState(AppState.IDLE);
         return; // a deliberate stop before the first token, not a failure
       }
+      setAppState(AppState.ERROR, { error: String(error) });
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1869,23 +2076,21 @@
     const view = beginReplyBubble();
     const reply =
       "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
-    stats.phase = "reading";
-    setGenerating(true);
-    setComposerSpectrum("thinking");
-    stats.live = null;
-    refreshStats();
+    
+    if (!setAppState(AppState.THINKING)) return;
+    
     try {
       // The real engine takes a beat before its first token — hold the
       // Thinking… state long enough to see it in the preview too (and to
       // outlast one stats tick, so "Reading your message…" is observable).
       await new Promise((resolve) => setTimeout(resolve, 900));
-      stats.phase = "writing";
-      setComposerSpectrum("generating");
-      refreshStats();
+      
+      if (!setAppState(AppState.GENERATING)) return;
+      
       let typed = "";
       for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
         if (stopRequested) break; // Stop keeps whatever has been typed
-        await new Promise((resolve) => setTimeout(resolve, 26));
+        await new Promise((resolve) => setTimeout(resolve, 200));
         if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
         stats.live.tokens += 1;
         typed = reply.slice(0, upTo);
@@ -1902,42 +2107,33 @@
         content: stopRequested ? typed : reply,
       });
       settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
-      app.current = updated;
-      upsertSummary(updated);
-      renderConversation(updated);
-      renderSidebar();
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("completed");
-      dashLastError = null;
-      if (!wasStopped) announcePhase("complete");
-      if (wasStopped) toast("Stopped — the partial reply was kept.");
-      // Auto-play voice if enabled (preview mode)
-      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
-        const lastIndex = updated.messages.length - 1;
-        const lastMessage = updated.messages[lastIndex];
-        if (lastMessage && lastMessage.role === "assistant") {
-          const messageId = `${updated.id}-${lastIndex}`;
-          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {});
+      
+      if (wasStopped) {
+        setAppState(AppState.COMPLETED, { stopped: true, partial: typed.trim() });
+        toast("Stopped — the partial reply was kept.");
+      } else {
+        setAppState(AppState.COMPLETED);
+        announcePhase("complete");
+        // Auto-play voice if enabled (preview mode)
+        if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
+          const lastIndex = updated.messages.length - 1;
+          const lastMessage = updated.messages[lastIndex];
+          if (lastMessage && lastMessage.role === "assistant") {
+            const messageId = `${updated.id}-${lastIndex}`;
+            synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {});
+          }
         }
       }
     } catch (error) {
-      settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
       dropPendingReply();
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("error");
-      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       if (error === "Stopped before the reply began.") {
-        setComposerSpectrum("idle");
+        setAppState(AppState.IDLE);
         return; // a deliberate stop, not a failure — no error toast
       }
+      setAppState(AppState.ERROR, { error: String(error) });
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't get a reply.";
       toast(typeof error === "string" ? error : "Jerry couldn't get a reply.");
     }
   }
@@ -1948,7 +2144,7 @@
   // mirror the backend's plain-language errors.
   async function regenerateReply(index) {
     const conversation = app.current;
-    if (!conversation || app.busy || generating) return;
+    if (!conversation || app.state !== AppState.IDLE && app.state !== AppState.COMPLETED && app.state !== AppState.ERROR) return;
     const messages = conversation.messages || [];
     if (index < 0 || index >= messages.length) {
       toast("That reply doesn't exist in this conversation.");
@@ -1963,30 +2159,32 @@
       return;
     }
 
-    app.busy = true;
+    // Cancel any in-flight work
+    if (app.state !== AppState.IDLE && app.state !== AppState.COMPLETED && app.state !== AppState.ERROR) {
+      await cancelAllPending();
+    }
+
+    if (!setAppState(AppState.RECEIVING, { regenerating: true, regenIndex: index })) return;
+
     // Drop the old reply on screen so the pending bubble takes its
     // place. The copy on disk is untouched until a new reply arrives.
     conversation.messages = messages.slice(0, index);
     const view = beginReplyBubble();
     let received = "";
-    stats.phase = "reading";
-    setGenerating(true);
-    setComposerSpectrum("thinking");
-    stats.live = null;
-    refreshStats();
+    
+    if (!setAppState(AppState.THINKING)) return;
+    
     try {
       const Core = window.__TAURI__ && window.__TAURI__.core;
       const channel =
         Core && typeof Core.Channel === "function"
           ? new Core.Channel()
-          : { onmessage: null }; // browser preview: the mock ticks into this
+          : { onmessage: null };
       channel.onmessage = (delta) => {
         if (!stats.live) stats.live = { tokens: 0, startedAt: Date.now() };
         stats.live.tokens += 1;
-        if (stats.phase !== "writing") {
-          stats.phase = "writing";
-          setComposerSpectrum("generating");
-          refreshStats();
+        if (app.state === AppState.THINKING) {
+          setAppState(AppState.GENERATING);
         }
         received += delta;
         view.append(received);
@@ -1998,39 +2196,27 @@
         channel,
       });
       settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
-      app.current = updated;
-      upsertSummary(updated);
-      renderConversation(updated);
-      renderSidebar();
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("completed");
-      dashLastError = null;
-      if (!wasStopped) announcePhase("complete");
+      
       if (wasStopped) {
-        // A stopped regeneration always falls back to the reply it was
-        // replacing — a fragment never replaces a finished answer.
+        setAppState(AppState.COMPLETED, { stopped: true, partial: received.trim(), regenerating: true });
         toast("Stopped — the previous reply was kept.");
-      }
-      // Auto-play voice if enabled
-      if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
-        const lastIndex = updated.messages.length - 1;
-        const lastMessage = updated.messages[lastIndex];
-        if (lastMessage && lastMessage.role === "assistant") {
-          const messageId = `${updated.id}-${lastIndex}`;
-          synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
-            // Silent fail - don't interrupt the chat flow
-          });
+      } else {
+        setAppState(AppState.COMPLETED);
+        announcePhase("complete");
+        // Auto-play voice if enabled
+        if (app.voiceEnabled && app.voiceAutoPlay && !wasStopped) {
+          const lastIndex = updated.messages.length - 1;
+          const lastMessage = updated.messages[lastIndex];
+          if (lastMessage && lastMessage.role === "assistant") {
+            const messageId = `${updated.id}-${lastIndex}`;
+            synthesizeAndPlay(messageId, lastMessage.content, app.voiceDefaultVoice).catch(() => {
+              // Silent fail - don't interrupt the chat flow
+            });
+          }
         }
       }
     } catch (error) {
-      settleLiveSpeed();
-      stats.phase = null;
-      stats.live = null;
-      refreshStats();
       // The old reply is still on disk — a failed regenerate never
       // touches it — so re-read the conversation to put it back on
       // screen in place of the pending bubble.
@@ -2043,16 +2229,13 @@
         dropPendingReply();
       }
       const wasStopped = stopRequested;
-      setGenerating(false);
-      setComposerSpectrum("error");
-      dashLastError = typeof error === "string" ? error : "Jerry couldn't regenerate that reply.";
       if (wasStopped && !received.trim()) {
-        setComposerSpectrum("idle");
+        setAppState(AppState.IDLE);
         return; // a deliberate stop, not a failure
       }
+      setAppState(AppState.ERROR, { error: String(error) });
+      dashLastError = typeof error === "string" ? error : "Jerry couldn't regenerate that reply.";
       toast(typeof error === "string" ? error : "Jerry couldn't regenerate that reply.");
-    } finally {
-      app.busy = false;
     }
   }
 
@@ -2134,12 +2317,21 @@
     const popover = $("popover");
     const anchor = $("modelChip").getBoundingClientRect();
     const width = popover.offsetWidth || 236;
+    const height = popover.offsetHeight || 220;
     const left = Math.min(
       Math.max(12, anchor.left),
       window.innerWidth - width - 12,
     );
+    // The chip lives in the topbar, so the menu drops DOWN below it.
+    // The old "bottom:" math put the menu above the window's top edge
+    // (fully off-screen); clamp instead so short windows still fit.
+    const top = Math.min(
+      anchor.bottom + 8,
+      Math.max(12, window.innerHeight - height - 12),
+    );
     popover.style.left = `${left}px`;
-    popover.style.bottom = `${Math.max(12, window.innerHeight - anchor.top + 8)}px`;
+    popover.style.top = `${top}px`;
+    popover.style.bottom = "auto";
   }
 
   function togglePopover() {
@@ -2654,7 +2846,13 @@
     updateVoiceUI();
     
     $("genOverlay").hidden = false;
-    $("genDone").focus();
+    // Focus without scrolling: .gen-card is the scroll container, and
+    // focusing the bottom Done button would open the dialog already
+    // scrolled past Appearance. (preventScroll + explicit reset for
+    // engines that ignore the option.)
+    $("genDone").focus({ preventScroll: true });
+    const genCard = $("genOverlay").querySelector(".gen-card");
+    if (genCard) genCard.scrollTop = 0;
   }
 
   function closeGeneral() {
@@ -2804,6 +3002,15 @@
 
   function wireEvents() {
     $("gateForm").addEventListener("submit", handleGateSubmit);
+    // Show/hide the passcode on the unlock screen (designsystem §6).
+    $("passcodePeek").addEventListener("click", () => {
+      const input = $("passcode");
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      $("passcodePeek").textContent = showing ? "Show passcode" : "Hide passcode";
+      $("passcodePeek").setAttribute("aria-pressed", String(!showing));
+      input.focus();
+    });
 
     $("chooseFileBtn").addEventListener("click", chooseModelFile);
     $("wizardNext").addEventListener("click", advanceWizard);
@@ -3311,7 +3518,7 @@
             return null;
           case "unlock_app":
             if (passcodeHash && fnv(args.passcode || "") !== passcodeHash) {
-              throw "That passcode doesn't look right. Please try again.";
+              throw "That passcode didn't work. Try again.";
             }
             return snapshot();
           case "get_free_space":
@@ -3474,6 +3681,47 @@
             mockStopped = true;
             return null;
           }
+          case "chat_reply": {
+            // Preview: stream a canned reply through the channel
+            const conversation = conversations.get(args.id);
+            if (!conversation) throw "Conversation not found.";
+            const reply = "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
+            const channel = args.channel;
+            mockStopped = false;
+            // Also respect stopRequested from the frontend (exposed via window.__JERRY_STOP_REQUESTED)
+            window.__JERRY_STOP_REQUESTED = false;
+            if (channel && typeof channel.onmessage === "function") {
+              let sent = 0;
+              for (let upTo = 3; upTo <= reply.length + 2; upTo += 3) {
+                if (mockStopped || window.__JERRY_STOP_REQUESTED) break;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+                if (mockStopped || window.__JERRY_STOP_REQUESTED) break;
+                const chunk = reply.slice(sent, upTo);
+                sent = upTo;
+                channel.onmessage(chunk);
+              }
+            }
+            // Stopped: write nothing at all
+            const content = (mockStopped || window.__JERRY_STOP_REQUESTED) ? null : reply;
+            if (content) {
+              conversation.messages.push({ role: "assistant", content, ts: now() });
+              recordMockRequest(true);
+              conversation.updated = now();
+              persist();
+            }
+            return clone(conversation);
+          }
+          case "chat_reply_quiet": {
+            // Preview: return a canned reply without streaming
+            const conversation = conversations.get(args.id);
+            if (!conversation) throw "Conversation not found.";
+            const reply = "This is a preview of Jerry's reply — it's typed out here so you can see the flow. Inside the app, a local model answers for real.";
+            conversation.messages.push({ role: "assistant", content: reply, ts: now() });
+            recordMockRequest(true);
+            conversation.updated = now();
+            persist();
+            return clone(conversation);
+          }
           case "regenerate_reply": {
             const conversation = conversations.get(args.id);
             if (!conversation) throw "Conversation not found.";
@@ -3497,12 +3745,12 @@
             mockStopped = false;
             if (channel && typeof channel.onmessage === "function") {
               // Incremental deltas, exactly what the real stream sends.
+              // Slower in preview so tests can interact with the stop button.
               let sent = 0;
               for (let upTo = 3; upTo <= fresh.length + 2; upTo += 3) {
-                if (mockStopped) break;
-                await new Promise((resolve) => setTimeout(resolve, 24));
-                // A stop that arrived during the wait still counts.
-                if (mockStopped) break;
+                if (mockStopped || window.__JERRY_STOP_REQUESTED) break;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+                if (mockStopped || window.__JERRY_STOP_REQUESTED) break;
                 const chunk = fresh.slice(sent, upTo);
                 sent = upTo;
                 kept += chunk;
