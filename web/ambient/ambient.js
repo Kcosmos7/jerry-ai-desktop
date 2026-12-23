@@ -251,19 +251,22 @@
 
   Particle.prototype.render = function(ctx, dpr) {
     if (this.dead || this.opacity <= 0) return;
-    var x = this.pos.x * dpr;
-    var y = this.pos.y * dpr;
-    var size = this.size * dpr;
+    // The context is already scaled to device pixels by _resize's
+    // setTransform — multiplying by dpr here as well would draw
+    // everything at dpr² (off-canvas on HiDPI displays).
+    var x = this.pos.x;
+    var y = this.pos.y;
+    var size = this.size;
 
     if (this.trail.length > 1) {
       ctx.beginPath();
-      ctx.moveTo(this.trail[0].x * dpr, this.trail[0].y * dpr);
+      ctx.moveTo(this.trail[0].x, this.trail[0].y);
       for (var i = 1; i < this.trail.length; i++) {
         var t = this.trail[i];
         var alpha = t.life * this.baseOpacity * 0.3 * (1 - i / this.trail.length);
         ctx.strokeStyle = 'hsla(' + this.hue + ', ' + this.saturation + '%, ' + this.lightness + '%, ' + alpha + ')';
         ctx.lineWidth = Math.max(0.5, size * 0.5 * (1 - i / this.trail.length));
-        ctx.lineTo(t.x * dpr, t.y * dpr);
+        ctx.lineTo(t.x, t.y);
       }
       ctx.stroke();
     }
@@ -357,6 +360,18 @@
         self.release(self.activeParticles[i]);
       }
     }
+    // Particles live for a fixed span and then die; keep the
+    // population at the level the current state asked for so the
+    // animation never thins out to nothing between state changes.
+    while (
+      this.targetCount !== undefined &&
+      this.activeParticles.length < this.targetCount &&
+      this.activeParticles.length < this.maxParticles
+    ) {
+      var x = Math.random() * this.bounds.width;
+      var y = Math.random() * this.bounds.height;
+      this.acquire(x, y, this.targetOptions || {});
+    }
   };
 
   ParticlePool.prototype.renderAll = function(ctx, dpr) {
@@ -371,6 +386,8 @@
   ParticlePool.prototype.setBounds = function(bounds) { this.bounds = bounds; };
 
   ParticlePool.prototype.setTargetCount = function(count, options) {
+    this.targetCount = count;
+    this.targetOptions = options;
     var current = this.activeParticles.length;
     if (count > current) {
       for (var i = 0; i < count - current; i++) {
@@ -419,7 +436,9 @@
         self.audioContext = new (window.AudioContext || window.webkitAudioContext)();
         var resume = function() {
           if (self.audioContext.state === 'suspended') {
-            self.audioContext.resume().then(function() { resolve(true); });
+            // A rejection (context closed, no user gesture yet) must
+            // not hang the caller — report "not running" instead.
+            self.audioContext.resume().then(function() { resolve(true); }, function() { resolve(false); });
           } else {
             resolve(true);
           }
@@ -637,6 +656,10 @@
 
     this._initCanvas();
     this._initSystems();
+    // _initCanvas sizes the canvas, but the flow field and particle
+    // pool only exist after _initSystems — run the full resize once
+    // all three are in place.
+    this._resize();
     this._setupEventListeners();
     this._startLoop();
   }
@@ -735,9 +758,13 @@
     this.canvas.style.width = rect.width + 'px';
     this.canvas.style.height = rect.height + 'px';
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.flowField.resize(rect.width, rect.height);
-    this.particlePool.setBounds(this.bounds);
-    this._ensureParticlesForState(this.currentState);
+    // The first resize runs from _initCanvas, before the systems
+    // exist; the constructor re-runs this once they're constructed.
+    if (this.flowField) this.flowField.resize(rect.width, rect.height);
+    if (this.particlePool) {
+      this.particlePool.setBounds(this.bounds);
+      this._ensureParticlesForState(this.currentState);
+    }
   };
 
   AmbientController.prototype._ensureParticlesForState = function(stateName) {
@@ -824,9 +851,13 @@
     this.canvas.style.width = rect.width + 'px';
     this.canvas.style.height = rect.height + 'px';
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.flowField.resize(rect.width, rect.height);
-    this.particlePool.setBounds(this.bounds);
-    this._ensureParticlesForState(this.currentState);
+    // The first resize runs from _initCanvas, before the systems
+    // exist; the constructor re-runs this once they're constructed.
+    if (this.flowField) this.flowField.resize(rect.width, rect.height);
+    if (this.particlePool) {
+      this.particlePool.setBounds(this.bounds);
+      this._ensureParticlesForState(this.currentState);
+    }
   };
 
   AmbientController.prototype._ensureParticlesForState = function(stateName) {
@@ -913,9 +944,13 @@
     this.canvas.style.width = rect.width + 'px';
     this.canvas.style.height = rect.height + 'px';
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.flowField.resize(rect.width, rect.height);
-    this.particlePool.setBounds(this.bounds);
-    this._ensureParticlesForState(this.currentState);
+    // The first resize runs from _initCanvas, before the systems
+    // exist; the constructor re-runs this once they're constructed.
+    if (this.flowField) this.flowField.resize(rect.width, rect.height);
+    if (this.particlePool) {
+      this.particlePool.setBounds(this.bounds);
+      this._ensureParticlesForState(this.currentState);
+    }
   };
 
   AmbientController.prototype._ensureParticlesForState = function(stateName) {
@@ -1002,9 +1037,13 @@
     this.canvas.style.width = rect.width + 'px';
     this.canvas.style.height = rect.height + 'px';
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.flowField.resize(rect.width, rect.height);
-    this.particlePool.setBounds(this.bounds);
-    this._ensureParticlesForState(this.currentState);
+    // The first resize runs from _initCanvas, before the systems
+    // exist; the constructor re-runs this once they're constructed.
+    if (this.flowField) this.flowField.resize(rect.width, rect.height);
+    if (this.particlePool) {
+      this.particlePool.setBounds(this.bounds);
+      this._ensureParticlesForState(this.currentState);
+    }
   };
 
   AmbientController.prototype._ensureParticlesForState = function(stateName) {
@@ -1089,11 +1128,18 @@
     this.canvas.width = rect.width * this.dpr;
     this.canvas.height = rect.height * this.dpr;
     this.canvas.style.width = rect.width + 'px';
-    this.canvas.height = rect.height + 'px';
+    // NB: this must be style.height — assigning "722.5px" to the
+    // height *attribute* parses as NaN and collapses the drawing
+    // buffer to 0, leaving the animation invisible.
+    this.canvas.style.height = rect.height + 'px';
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.flowField.resize(rect.width, rect.height);
-    this.particlePool.setBounds(this.bounds);
-    this._ensureParticlesForState(this.currentState);
+    // The first resize runs from _initCanvas, before the systems
+    // exist; the constructor re-runs this once they're constructed.
+    if (this.flowField) this.flowField.resize(rect.width, rect.height);
+    if (this.particlePool) {
+      this.particlePool.setBounds(this.bounds);
+      this._ensureParticlesForState(this.currentState);
+    }
   };
 
   AmbientController.prototype._ensureParticlesForState = function(stateName) {
@@ -1262,6 +1308,17 @@
 
   AmbientController.prototype._onVisibilityChange = function() {
     this._setRunning(!document.hidden && this.isVisible && !this.prefersReducedMotion);
+  };
+
+  // Kick off the animation loop (the IntersectionObserver keeps it in
+  // step with visibility afterwards). Reduced motion gets one static
+  // frame instead of a running loop.
+  AmbientController.prototype._startLoop = function() {
+    if (this.prefersReducedMotion) {
+      this._renderStaticFrame();
+      return;
+    }
+    this._setRunning(this.isVisible && !document.hidden);
   };
 
   AmbientController.prototype._setRunning = function(running) {

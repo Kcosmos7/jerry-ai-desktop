@@ -324,31 +324,56 @@
     <div class="gen-group">
       <span class="adv-label">Interface</span>
       <label class="gen-check">
-        <input id="genStatsDefault" type="checkbox" />
+        <input id="genStatsDefault" type="checkbox" role="switch" />
         Show the performance sidebar by default
       </label>
       <p class="adv-hint">Motion is set by your system.</p>
     </div>
 
     <div class="gen-group">
+      <span class="adv-label" id="genAmbientLabel">Ambient animation</span>
+      <label class="gen-check">
+        <input id="genAmbientEnabled" type="checkbox" role="switch" />
+        Show the flowing animation behind the chat
+      </label>
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genAmbientIntensityLabel">Intensity</span>
+        <div class="seg" role="radiogroup" aria-labelledby="genAmbientIntensityLabel">
+          <button type="button" role="radio" data-ambient="subtle" aria-checked="false">Subtle</button>
+          <button type="button" role="radio" data-ambient="normal" aria-checked="true">Normal</button>
+          <button type="button" role="radio" data-ambient="expressive" aria-checked="false">Expressive</button>
+        </div>
+      </div>
+      <p class="adv-hint" id="genAmbientMotion">Motion follows your system setting.</p>
+    </div>
+
+    <div class="gen-group">
       <span class="adv-label">Web Search</span>
       <label class="gen-check">
-        <input id="genWebSearch" type="checkbox" />
+        <input id="genWebSearch" type="checkbox" role="switch" />
         Enable web search (DuckDuckGo → Bing → Google fallback)
       </label>
       <p class="adv-hint">When enabled, the search button appears in the composer. Results are sent with your next message as context.</p>
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genSearchMaxLabel">Results per search</span>
+        <div class="seg" role="radiogroup" aria-labelledby="genSearchMaxLabel">
+          <button type="button" role="radio" data-searchmax="3" aria-checked="false">3</button>
+          <button type="button" role="radio" data-searchmax="5" aria-checked="false">5</button>
+          <button type="button" role="radio" data-searchmax="8" aria-checked="true">8</button>
+        </div>
+      </div>
     </div>
 
     <div class="gen-group">
       <span class="adv-label">Voice</span>
       <label class="gen-check">
-        <input id="genVoiceEnabled" type="checkbox" />
+        <input id="genVoiceEnabled" type="checkbox" role="switch" />
         Enable voice replies
       </label>
       <p class="adv-hint" id="genVoiceHint" hidden>Download the voice model (~66 MB) to enable voice.</p>
 
       <label class="gen-check">
-        <input id="genVoiceAutoPlay" type="checkbox" />
+        <input id="genVoiceAutoPlay" type="checkbox" role="switch" />
         Auto-play voice on new replies
       </label>
       <p class="adv-hint">Automatically speak each reply when it finishes.</p>
@@ -364,8 +389,13 @@
 
       <div class="gen-voice-row">
         <span class="adv-label" id="genVolumeLabel">Volume</span>
-        <input id="genVoiceVolume" type="range" min="0" max="1" step="0.1" value="1" />
+        <input id="genVoiceVolume" type="range" min="0" max="1" step="0.1" value="1" aria-labelledby="genVolumeLabel" />
         <output id="genVoiceVolumeOut" for="genVoiceVolume">100%</output>
+      </div>
+
+      <div class="gen-voice-row" id="genAudioDeviceRow" hidden>
+        <span class="adv-label" id="genAudioDeviceLabel">Playback device</span>
+        <select id="genAudioDevice" class="gen-select" aria-labelledby="genAudioDeviceLabel"></select>
       </div>
 
       <button id="genVoiceDownload" class="btn-ghost" type="button" hidden>Download voice model (~66 MB)</button>
@@ -387,6 +417,7 @@
       <button id="genAdvancedOpen" class="btn-ghost" type="button">Open advanced settings</button>
     </div>
 
+    <button id="genReset" class="btn-ghost gen-reset" type="button">Reset settings to defaults</button>
     <div id="genError" class="gate-error" role="alert" hidden></div>
     <button id="genDone" class="btn-primary" type="button">Done</button>
     <button id="genClose" class="dl-x" type="button" aria-label="Close">&times;</button>

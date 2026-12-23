@@ -93,6 +93,167 @@ pub struct Config {
     /// persists here; the dynamic-context logic reads it to size the engine.
     #[serde(default)]
     pub target_ctx: Option<u32>,
+
+    // ---- User preferences, loaded by `get_settings` (Stage 13) ----
+    // Every field carries a `default` so config files written before the
+    // settings screens existed keep parsing — that default IS the
+    // migration: old installs come up with these defaults and the next
+    // save writes them out.
+
+    /// Web search button offered in the composer.
+    #[serde(default = "default_web_search_enabled")]
+    pub web_search_enabled: bool,
+    /// How many results a search may return (held to 1..=8 on save).
+    #[serde(default = "default_search_max_results")]
+    pub search_max_results: u8,
+    /// Whether the performance sidebar starts open (matches the frontend's
+    /// old localStorage default: on unless the user turned it off).
+    #[serde(default = "default_stats_default")]
+    pub stats_default: bool,
+    /// Ambient animation around the chat area.
+    #[serde(default = "default_ambient_enabled")]
+    pub ambient_enabled: bool,
+    /// Ambient strength: `"subtle"`, `"normal"` or `"expressive"`.
+    #[serde(default = "default_ambient_intensity")]
+    pub ambient_intensity: String,
+    /// Voice output available at all.
+    #[serde(default = "default_voice_enabled")]
+    pub voice_enabled: bool,
+    /// Speak each finished reply without being asked.
+    #[serde(default = "default_voice_auto_play")]
+    pub voice_auto_play: bool,
+    /// Which voice to use: `"builtin"` or `"jerryv2"`.
+    #[serde(default = "default_voice_default")]
+    pub voice_default: String,
+    /// Playback volume, 0.0..=1.0.
+    #[serde(default = "default_voice_volume")]
+    pub voice_volume: f32,
+    /// Output device the user picked ("" = whatever the system uses).
+    #[serde(default = "default_voice_sink_id")]
+    pub voice_sink_id: String,
+}
+
+/* ---- defaults for the user preferences above (see `Config`) ---- */
+
+fn default_web_search_enabled() -> bool {
+    // ON: search has shipped enabled-by-default since Stage 10 — a fresh
+    // install (and every pre-Stage-13 config) must keep that behavior.
+    true
+}
+
+fn default_search_max_results() -> u8 {
+    8
+}
+
+fn default_stats_default() -> bool {
+    true
+}
+
+fn default_ambient_enabled() -> bool {
+    true
+}
+
+fn default_ambient_intensity() -> String {
+    "normal".to_string()
+}
+
+fn default_voice_enabled() -> bool {
+    false
+}
+
+fn default_voice_auto_play() -> bool {
+    false
+}
+
+fn default_voice_default() -> String {
+    "builtin".to_string()
+}
+
+fn default_voice_volume() -> f32 {
+    1.0
+}
+
+fn default_voice_sink_id() -> String {
+    String::new()
+}
+
+/// The user preferences the settings screens read and write: web search,
+/// performance sidebar, ambient animation, and voice. Snake_case JSON
+/// names, one per `Config` field of the same name. Out-of-range values
+/// are corrected on save ([`UserSettings::sanitized`]), never rejected —
+/// a settings screen must not be able to fail with an error the user
+/// can't act on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct UserSettings {
+    pub web_search_enabled: bool,
+    pub search_max_results: u8,
+    pub stats_default: bool,
+    pub ambient_enabled: bool,
+    pub ambient_intensity: String,
+    pub voice_enabled: bool,
+    pub voice_auto_play: bool,
+    pub voice_default: String,
+    pub voice_volume: f32,
+    pub voice_sink_id: String,
+}
+
+impl Config {
+    /// The user preferences stored in this config, as the settings
+    /// screens see them.
+    pub fn user_settings(&self) -> UserSettings {
+        UserSettings {
+            web_search_enabled: self.web_search_enabled,
+            search_max_results: self.search_max_results,
+            stats_default: self.stats_default,
+            ambient_enabled: self.ambient_enabled,
+            ambient_intensity: self.ambient_intensity.clone(),
+            voice_enabled: self.voice_enabled,
+            voice_auto_play: self.voice_auto_play,
+            voice_default: self.voice_default.clone(),
+            voice_volume: self.voice_volume,
+            voice_sink_id: self.voice_sink_id.clone(),
+        }
+    }
+}
+
+impl UserSettings {
+    /// Coerce every value into the range the app actually supports:
+    /// results 1..=8, intensity/voice from their known sets, volume
+    /// 0.0..=1.0 (NaN becomes full volume), device id at most 256
+    /// characters. Booleans pass through untouched.
+    pub fn sanitized(mut self) -> UserSettings {
+        self.search_max_results = self.search_max_results.clamp(1, 8);
+        if !matches!(self.ambient_intensity.as_str(), "subtle" | "normal" | "expressive") {
+            self.ambient_intensity = "normal".to_string();
+        }
+        if !matches!(self.voice_default.as_str(), "builtin" | "jerryv2") {
+            self.voice_default = "builtin".to_string();
+        }
+        self.voice_volume = if self.voice_volume.is_nan() {
+            1.0
+        } else {
+            self.voice_volume.clamp(0.0, 1.0)
+        };
+        if self.voice_sink_id.chars().count() > 256 {
+            self.voice_sink_id = self.voice_sink_id.chars().take(256).collect();
+        }
+        self
+    }
+
+    /// Write these preferences into `config`, sanitized on the way in.
+    pub fn apply_to(self, config: &mut Config) {
+        let settings = self.sanitized();
+        config.web_search_enabled = settings.web_search_enabled;
+        config.search_max_results = settings.search_max_results;
+        config.stats_default = settings.stats_default;
+        config.ambient_enabled = settings.ambient_enabled;
+        config.ambient_intensity = settings.ambient_intensity;
+        config.voice_enabled = settings.voice_enabled;
+        config.voice_auto_play = settings.voice_auto_play;
+        config.voice_default = settings.voice_default;
+        config.voice_volume = settings.voice_volume;
+        config.voice_sink_id = settings.voice_sink_id;
+    }
 }
 
 /// Cache-quantization values the engine accepts, plus `"auto"` meaning
@@ -244,6 +405,16 @@ impl Store {
             canary,
             kv_quant: None,
             target_ctx: None,
+            web_search_enabled: default_web_search_enabled(),
+            search_max_results: default_search_max_results(),
+            stats_default: default_stats_default(),
+            ambient_enabled: default_ambient_enabled(),
+            ambient_intensity: default_ambient_intensity(),
+            voice_enabled: default_voice_enabled(),
+            voice_auto_play: default_voice_auto_play(),
+            voice_default: default_voice_default(),
+            voice_volume: default_voice_volume(),
+            voice_sink_id: default_voice_sink_id(),
         };
         self.save_config(&config)?;
         Ok((master, config))
@@ -971,6 +1142,97 @@ mod tests {
         assert!(!valid_kv_quant("banana"));
         assert!(!valid_kv_quant("--cache-type-k f32"));
         let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    /// The settings as a brand-new install gets them — the defaults every
+    /// pre-Stage-13 config file must fall back to.
+    fn default_settings() -> UserSettings {
+        UserSettings {
+            web_search_enabled: true,
+            search_max_results: 8,
+            stats_default: true,
+            ambient_enabled: true,
+            ambient_intensity: "normal".to_string(),
+            voice_enabled: false,
+            voice_auto_play: false,
+            voice_default: "builtin".to_string(),
+            voice_volume: 1.0,
+            voice_sink_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn settings_default_when_missing_from_a_pre_stage13_config() {
+        // A config written before the settings screens existed holds only
+        // the older fields — it must still parse, and every preference
+        // must come back at its default.
+        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{"gemma":"/m/g.gguf"},"canary":"c","kv_quant":"q8_0","target_ctx":4096}"#;
+        let parsed: Config = serde_json::from_str(legacy).expect("pre-stage-13 config parses");
+        assert_eq!(parsed.user_settings(), default_settings());
+        // The migration doesn't disturb the older settings either.
+        assert_eq!(parsed.kv_quant.as_deref(), Some("q8_0"));
+        assert_eq!(parsed.target_ctx, Some(4096));
+    }
+
+    #[test]
+    fn user_settings_round_trip_through_the_config_file() {
+        let store = temp_store("settings");
+        let (_master, mut config) = store.create_config("1234").expect("config");
+
+        let settings = UserSettings {
+            web_search_enabled: false,
+            search_max_results: 5,
+            stats_default: false,
+            ambient_enabled: false,
+            ambient_intensity: "subtle".to_string(),
+            voice_enabled: true,
+            voice_auto_play: true,
+            voice_default: "jerryv2".to_string(),
+            voice_volume: 0.4,
+            voice_sink_id: "speaker-1".to_string(),
+        };
+        settings.clone().apply_to(&mut config);
+        store.save_config(&config).expect("save");
+
+        let reloaded = store.read_config().expect("read back").user_settings();
+        assert_eq!(reloaded, settings);
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn settings_sanitize_out_of_range_values_instead_of_rejecting() {
+        // Every field pushed past its range comes back corrected.
+        let mut wild = default_settings();
+        wild.ambient_intensity = "wild".to_string();
+        wild.voice_volume = 1.7;
+        wild.search_max_results = 99;
+        wild.voice_default = "x".to_string();
+        wild.voice_sink_id = "z".repeat(300);
+        let clean = wild.sanitized();
+        assert_eq!(clean.ambient_intensity, "normal");
+        assert_eq!(clean.voice_volume, 1.0);
+        assert_eq!(clean.search_max_results, 8);
+        assert_eq!(clean.voice_default, "builtin");
+        assert_eq!(clean.voice_sink_id.chars().count(), 256);
+
+        // The low end clamps too, and a missing volume becomes full.
+        let mut low = default_settings();
+        low.voice_volume = -0.2;
+        low.search_max_results = 0;
+        let clean = low.sanitized();
+        assert_eq!(clean.voice_volume, 0.0);
+        assert_eq!(clean.search_max_results, 1);
+
+        let mut nan = default_settings();
+        nan.voice_volume = f32::NAN;
+        assert_eq!(nan.sanitized().voice_volume, 1.0);
+
+        // Known-good values pass through untouched.
+        let mut good = default_settings();
+        good.ambient_intensity = "expressive".to_string();
+        good.voice_default = "jerryv2".to_string();
+        good.voice_volume = 0.4;
+        assert_eq!(good.clone().sanitized(), good);
     }
 
     #[test]

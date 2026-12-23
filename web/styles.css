@@ -985,6 +985,60 @@ body:not(.stats-on) #stats {
 .gen-card .btn-primary { width: 100%; margin-top: 4px; }
 .gen-card #genError { text-align: center; }
 
+/* ---- Stage 13 — settings controls ---- */
+
+/* A select that matches .gate-input's field treatment: same border, radius,
+   type scale and focus ring as every other control in the dialog. The native
+   arrow stays (color-scheme on :root themes it per theme). */
+.gen-select {
+  min-height: var(--h-input);
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-btn);
+  background-color: var(--bg);
+  font-family: var(--font-ui);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color var(--t-hover) var(--ease),
+              box-shadow var(--t-hover) var(--ease);
+}
+.gen-select:hover {
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--line));
+}
+.gen-select:focus {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.gen-select:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+/* Reset sits apart from the last group and reads as secondary next to Done
+   (which is .btn-primary, full width — reset matches that width). */
+.gen-reset {
+  display: flex;
+  width: 100%;
+  margin-top: 6px;   /* on top of the last .gen-group's 18px bottom margin */
+  margin-bottom: 10px;
+}
+/* Confirming state: label turns to the danger token (both themes define
+   --error). Specificity beats .btn-ghost:hover's color. */
+.gen-reset.is-confirming,
+.gen-reset.is-confirming:hover { color: var(--error); }
+
+/* Voice-row layout was built for label + slider; the new rows hold a seg or
+   a select — give those the same "fill the row" treatment the slider has.
+   (.gen-voice-row .seg already stretches segs; this covers the select.) */
+.gen-voice-row .gen-select { flex: 1; min-width: 170px; max-width: 100%; }
+/* Neutralise .adv-label's bottom margin inside flex rows so label and control
+   sit on the same center line. */
+.gen-voice-row > .adv-label { margin-bottom: 0; }
+/* .gen-voice-row is display:flex, which would otherwise beat the UA's [hidden]
+   — the playback-device row must stay hidden until JS reveals it. */
+#genAudioDeviceRow[hidden] { display: none; }
+
 /* ---- advanced dashboard shell (Screen H) — filled by dashboard.js ---- */
 .dash-root { min-height: 140px; }
 .dash-root .dash-empty {

@@ -114,6 +114,15 @@ const ENGINES: &[Engine] = &[Engine::DuckDuckGo, Engine::Bing, Engine::Google];
 const MAX_RESULTS: usize = 8;
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How many results a search may return: the caller's choice held to
+/// `1..=MAX_RESULTS`, with `None` meaning "the default". The cap is
+/// deliberately not user-tunable beyond that — 8 is the most a reply
+/// cites well. (The 2s spacing between requests and the 15s timeouts
+/// are safety guards and are never configurable.)
+pub fn clamp_max_results(v: Option<usize>) -> usize {
+    v.unwrap_or(MAX_RESULTS).clamp(1, MAX_RESULTS)
+}
+
 fn enforce_rate_limit() -> Result<(), SearchError> {
     let mut last = RATE_LIMITER.lock().unwrap();
     let elapsed = last.elapsed();
@@ -205,10 +214,15 @@ async fn search_engine(engine: Engine, query: &str) -> Result<Vec<SearchResult>,
     Ok(results)
 }
 
-pub async fn search_web(query: &str) -> Result<SearchResponse, SearchError> {
+pub async fn search_web(
+    query: &str,
+    max_results: Option<usize>,
+) -> Result<SearchResponse, SearchError> {
     if query.trim().is_empty() {
         return Err(SearchError::Parse("empty query".into()));
     }
+
+    let cap = clamp_max_results(max_results);
 
     enforce_rate_limit()?;
 
@@ -217,6 +231,8 @@ pub async fn search_web(query: &str) -> Result<SearchResponse, SearchError> {
     for engine in ENGINES {
         match search_engine(*engine, query).await {
             Ok(results) if !results.is_empty() => {
+                let mut results = results;
+                results.truncate(cap);
                 return Ok(SearchResponse {
                     query: query.to_string(),
                     results,
@@ -268,10 +284,18 @@ mod tests {
         assert!(res.is_ok());
     }
 
+    #[test]
+    fn max_results_clamp_holds_the_cap_between_1_and_8() {
+        assert_eq!(clamp_max_results(None), 8);
+        assert_eq!(clamp_max_results(Some(0)), 1);
+        assert_eq!(clamp_max_results(Some(50)), 8);
+        assert_eq!(clamp_max_results(Some(5)), 5);
+    }
+
     #[tokio::test]
     #[ignore]
     async fn test_full_search_fallback() {
-        let res = search_web("rust programming language").await;
+        let res = search_web("rust programming language", None).await;
         assert!(res.is_ok());
         let resp = res.unwrap();
         assert!(!resp.results.is_empty());

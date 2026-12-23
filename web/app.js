@@ -476,6 +476,7 @@
     stateMeta: {},
     // Web search state
     webSearchEnabled: true,
+    searchMax: 8,
     searchResults: null,
     searchQuery: null,
     searchPanelOpen: false,
@@ -484,9 +485,13 @@
     voiceAutoPlay: false,
     voiceDefaultVoice: "builtin",
     voiceVolume: 1.0,
+    voiceSink: "",
     audioContext: null,
     voiceCache: new Map(),
     currentVoicePlayback: null,
+    // Ambient animation state (Stage 13)
+    ambientEnabled: true,
+    ambientIntensity: "normal",
   };
 
   /* ---------------- small helpers ---------------- */
@@ -579,6 +584,13 @@
   function ensureAudioContext() {
     if (!app.audioContext) {
       app.audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      // A playback device chosen in Settings follows the context it
+      // belongs to, so route every freshly created context to it.
+      if (app.voiceSink && typeof app.audioContext.setSinkId === "function") {
+        app.audioContext.setSinkId(app.voiceSink).catch(() => {
+          /* the device is gone — the system default keeps working */
+        });
+      }
     }
     if (app.audioContext.state === "suspended") {
       app.audioContext.resume();
@@ -785,20 +797,15 @@
     }
   }
 
-  // Load voice settings from localStorage
+  // Load voice settings from the shared settings store (localStorage
+  // mirrors whatever the backend holds, so this stays synchronous).
   function loadVoiceSettings() {
-    try {
-      app.voiceEnabled = localStorage.getItem("jerry.voiceEnabled") === "true";
-      app.voiceAutoPlay = localStorage.getItem("jerry.voiceAutoPlay") === "true";
-      app.voiceDefaultVoice = localStorage.getItem("jerry.voiceDefaultVoice") || "builtin";
-      app.voiceVolume = parseFloat(localStorage.getItem("jerry.voiceVolume")) || 1.0;
-    } catch {
-      // Defaults
-      app.voiceEnabled = false;
-      app.voiceAutoPlay = false;
-      app.voiceDefaultVoice = "builtin";
-      app.voiceVolume = 1.0;
-    }
+    const stored = readStoredSettings();
+    app.voiceEnabled = stored.voice_enabled;
+    app.voiceAutoPlay = stored.voice_auto_play;
+    app.voiceDefaultVoice = stored.voice_default;
+    app.voiceVolume = stored.voice_volume;
+    app.voiceSink = stored.voice_sink_id;
   }
 
   // Download voice assets with progress
@@ -836,16 +843,10 @@
     }
   }
 
-  // Save voice settings to localStorage
+  // Save voice settings through the shared save path (backend first,
+  // localStorage mirror always) — one write covers every key.
   function saveVoiceSettings() {
-    try {
-      localStorage.setItem("jerry.voiceEnabled", String(app.voiceEnabled));
-      localStorage.setItem("jerry.voiceAutoPlay", String(app.voiceAutoPlay));
-      localStorage.setItem("jerry.voiceDefaultVoice", app.voiceDefaultVoice);
-      localStorage.setItem("jerry.voiceVolume", String(app.voiceVolume));
-    } catch {
-      // Ignore storage errors
-    }
+    return saveUserSettings();
   }
 
   // Update voice UI based on enabled state
@@ -1202,30 +1203,61 @@
     setTimeout(() => $("input").focus(), 120);
     // Non-blocking update check after the app is fully visible.
     if (hasTauri) checkForUpdate();
-    
-    // Initialize ambient animation after app is fully visible
-    if (hasTauri) initAmbient();
+
+    // Settings can only be read from the backend once unlocked, so the
+    // ambient animation starts after they land — browser preview
+    // included (the module is present either way).
+    loadUserSettings().finally(() => initAmbient());
   }
 
-  // Initialize ambient animation module
+  // (Re)attach the ambient animation behind the chat. Safe to call
+  // again: an existing controller is destroyed first, and a persisted
+  // "off" leaves no canvas behind at all.
   async function initAmbient() {
-    if (!window.attachAmbient) return;
+    if (!window.JerryAmbient || typeof window.JerryAmbient.attach !== "function") return;
+    if (app.ambient) {
+      app.ambient.destroy();
+      app.ambient = null;
+    }
+    if (!app.ambientEnabled) return;
     try {
       const chatScroller = $("chatScroller");
       if (!chatScroller) return;
-      
-      app.ambient = window.attachAmbient(chatScroller, {
-        intensity: 'normal'
+
+      app.ambient = window.JerryAmbient.attach(chatScroller, {
+        intensity: app.ambientIntensity || "normal"
       });
-      
+
       // Initialize audio analyzer for voice playback
       await app.ambient.initAudio();
-      
+
       // Set initial state
       app.ambient.setState('idle');
     } catch (error) {
       console.warn('Failed to initialize ambient animation:', error);
+      if (app.ambient) {
+        app.ambient.destroy();
+        app.ambient = null;
+      } else {
+        // A controller that failed part-way can leave its canvas behind.
+        const host = $("chatScroller");
+        const stray = host && host.querySelector("#ambient-canvas");
+        if (stray) stray.remove();
+      }
     }
+  }
+
+  // The Ambient animation toggle: attach on enable, tear down (canvas
+  // included) on disable, and keep the intensity control in step.
+  function setAmbientEnabled(enabled) {
+    app.ambientEnabled = enabled;
+    if (enabled) {
+      initAmbient();
+    } else if (app.ambient) {
+      app.ambient.destroy();
+      app.ambient = null;
+    }
+    syncAmbientControls();
   }
 
   function showEmpty() {
@@ -1644,38 +1676,185 @@
     });
   }
 
-  /* ---------------- Web Search ---------------- */
+  /* ---------------- user settings (Stage 13) ----------------
 
-  // Load web search preference from config
-  async function loadWebSearchSetting() {
-    try {
-      const config = await invoke("get_config");
-      if (config && typeof config.web_search_enabled === "boolean") {
-        app.webSearchEnabled = config.web_search_enabled;
-      }
-    } catch {
-      // Fallback to localStorage for preview
+     One object covers every preference that has to survive a restart.
+     The backend commands (get_settings / save_settings) are
+     authoritative once unlocked; localStorage is both the cache read
+     before unlock and the fallback when the commands aren't available
+     (browser preview), so every path round-trips through the same
+     keys and the same defaults. */
+
+  const SETTINGS_DEFAULTS = {
+    // ON: search has shipped enabled-by-default since Stage 10 — the
+    // default here must match what existing users already have.
+    web_search_enabled: true,
+    search_max: 8,
+    stats_default: true,
+    ambient_enabled: true,
+    ambient_intensity: "normal",
+    voice_enabled: false,
+    voice_auto_play: false,
+    voice_default: "builtin",
+    voice_volume: 1.0,
+    voice_sink_id: "",
+  };
+
+  // Same clamps the backend applies, so a stale or hand-edited value
+  // never reaches the UI.
+  function sanitizeSettings(raw) {
+    const source = raw || {};
+    const bool = (value, fallback) =>
+      typeof value === "boolean" ? value : fallback;
+    // Number(null) is 0, which would read as "silent" — treat an
+    // absent volume as missing instead.
+    const volumeRaw = source.voice_volume;
+    const volume =
+      volumeRaw === null || volumeRaw === undefined || volumeRaw === ""
+        ? NaN
+        : Number(volumeRaw);
+    const maxResults = Math.round(Number(source.search_max));
+    return {
+      web_search_enabled: bool(source.web_search_enabled, SETTINGS_DEFAULTS.web_search_enabled),
+      search_max:
+        Number.isFinite(maxResults) && maxResults >= 1 && maxResults <= 8
+          ? maxResults
+          : SETTINGS_DEFAULTS.search_max,
+      stats_default: bool(source.stats_default, SETTINGS_DEFAULTS.stats_default),
+      ambient_enabled: bool(source.ambient_enabled, SETTINGS_DEFAULTS.ambient_enabled),
+      ambient_intensity: ["subtle", "normal", "expressive"].includes(source.ambient_intensity)
+        ? source.ambient_intensity
+        : SETTINGS_DEFAULTS.ambient_intensity,
+      voice_enabled: bool(source.voice_enabled, SETTINGS_DEFAULTS.voice_enabled),
+      voice_auto_play: bool(source.voice_auto_play, SETTINGS_DEFAULTS.voice_auto_play),
+      voice_default: ["builtin", "jerryv2"].includes(source.voice_default)
+        ? source.voice_default
+        : SETTINGS_DEFAULTS.voice_default,
+      voice_volume:
+        Number.isFinite(volume) && volume >= 0 && volume <= 1
+          ? volume
+          : SETTINGS_DEFAULTS.voice_volume,
+      voice_sink_id: typeof source.voice_sink_id === "string" ? source.voice_sink_id : "",
+    };
+  }
+
+  // Every read goes through here — the mock backend uses it too, so
+  // preview and native see the same shape and the same defaults.
+  function readStoredSettings() {
+    const get = (key) => {
       try {
-        const stored = localStorage.getItem("jerry.webSearch");
-        if (stored !== null) app.webSearchEnabled = stored === "true";
-      } catch {}
-    }
-    updateSearchButtonVisibility();
-    // Sync checkbox in General settings
-    const checkbox = $("genWebSearch");
-    if (checkbox) checkbox.checked = app.webSearchEnabled;
+        return localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    };
+    const searchMax = parseInt(get("jerry.searchMax"), 10);
+    const volume = parseFloat(get("jerry.voiceVolume"));
+    return sanitizeSettings({
+      web_search_enabled:
+        get("jerry.webSearch") === null
+          ? SETTINGS_DEFAULTS.web_search_enabled
+          : get("jerry.webSearch") === "true",
+      search_max: Number.isFinite(searchMax) ? searchMax : SETTINGS_DEFAULTS.search_max,
+      // "off" is the historical opt-out; anything else (including a
+      // legacy "false") means the sidebar default stays on.
+      stats_default: get("jerry.statsDefault") !== "off",
+      ambient_enabled: get("jerry.ambientEnabled") !== "false",
+      ambient_intensity: get("jerry.ambientIntensity") || SETTINGS_DEFAULTS.ambient_intensity,
+      voice_enabled: get("jerry.voiceEnabled") === "true",
+      voice_auto_play: get("jerry.voiceAutoPlay") === "true",
+      voice_default: get("jerry.voiceDefaultVoice") || SETTINGS_DEFAULTS.voice_default,
+      voice_volume: Number.isFinite(volume) ? volume : SETTINGS_DEFAULTS.voice_volume,
+      voice_sink_id: get("jerry.voiceSink") || "",
+    });
   }
 
-  // Save web search preference
-  async function saveWebSearchSetting(enabled) {
-    app.webSearchEnabled = enabled;
+  // Mirror all keys at once — used on every save (and after a backend
+  // read) so the preview and the next pre-unlock boot see the same
+  // values the backend holds.
+  function writeStoredSettings(settings) {
+    const saved = sanitizeSettings(settings);
     try {
-      await invoke("save_config", { web_search_enabled: enabled });
+      localStorage.setItem("jerry.webSearch", String(saved.web_search_enabled));
+      localStorage.setItem("jerry.searchMax", String(saved.search_max));
+      // "off" (not "false") is what storedStatsDefault() reads.
+      localStorage.setItem("jerry.statsDefault", saved.stats_default ? "true" : "off");
+      localStorage.setItem("jerry.ambientEnabled", String(saved.ambient_enabled));
+      localStorage.setItem("jerry.ambientIntensity", saved.ambient_intensity);
+      localStorage.setItem("jerry.voiceEnabled", String(saved.voice_enabled));
+      localStorage.setItem("jerry.voiceAutoPlay", String(saved.voice_auto_play));
+      localStorage.setItem("jerry.voiceDefaultVoice", saved.voice_default);
+      localStorage.setItem("jerry.voiceVolume", String(saved.voice_volume));
+      localStorage.setItem("jerry.voiceSink", saved.voice_sink_id);
     } catch {
-      try { localStorage.setItem("jerry.webSearch", String(enabled)); } catch {}
+      /* preview-only storage; ignore failures */
     }
+  }
+
+  // The full settings object, built from live app state.
+  function currentSettings() {
+    return sanitizeSettings({
+      web_search_enabled: app.webSearchEnabled,
+      search_max: app.searchMax,
+      stats_default: storedStatsDefault(),
+      ambient_enabled: app.ambientEnabled,
+      ambient_intensity: app.ambientIntensity,
+      voice_enabled: app.voiceEnabled,
+      voice_auto_play: app.voiceAutoPlay,
+      voice_default: app.voiceDefaultVoice,
+      voice_volume: app.voiceVolume,
+      voice_sink_id: app.voiceSink,
+    });
+  }
+
+  function applySettings(settings) {
+    const applied = sanitizeSettings(settings);
+    app.webSearchEnabled = applied.web_search_enabled;
+    app.searchMax = applied.search_max;
+    app.ambientEnabled = applied.ambient_enabled;
+    app.ambientIntensity = applied.ambient_intensity;
+    app.voiceEnabled = applied.voice_enabled;
+    app.voiceAutoPlay = applied.voice_auto_play;
+    app.voiceDefaultVoice = applied.voice_default;
+    app.voiceVolume = applied.voice_volume;
+    app.voiceSink = applied.voice_sink_id;
+    // The stats default is applied at boot, before unlock, so the
+    // authoritative value has to be in localStorage for next launch.
+    writeStoredSettings(applied);
     updateSearchButtonVisibility();
   }
+
+  // Read: backend first, localStorage fallback on any failure (locked,
+  // command missing, preview). Never rejects.
+  async function loadUserSettings() {
+    let settings = null;
+    try {
+      settings = await invoke("get_settings");
+    } catch {
+      settings = null;
+    }
+    if (!settings) settings = readStoredSettings();
+    applySettings(settings);
+    return sanitizeSettings(settings);
+  }
+
+  // Write: send the full object, then mirror whatever comes back (the
+  // backend clamps) — including the failure path, so the preview
+  // persists without a backend at all. Never rejects.
+  async function saveUserSettings() {
+    const settings = currentSettings();
+    let saved = null;
+    try {
+      saved = await invoke("save_settings", { settings });
+    } catch {
+      saved = null;
+    }
+    const authoritative = sanitizeSettings(saved || settings);
+    writeStoredSettings(authoritative);
+    return authoritative;
+  }
+
+  /* ---------------- Web Search ---------------- */
 
   function updateSearchButtonVisibility() {
     const btn = $("searchBtn");
@@ -1780,7 +1959,10 @@
     setAppState(AppState.SEARCHING, { query });
 
     try {
-      const response = await invoke("search_web_cmd", { query });
+      const response = await invoke("search_web_cmd", {
+        query,
+        maxResults: app.searchMax,
+      });
       app.searchResults = response;
       app.searchQuery = query;
       renderSearchResults(response);
@@ -2827,24 +3009,122 @@
     }
   }
 
+  // role=switch checkboxes mirror their checked state for assistive
+  // technology on every change and on every dialog sync.
+  function syncSwitch(element) {
+    if (element) element.setAttribute("aria-checked", String(!!element.checked));
+  }
+
+  // Ambient group: toggle state, intensity selection (dimmed when the
+  // animation is off), and the read-only reduced-motion notice.
+  function syncAmbientControls() {
+    const toggle = $("genAmbientEnabled");
+    if (toggle) {
+      toggle.checked = app.ambientEnabled;
+      syncSwitch(toggle);
+    }
+    for (const button of document.querySelectorAll("#genOverlay [data-ambient]")) {
+      button.setAttribute("aria-checked", String(button.dataset.ambient === app.ambientIntensity));
+      button.disabled = !app.ambientEnabled;
+      button.setAttribute("aria-disabled", String(!app.ambientEnabled));
+    }
+    const motion = $("genAmbientMotion");
+    if (motion) {
+      motion.textContent = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "Your system prefers reduced motion — the animation stays still."
+        : "Motion follows your system setting.";
+    }
+  }
+
+  function syncSearchMaxControls() {
+    for (const button of document.querySelectorAll("#genOverlay [data-searchmax]")) {
+      button.setAttribute(
+        "aria-checked",
+        String(Number(button.dataset.searchmax) === app.searchMax)
+      );
+    }
+  }
+
+  // Playback-device picker: only offered when the browser can both
+  // enumerate outputs and route a context to one, and only when there
+  // is actually something to choose besides the system default.
+  async function populateAudioDevices() {
+    const row = $("genAudioDeviceRow");
+    const select = $("genAudioDevice");
+    if (!row || !select) return;
+    row.hidden = true;
+    try {
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx || typeof AudioCtx.prototype.setSinkId !== "function") return;
+      const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
+        (device) => device.kind === "audiooutput"
+      );
+      if (devices.length < 2) return; // only the system default — nothing to pick
+      select.innerHTML = "";
+      const fallback = document.createElement("option");
+      fallback.value = "";
+      fallback.textContent = "System default";
+      select.appendChild(fallback);
+      devices.forEach((device, index) => {
+        const option = document.createElement("option");
+        option.value = device.deviceId;
+        option.textContent = device.label || `Device ${index + 1}`;
+        select.appendChild(option);
+      });
+      select.value = app.voiceSink || "";
+      if (select.selectedIndex < 0) {
+        // The saved device is gone — fall back to the system default.
+        select.selectedIndex = 0;
+        app.voiceSink = "";
+      }
+      row.hidden = false;
+      applyVoiceSink();
+    } catch {
+      row.hidden = true;
+    }
+  }
+
+  // Route the existing playback context to the saved device; a fresh
+  // context picks the sink up in ensureAudioContext().
+  async function applyVoiceSink() {
+    try {
+      if (!app.audioContext) return;
+      if (typeof app.audioContext.setSinkId !== "function") return;
+      await app.audioContext.setSinkId(app.voiceSink || "");
+    } catch {
+      /* the browser refused the device — the system default stays */
+    }
+  }
+
   async function openGeneral() {
     const theme = window.JerryTheme.get();
     for (const button of document.querySelectorAll("#genOverlay .gen-theme-seg button")) {
       button.setAttribute("aria-checked", String(button.dataset.genTheme === theme));
     }
     $("genStatsDefault").checked = storedStatsDefault();
-    
+    syncSwitch($("genStatsDefault"));
+    $("genWebSearch").checked = app.webSearchEnabled;
+    syncSwitch($("genWebSearch"));
+
+    // Ambient + results-per-search controls
+    syncAmbientControls();
+    syncSearchMaxControls();
+
     // Load voice settings
     loadVoiceSettings();
     $("genVoiceEnabled").checked = app.voiceEnabled;
+    syncSwitch($("genVoiceEnabled"));
     $("genVoiceAutoPlay").checked = app.voiceAutoPlay;
+    syncSwitch($("genVoiceAutoPlay"));
     $("genVoiceVolume").value = String(app.voiceVolume);
     $("genVoiceVolumeOut").textContent = `${Math.round(app.voiceVolume * 100)}%`;
     for (const button of document.querySelectorAll("#genOverlay [data-voice]")) {
       button.setAttribute("aria-checked", String(button.dataset.voice === app.voiceDefaultVoice));
     }
     updateVoiceUI();
-    
+    populateAudioDevices();
+
     $("genOverlay").hidden = false;
     // Focus without scrolling: .gen-card is the scroll container, and
     // focusing the bottom Done button would open the dialog already
@@ -2858,6 +3138,26 @@
   function closeGeneral() {
     $("genOverlay").hidden = true;
     $("advBtn").focus();
+  }
+
+  // "Reset settings to defaults" (two-step, no native dialogs): every
+  // UserSettings field back to its documented default, theme back to
+  // System, the animation re-attached from scratch — then the dialog
+  // re-syncs so each control shows what was just restored.
+  async function resetUserSettings() {
+    applySettings(SETTINGS_DEFAULTS);
+    window.JerryTheme.set("system");
+    await initAmbient();
+    try {
+      if (app.audioContext && typeof app.audioContext.setSinkId === "function") {
+        await app.audioContext.setSinkId("");
+      }
+    } catch {
+      /* nothing to route to yet — the system default is the default */
+    }
+    await saveUserSettings();
+    await openGeneral();
+    toast("Settings reset to defaults.");
   }
 
   // The Advanced dashboard workspace (Screen H). The dashboard module
@@ -3154,17 +3454,27 @@
       });
     }
     $("genStatsDefault").addEventListener("change", () => {
+      syncSwitch($("genStatsDefault"));
       try {
-        localStorage.setItem("jerry.statsDefault", String($("genStatsDefault").checked));
+        // "off" is the value storedStatsDefault() and boot() read back.
+        localStorage.setItem(
+          "jerry.statsDefault",
+          $("genStatsDefault").checked ? "true" : "off"
+        );
       } catch {
         /* preview-only storage; ignore failures */
       }
+      saveUserSettings();
     });
     $("genWebSearch").addEventListener("change", () => {
-      saveWebSearchSetting($("genWebSearch").checked);
+      syncSwitch($("genWebSearch"));
+      app.webSearchEnabled = $("genWebSearch").checked;
+      updateSearchButtonVisibility();
+      saveUserSettings();
     });
     $("genVoiceEnabled").addEventListener("change", async () => {
       app.voiceEnabled = $("genVoiceEnabled").checked;
+      syncSwitch($("genVoiceEnabled"));
       saveVoiceSettings();
       updateVoiceUI();
       if (app.voiceEnabled) {
@@ -3178,6 +3488,7 @@
     });
     $("genVoiceAutoPlay").addEventListener("change", () => {
       app.voiceAutoPlay = $("genVoiceAutoPlay").checked;
+      syncSwitch($("genVoiceAutoPlay"));
       saveVoiceSettings();
     });
     $("genVoiceVolume").addEventListener("input", () => {
@@ -3199,6 +3510,65 @@
     }
     $("genVoiceDownload").addEventListener("click", () => {
       downloadVoiceAssets();
+    });
+    // Ambient animation: the toggle attaches/tears down the canvas,
+    // the intensity segment retunes a live animation in place.
+    $("genAmbientEnabled").addEventListener("change", () => {
+      syncSwitch($("genAmbientEnabled"));
+      setAmbientEnabled($("genAmbientEnabled").checked);
+      saveUserSettings();
+    });
+    for (const button of document.querySelectorAll("#genOverlay [data-ambient]")) {
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        for (const other of document.querySelectorAll("#genOverlay [data-ambient]")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        app.ambientIntensity = button.dataset.ambient;
+        if (app.ambient) app.ambient.setIntensity(app.ambientIntensity);
+        saveUserSettings();
+      });
+    }
+    for (const button of document.querySelectorAll("#genOverlay [data-searchmax]")) {
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        for (const other of document.querySelectorAll("#genOverlay [data-searchmax]")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        app.searchMax = Number(button.dataset.searchmax);
+        saveUserSettings();
+      });
+    }
+    $("genAudioDevice").addEventListener("change", async () => {
+      const select = $("genAudioDevice");
+      app.voiceSink = select.value || "";
+      try {
+        const ctx = ensureAudioContext();
+        if (typeof ctx.setSinkId === "function") await ctx.setSinkId(app.voiceSink);
+      } catch {
+        /* the browser refused the device — the system default stays */
+      }
+      saveUserSettings();
+    });
+    // Two-step confirm: one click arms it (label + class), a second
+    // click inside the window resets; a lone click reverts on its own.
+    let genResetTimer = null;
+    $("genReset").addEventListener("click", () => {
+      const button = $("genReset");
+      if (!button.classList.contains("is-confirming")) {
+        button.classList.add("is-confirming");
+        button.textContent = "Click again to reset";
+        genResetTimer = setTimeout(() => {
+          button.classList.remove("is-confirming");
+          button.textContent = "Reset settings to defaults";
+        }, 4000);
+        return;
+      }
+      clearTimeout(genResetTimer);
+      genResetTimer = null;
+      button.classList.remove("is-confirming");
+      button.textContent = "Reset settings to defaults";
+      resetUserSettings();
     });
     $("advDone").addEventListener("click", closeAdvanced);
     $("advClose").addEventListener("click", closeAdvanced);
@@ -3354,8 +3724,8 @@
     // The stats default is applied above, so the narrow-window override
     // has to run after it to win.
     applyNarrowDefaults();
-    // Load web search preference
-    await loadWebSearchSetting();
+    // Load persisted settings (localStorage until the backend unlocks)
+    await loadUserSettings();
     try {
       const state = await invoke("get_app_state");
       showGate(state.first_run ? "create" : "unlock");
@@ -3655,26 +4025,17 @@
               target_ctx: 48828,
             };
           }
-          case "get_config": {
-            return {
-              web_search_enabled: config?.web_search_enabled ?? true,
-              // Include other config values for completeness
-              target_ctx: config?.target_ctx,
-              kv_quant: config?.kv_quant,
-              setup_complete: config?.setup_complete,
-              models: config?.models,
-            };
+          case "get_settings": {
+            // Same reader the preview uses everywhere else, so the
+            // mock and the localStorage fallback always agree.
+            return readStoredSettings();
           }
-          case "save_config": {
-            if (!config) config = {};
-            if (typeof args.web_search_enabled === "boolean") {
-              config.web_search_enabled = args.web_search_enabled;
-            }
-            // Allow saving other config values too
-            if (typeof args.target_ctx === "number") config.target_ctx = args.target_ctx;
-            if (args.kv_quant) config.kv_quant = args.kv_quant;
-            persist();
-            return config;
+          case "save_settings": {
+            // Mirror the real backend: sanitize (clamp) and hand back
+            // the authoritative object.
+            const saved = sanitizeSettings(args.settings);
+            writeStoredSettings(saved);
+            return saved;
           }
           case "stop_generation": {
             // The preview's typing loop notices this on its next tick.
@@ -3781,9 +4142,8 @@
             // Preview: return mock search results
             await sleep(800); // simulate network delay
             const query = args.query || "";
-            return {
-              query,
-              results: [
+            const maxResults = Number(args.maxResults) > 0 ? Math.round(Number(args.maxResults)) : 8;
+            const mockResults = [
                 {
                   title: "DuckDuckGo - Privacy, simplified.",
                   url: "https://duckduckgo.com/",
@@ -3802,7 +4162,10 @@
                   snippet: "Resources for developers, by developers. MDN provides comprehensive documentation for HTML, CSS, JavaScript, and Web APIs.",
                   source: "Google"
                 }
-              ],
+            ];
+            return {
+              query,
+              results: mockResults.slice(0, maxResults),
               engine_used: "DuckDuckGo",
               timestamp: Date.now()
             };

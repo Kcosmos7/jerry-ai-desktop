@@ -22,7 +22,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use download::{DownloadError, DownloadOutcome, DownloadProgress};
 use search::SearchResponse;
-use store::{Conversation, ConversationSummary, ModelPaths, Store};
+use store::{Conversation, ConversationSummary, ModelPaths, Store, UserSettings};
 
 pub struct AppState {
     store: Store,
@@ -771,6 +771,30 @@ fn save_advanced(
     })
 }
 
+/// The preferences behind the settings screens (web search, performance
+/// sidebar, ambient animation, voice). Readable only while unlocked.
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<UserSettings, String> {
+    state.unlocked_key()?;
+    Ok(state.store.read_config()?.user_settings())
+}
+
+/// Persist the settings screens' values. Anything out of range is
+/// corrected rather than rejected, and the corrected values come back so
+/// the frontend can adopt what was actually stored.
+#[tauri::command]
+fn save_settings(
+    state: State<'_, AppState>,
+    settings: UserSettings,
+) -> Result<UserSettings, String> {
+    state.unlocked_key()?;
+    let mut config = state.store.read_config()?;
+    let sanitized = settings.sanitized();
+    sanitized.clone().apply_to(&mut config);
+    state.store.save_config(&config)?;
+    Ok(sanitized)
+}
+
 /// The Advanced dashboard's request history: the last 50 chat requests,
 /// oldest first, every number measured while the request ran — nothing is
 /// estimated.
@@ -986,9 +1010,16 @@ pub struct UpdateInfo {
 
 /// Search the web using multiple engines (DuckDuckGo → Bing → Google fallback).
 /// Returns structured results with citations for the conversation.
+/// `max_results` is the caller's cap (camelCase `maxResults` from JS),
+/// held to 1..=8; the 2s spacing between requests and the 15s timeouts
+/// stay fixed — they are safety guards, not preferences.
 #[tauri::command]
-async fn search_web_cmd(query: String) -> Result<SearchResponse, String> {
-    search::search_web(&query)
+async fn search_web_cmd(
+    query: String,
+    max_results: Option<usize>,
+) -> Result<SearchResponse, String> {
+    let cap = search::clamp_max_results(max_results);
+    search::search_web(&query, Some(cap))
         .await
         .map_err(|e| e.to_string())
 }
@@ -1177,6 +1208,8 @@ pub fn run() {
             get_advanced,
             save_advanced,
             reset_advanced,
+            get_settings,
+            save_settings,
             get_telemetry,
             get_free_space,
             download_model,
