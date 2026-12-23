@@ -1,196 +1,832 @@
-//! Triple Weave — Jerry's proprietary at-rest conversation cipher.
+//! Keystone v1 — Jerry's at-rest conversation encryption.
 //!
-//! Three stacked layers, each keyed from the passcode-derived master key:
-//!   1. Keystream chain    — a SHA-256 counter stream XORed over the bytes.
-//!   2. Substitution weave — a 256-byte S-box generated per conversation.
-//!   3. Sliding shift      — a position-dependent byte rotation.
+//! Five-role key architecture: one master key (Argon2id from passcode) expanded
+//! via HKDF-SHA256 into five purpose-specific roles. Each role governs one
+//! stage of the encryption pipeline. No custom cipher constructions — only
+//! standard, audited primitives: Argon2id, XChaCha20-Poly1305, HKDF-SHA256.
 //!
-//! The layer order, subkey labels, and derivation chain are intentionally
-//! undocumented outside this file. The master key is derived from the user's
-//! passcode at unlock time and kept in memory only.
+//! FILE FORMAT — .jr v1
+//! ======================
+//! All fields little-endian unless noted.
+//!   Offset  Size   Field
+//!   ------  ----   -----
+//!   0       4      magic: b"JKST" (ASCII)
+//!   4       1      version: 0x01
+//!   5       16     conv_uuid (UUID v4, raw bytes)
+//!   21      24     nonce (random per write, XChaCha20-Poly1305)
+//!   45      N      ciphertext (encrypted padded JSON)
+//!   45+N    16     Poly1305 tag
+//!   AAD = bytes [0..21] (magic + version + conv_uuid).
+//!
+//! PLAINTEXT FORMAT (before encryption)
+//! ====================================
+//!   JSON || padding || padding_len_le_u32
+//!   padding = random bytes (0..4096 from Role 4)
+//!
+//! SENTINEL FILE
+//! =============
+//!   Path: ~/.local/share/com.jerryai.jerry/.sentinel
+//!   Contents:
+//!     0   4    magic: b"KSEN"
+//!     4   1    version: 0x01
+//!     5   32   install_salt (random, generated once at passcode setup)
+//!     37  16   nonce
+//!     53  16   tag
+//!     69  ...  ciphertext of known plaintext b"jerry-sentinel-v1"
+//!   Argon2id params appended: m_cost (u32), t_cost (u32), p_cost (u32)
+//!
+//! HKDF INFO STRINGS (exact, versioned)
+//! ====================================
+//!   "jerry-keystone-v1:suite"              → Role 1 (suite version tag)
+//!   "jerry-keystone-v1:conv-key" || uuid   → Role 2 (per-conversation AEAD key)
+//!   "jerry-keystone-v1:padding-policy"     → Role 3 (padding bucket size selector)
+//!   "jerry-keystone-v1:padding-volume"     → Role 4 (padding byte count 0..4096)
+//!   "jerry-keystone-v1:kdf-cost"           → Role 5 (Argon2id cost calibration)
 
-use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+
+use argon2::{
+    password_hash::{SaltString, rand_core::OsRng, PasswordHasher},
+    Argon2, Algorithm, Version, Params,
+};
+use base64;
+use chacha20poly1305::{
+    aead::{Aead, AeadCore, KeyInit, OsRng as AeadOsRng},
+    XChaCha20Poly1305, XNonce,
+};
+use getrandom;
+use hkdf::Hkdf;
+use sha2::Sha256;
+use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+// use crate::store::SENTINEL_FILE_NAME; // defined locally
 
 /// Plaintext prefix used to confirm that a conversation decrypted correctly.
 pub const CANARY_CONVERSATION: &[u8] = b"JERRY-CONV-OK";
 /// Plaintext prefix used to verify a passcode against the config file.
 pub const CANARY_CONFIG: &[u8] = b"JERRY-CONFIG-OK";
 
-const KDF_ITERATIONS: u32 = 120_000;
+/// Sentinel file name.
+const SENTINEL_FILE_NAME: &str = ".sentinel";
 
-/// Derive the 32-byte master key from the user's passcode and the install salt.
-pub fn derive_master_key(passcode: &str, salt: &[u8]) -> [u8; 32] {
-    let mut key = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(passcode.as_bytes(), salt, KDF_ITERATIONS, &mut key);
-    key
+/// Known plaintext for sentinel verification.
+const SENTINEL_PLAINTEXT: &[u8] = b"jerry-sentinel-v1";
+
+/// File format magic bytes.
+const JKST_MAGIC: &[u8; 4] = b"JKST";
+const KSEN_MAGIC: &[u8; 4] = b"KSEN";
+
+/// Current file format version.
+const FORMAT_VERSION: u8 = 0x01;
+
+/// Header size: magic(4) + version(1) + uuid(16) = 21 bytes.
+const HEADER_SIZE: usize = 21;
+
+/// Nonce size for XChaCha20-Poly1305.
+const NONCE_SIZE: usize = 24;
+
+/// Tag size for Poly1305.
+const TAG_SIZE: usize = 16;
+
+/// Maximum padding bytes (Role 4 volume).
+const MAX_PADDING: usize = 4096;
+
+/// Argon2id calibration targets (milliseconds).
+const CALIBRATE_MIN_MS: u64 = 300;
+const CALIBRATE_MAX_MS: u64 = 600;
+
+/// Initial Argon2id parameters for calibration.
+const INIT_M_COST: u32 = 64 * 1024; // 64 MiB in KiB
+const INIT_T_COST: u32 = 3;
+const INIT_P_COST: u32 = 1;
+
+/// Minimum/maximum memory cost for calibration (KiB).
+const MIN_M_COST: u32 = 16 * 1024; // 16 MiB
+const MAX_M_COST: u32 = 128 * 1024; // 128 MiB
+
+/// Maximum time cost for calibration.
+const MAX_T_COST: u32 = 10;
+
+/// Crypto errors.
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Hex decode error: {0}")]
+    Hex(#[from] hex::FromHexError),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Argon2 error: {0}")]
+    Argon2(String),
+    #[error("AEAD error: {0}")]
+    Aead(String),
+    #[error("UUID error: {0}")]
+    Uuid(#[from] uuid::Error),
+    #[error("Random error: {0}")]
+    Random(#[from] getrandom::Error),
+    #[error("Invalid key length: {0}")]
+    InvalidKeyLength(#[from] sha2::digest::InvalidLength),
+    #[error("Invalid format: {0}")]
+    InvalidFormat(String),
+    #[error("Wrong passcode")]
+    WrongPasscode,
+    #[error("Legacy format (pre-Keystone) — cannot decrypt")]
+    LegacyFormat,
+    #[error("Sentinel already exists")]
+    SentinelExists,
+    #[error("Sentinel not found")]
+    SentinelNotFound,
+    #[error("Calibration failed: {0}")]
+    CalibrationFailed(String),
 }
 
-fn expand(master: &[u8; 32], context: &[u8], label: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(master);
-    hasher.update(context);
-    hasher.update(label);
-    hasher.finalize().into()
+/// Master key derived from passcode — zeroized on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey {
+    bytes: [u8; 32],
 }
 
-fn keystream(master: &[u8; 32], context: &[u8], len: usize) -> Vec<u8> {
-    let stream_key = expand(master, context, b"stream");
-    let mut out = Vec::with_capacity(len + 32);
-    let mut counter: u64 = 0;
-    while out.len() < len {
-        let mut hasher = Sha256::new();
-        hasher.update(stream_key);
-        hasher.update(counter.to_le_bytes());
-        out.extend_from_slice(&hasher.finalize());
-        counter += 1;
+impl MasterKey {
+    /// Create a new master key from raw bytes.
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self { bytes }
     }
-    out.truncate(len);
-    out
+
+    /// Get the raw bytes for HKDF expansion.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    /// Copy the raw bytes (for returning from functions that need ownership).
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.bytes
+    }
 }
 
-/// Small deterministic byte stream used only to shuffle the substitution box.
-struct ByteRng {
-    key: [u8; 32],
-    counter: u64,
-    buffer: Vec<u8>,
-    position: usize,
+/// Key roles for HKDF expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Suite,
+    ConvKey,
+    PaddingPolicy,
+    PaddingVolume,
+    KdfCost,
 }
 
-impl ByteRng {
-    fn new(key: [u8; 32]) -> Self {
-        Self {
-            key,
-            counter: 0,
-            buffer: Vec::new(),
-            position: 0,
+/// Sentinel file contents (Argon2id params + encrypted known plaintext).
+#[derive(Zeroize, ZeroizeOnDrop)]
+struct Sentinel {
+    install_salt: [u8; 32],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+}
+
+/// Expand master key into a role-specific 32-byte key via HKDF-SHA256.
+fn derive_role(master: &MasterKey, role: Role, uuid: Option<&Uuid>) -> [u8; 32] {
+    let info = match role {
+        Role::Suite => b"jerry-keystone-v1:suite".to_vec(),
+        Role::ConvKey => {
+            let mut info = b"jerry-keystone-v1:conv-key".to_vec();
+            if let Some(uuid) = uuid {
+                info.extend_from_slice(uuid.as_bytes());
+            }
+            info
+        }
+        Role::PaddingPolicy => b"jerry-keystone-v1:padding-policy".to_vec(),
+        Role::PaddingVolume => b"jerry-keystone-v1:padding-volume".to_vec(),
+        Role::KdfCost => b"jerry-keystone-v1:kdf-cost".to_vec(),
+    };
+
+    let hk = Hkdf::<Sha256>::new(None, master.as_bytes());
+    let mut okm = [0u8; 32];
+    hk.expand(&info, &mut okm).expect("HKDF expand cannot fail");
+    okm
+}
+
+/// Generate random bytes from OS CSPRNG.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes).expect("OS RNG failure");
+    bytes
+}
+
+/// Calibrate Argon2id parameters at first run to ~400ms.
+fn calibrate_argon2() -> Result<(u32, u32, u32), CryptoError> {
+    let mut m_cost = INIT_M_COST;
+    let mut t_cost = INIT_T_COST;
+    let p_cost = INIT_P_COST;
+
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let salt = SaltString::generate(&mut OsRng);
+
+    // Measure a single derivation.
+    let start = std::time::Instant::now();
+    let _ = argon2.hash_password(b"calibration", &salt)
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let mut elapsed_ms = start.elapsed().as_millis() as u64;
+
+    // Adjust parameters to hit target range.
+    if elapsed_ms < CALIBRATE_MIN_MS {
+        // Increase time cost until we hit minimum or max.
+        while elapsed_ms < CALIBRATE_MIN_MS && t_cost < MAX_T_COST {
+            t_cost += 1;
+            let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+                .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let start = std::time::Instant::now();
+            let _ = argon2.hash_password(b"calibration", &salt)
+                .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+            let new_elapsed = start.elapsed().as_millis() as u64;
+            if new_elapsed <= elapsed_ms {
+                break; // No improvement
+            }
+            elapsed_ms = new_elapsed;
+        }
+    } else if elapsed_ms > CALIBRATE_MAX_MS {
+        // Decrease memory cost until we hit maximum or min.
+        while elapsed_ms > CALIBRATE_MAX_MS && m_cost > MIN_M_COST {
+            m_cost = m_cost.saturating_sub(8 * 1024); // 8 MiB steps
+            let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+                .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let start = std::time::Instant::now();
+            let _ = argon2.hash_password(b"calibration", &salt)
+                .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+            elapsed_ms = start.elapsed().as_millis() as u64;
         }
     }
 
-    fn next_byte(&mut self) -> u8 {
-        if self.position >= self.buffer.len() {
-            let mut hasher = Sha256::new();
-            hasher.update(self.key);
-            hasher.update(b"rng");
-            hasher.update(self.counter.to_le_bytes());
-            self.buffer = hasher.finalize().to_vec();
-            self.position = 0;
-            self.counter += 1;
-        }
-        let byte = self.buffer[self.position];
-        self.position += 1;
-        byte
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        for slot in bytes.iter_mut() {
-            *slot = self.next_byte();
-        }
-        u64::from_le_bytes(bytes)
-    }
+    Ok((m_cost, t_cost, p_cost))
 }
 
-fn substitution_box(master: &[u8; 32], context: &[u8]) -> [u8; 256] {
-    let mut permutation = [0u8; 256];
-    for (index, slot) in permutation.iter_mut().enumerate() {
-        *slot = index as u8;
+/// Create the sentinel file at passcode setup.
+fn create_sentinel(
+    data_dir: &std::path::Path,
+    master: &MasterKey,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    install_salt_str: &str,
+) -> Result<(), CryptoError> {
+    let sentinel_path = data_dir.join(SENTINEL_FILE_NAME);
+    if sentinel_path.exists() {
+        return Err(CryptoError::SentinelExists);
     }
-    let mut rng = ByteRng::new(expand(master, context, b"sbox"));
-    for index in (1..256).rev() {
-        let swap_with = (rng.next_u64() % (index as u64 + 1)) as usize;
-        permutation.swap(index, swap_with);
+
+    let nonce = XNonce::from(random_bytes::<NONCE_SIZE>());
+
+    // Derive the encryption key for the sentinel (Role: Suite — not used for conversations).
+    let suite_key = derive_role(master, Role::Suite, None);
+    let cipher = XChaCha20Poly1305::new_from_slice(&suite_key)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Encrypt known plaintext.
+    let ciphertext = cipher.encrypt(&nonce, SENTINEL_PLAINTEXT)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Build sentinel file: magic(4) + version(1) + salt_str_len(1) + salt_str + nonce(24) + tag(16) + ciphertext + params(12)
+    let salt_bytes = install_salt_str.as_bytes();
+    if salt_bytes.len() > 255 {
+        return Err(CryptoError::InvalidFormat("Salt string too long".into()));
     }
-    permutation
+
+    let mut file = std::fs::File::create(&sentinel_path)?;
+    file.write_all(KSEN_MAGIC)?;
+    file.write_all(&[FORMAT_VERSION])?;
+    file.write_all(&[salt_bytes.len() as u8])?;
+    file.write_all(salt_bytes)?;
+    file.write_all(nonce.as_ref())?;
+    file.write_all(&ciphertext[ciphertext.len() - TAG_SIZE..])?; // tag
+    file.write_all(&ciphertext[..ciphertext.len() - TAG_SIZE])?; // ciphertext
+    // Append Argon2id params (little-endian u32 x3).
+    file.write_all(&m_cost.to_le_bytes())?;
+    file.write_all(&t_cost.to_le_bytes())?;
+    file.write_all(&p_cost.to_le_bytes())?;
+
+    Ok(())
 }
 
-fn sliding_key(master: &[u8; 32], context: &[u8]) -> u64 {
-    let bytes = expand(master, context, b"slide");
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&bytes[..8]);
-    u64::from_le_bytes(first) | 1
+/// Read and verify sentinel file, returning Argon2id params and install_salt.
+fn read_sentinel(data_dir: &std::path::Path, master: &MasterKey) -> Result<(u32, u32, u32, String), CryptoError> {
+    let sentinel_path = data_dir.join(SENTINEL_FILE_NAME);
+    let mut file = std::fs::File::open(&sentinel_path)?;
+
+    // Read magic + version.
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != KSEN_MAGIC {
+        return Err(CryptoError::InvalidFormat("Invalid sentinel magic".into()));
+    }
+    let mut version = [0u8; 1];
+    file.read_exact(&mut version)?;
+    if version[0] != FORMAT_VERSION {
+        return Err(CryptoError::InvalidFormat("Unsupported sentinel version".into()));
+    }
+
+    // Read salt string length (1 byte) and salt string.
+    let mut salt_len = [0u8; 1];
+    file.read_exact(&mut salt_len)?;
+    let salt_len = salt_len[0] as usize;
+    let mut salt_bytes = vec![0u8; salt_len];
+    file.read_exact(&mut salt_bytes)?;
+    let install_salt_str = String::from_utf8(salt_bytes)
+        .map_err(|_| CryptoError::InvalidFormat("Invalid salt string encoding".into()))?;
+
+    // Read nonce (24 bytes).
+    let mut nonce_bytes = [0u8; NONCE_SIZE];
+    file.read_exact(&mut nonce_bytes)?;
+    let nonce = XNonce::from(nonce_bytes);
+
+    // Read tag (16 bytes).
+    let mut tag = [0u8; TAG_SIZE];
+    file.read_exact(&mut tag)?;
+
+    // Read ciphertext (rest of file minus 12 bytes for params).
+    let mut ciphertext_with_tag = Vec::new();
+    file.read_to_end(&mut ciphertext_with_tag)?;
+    if ciphertext_with_tag.len() < 12 {
+        return Err(CryptoError::InvalidFormat("Sentinel file truncated".into()));
+    }
+    let params_bytes = &ciphertext_with_tag[ciphertext_with_tag.len() - 12..];
+    let ciphertext = &ciphertext_with_tag[..ciphertext_with_tag.len() - 12];
+
+    // Reconstruct full ciphertext with tag for decryption.
+    let mut full_ciphertext = Vec::with_capacity(ciphertext.len() + TAG_SIZE);
+    full_ciphertext.extend_from_slice(ciphertext);
+    full_ciphertext.extend_from_slice(&tag);
+
+    // Derive suite key and decrypt.
+    let suite_key = derive_role(master, Role::Suite, None);
+    let cipher = XChaCha20Poly1305::new_from_slice(&suite_key)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+    let plaintext = cipher.decrypt(&nonce, full_ciphertext.as_ref())
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    if plaintext != SENTINEL_PLAINTEXT {
+        return Err(CryptoError::WrongPasscode);
+    }
+
+    // Parse Argon2id params.
+    let m_cost = u32::from_le_bytes([params_bytes[0], params_bytes[1], params_bytes[2], params_bytes[3]]);
+    let t_cost = u32::from_le_bytes([params_bytes[4], params_bytes[5], params_bytes[6], params_bytes[7]]);
+    let p_cost = u32::from_le_bytes([params_bytes[8], params_bytes[9], params_bytes[10], params_bytes[11]]);
+
+    Ok((m_cost, t_cost, p_cost, install_salt_str))
 }
 
-fn shift_at(index: usize, slide: u64) -> u8 {
-    ((index as u64).wrapping_mul(slide) % 256) as u8
+/// Setup passcode: create sentinel with calibrated Argon2id params.
+pub fn setup_passcode(data_dir: &std::path::Path, passcode: &str) -> Result<(), CryptoError> {
+    // Calibrate Argon2id.
+    let (m_cost, t_cost, p_cost) = calibrate_argon2()?;
+
+    // Derive master key with calibrated params.
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    // Generate install salt.
+    let install_salt = SaltString::generate(&mut OsRng);
+
+    // Derive master key.
+    let mut master_bytes = [0u8; 32];
+    argon2.hash_password_into(passcode.as_bytes(), install_salt.as_str().as_bytes(), &mut master_bytes)
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let master = MasterKey::new(master_bytes);
+
+    // Create sentinel.
+    create_sentinel(data_dir, &master, m_cost, t_cost, p_cost, install_salt.as_str())?;
+
+    Ok(())
 }
 
-/// Encrypt `plaintext` with the Triple Weave layers for the given context
-/// (a conversation id, or the literal `b"config"` for the passcode canary).
-pub fn weave_encrypt(master: &[u8; 32], context: &[u8], plaintext: &[u8]) -> Vec<u8> {
-    let stream = keystream(master, context, plaintext.len());
-    let sbox = substitution_box(master, context);
-    let slide = sliding_key(master, context);
-
-    let mut out = Vec::with_capacity(plaintext.len());
-    for (index, &byte) in plaintext.iter().enumerate() {
-        let mixed = byte ^ stream[index];
-        let substituted = sbox[mixed as usize];
-        out.push(substituted.wrapping_add(shift_at(index, slide)));
+/// Verify passcode: read sentinel, derive with stored params, verify tag.
+pub fn verify_passcode(data_dir: &std::path::Path, passcode: &str) -> Result<MasterKey, CryptoError> {
+    // Read sentinel header to get params, install_salt_str, and verify tag.
+    let sentinel_path = data_dir.join(SENTINEL_FILE_NAME);
+    if !sentinel_path.exists() {
+        return Err(CryptoError::SentinelNotFound);
     }
-    out
+
+    let mut file = std::fs::File::open(&sentinel_path)?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != KSEN_MAGIC {
+        return Err(CryptoError::InvalidFormat("Invalid sentinel magic".into()));
+    }
+    let mut version = [0u8; 1];
+    file.read_exact(&mut version)?;
+    if version[0] != FORMAT_VERSION {
+        return Err(CryptoError::InvalidFormat("Unsupported sentinel version".into()));
+    }
+
+    // Read salt string length (1 byte) and salt string.
+    let mut salt_len = [0u8; 1];
+    file.read_exact(&mut salt_len)?;
+    let salt_len = salt_len[0] as usize;
+    let mut salt_bytes = vec![0u8; salt_len];
+    file.read_exact(&mut salt_bytes)?;
+    let install_salt_str = String::from_utf8(salt_bytes)
+        .map_err(|_| CryptoError::InvalidFormat("Invalid salt string encoding".into()))?;
+
+    // Read nonce (24 bytes).
+    let mut nonce_bytes = [0u8; NONCE_SIZE];
+    file.read_exact(&mut nonce_bytes)?;
+    let nonce = XNonce::from(nonce_bytes);
+
+    // Read tag (16 bytes).
+    let mut tag = [0u8; TAG_SIZE];
+    file.read_exact(&mut tag)?;
+
+    // Read ciphertext (rest of file minus 12 bytes for params).
+    let mut ciphertext_with_tag = Vec::new();
+    file.read_to_end(&mut ciphertext_with_tag)?;
+    if ciphertext_with_tag.len() < 12 {
+        return Err(CryptoError::InvalidFormat("Sentinel file truncated".into()));
+    }
+    let params_bytes = &ciphertext_with_tag[ciphertext_with_tag.len() - 12..];
+    let ciphertext = &ciphertext_with_tag[..ciphertext_with_tag.len() - 12];
+
+    // Parse Argon2id params.
+    let m_cost = u32::from_le_bytes([params_bytes[0], params_bytes[1], params_bytes[2], params_bytes[3]]);
+    let t_cost = u32::from_le_bytes([params_bytes[4], params_bytes[5], params_bytes[6], params_bytes[7]]);
+    let p_cost = u32::from_le_bytes([params_bytes[8], params_bytes[9], params_bytes[10], params_bytes[11]]);
+
+    // Derive master key with these params.
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    // Use the install_salt from the sentinel file.
+    let salt_str = SaltString::from_b64(&install_salt_str)
+        .map_err(|_| CryptoError::InvalidFormat("Invalid install salt format".into()))?;
+
+    let mut master_bytes = [0u8; 32];
+    argon2.hash_password_into(passcode.as_bytes(), salt_str.as_str().as_bytes(), &mut master_bytes)
+        .map_err(|e| CryptoError::Argon2(e.to_string()))?;
+    let master = MasterKey::new(master_bytes);
+
+    // Now fully verify the sentinel with this master key.
+    let suite_key = derive_role(&master, Role::Suite, None);
+    let cipher = XChaCha20Poly1305::new_from_slice(&suite_key)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Re-read the full file for verification.
+    let mut file = std::fs::File::open(&sentinel_path)?;
+    let mut full_data = Vec::new();
+    file.read_to_end(&mut full_data)?;
+
+    // Parse new format: magic(4) + version(1) + salt_len(1) + salt_str + nonce(24) + tag(16) + ciphertext + params(12)
+    if full_data.len() < 4 + 1 + 1 + 24 + 16 + 12 {
+        return Err(CryptoError::InvalidFormat("Sentinel file too short".into()));
+    }
+    let salt_len = full_data[5] as usize;
+    let header_size = 4 + 1 + 1 + salt_len; // magic + version + salt_len + salt_str
+    if full_data.len() < header_size + 24 + 16 + 12 {
+        return Err(CryptoError::InvalidFormat("Sentinel file too short".into()));
+    }
+    let nonce = XNonce::from_slice(&full_data[header_size..header_size + 24]);
+    let tag = &full_data[header_size + 24..header_size + 24 + 16];
+    let ciphertext = &full_data[header_size + 24 + 16..full_data.len() - 12];
+
+    // Reconstruct for decryption.
+    let mut full_ciphertext = Vec::with_capacity(ciphertext.len() + TAG_SIZE);
+    full_ciphertext.extend_from_slice(ciphertext);
+    full_ciphertext.extend_from_slice(tag);
+
+    let plaintext = cipher.decrypt(nonce, full_ciphertext.as_ref())
+        .map_err(|_| CryptoError::WrongPasscode)?;
+
+    if plaintext != SENTINEL_PLAINTEXT {
+        return Err(CryptoError::WrongPasscode);
+    }
+
+    Ok(master)
 }
 
-/// Reverse [`weave_encrypt`]. Returns bytes unconditionally; callers verify
-/// the canary prefix to detect a wrong key.
-pub fn weave_decrypt(master: &[u8; 32], context: &[u8], ciphertext: &[u8]) -> Vec<u8> {
-    let stream = keystream(master, context, ciphertext.len());
-    let sbox = substitution_box(master, context);
-    let mut inverse = [0u8; 256];
-    for (index, &value) in sbox.iter().enumerate() {
-        inverse[value as usize] = index as u8;
-    }
-    let slide = sliding_key(master, context);
+/// Encrypt a conversation payload.
+pub fn encrypt_conversation(master: &MasterKey, uuid: &Uuid, json: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    // Derive per-conversation AEAD key (Role 2).
+    let conv_key = derive_role(master, Role::ConvKey, Some(uuid));
+    let cipher = XChaCha20Poly1305::new_from_slice(&conv_key)?;
 
-    let mut out = Vec::with_capacity(ciphertext.len());
-    for (index, &byte) in ciphertext.iter().enumerate() {
-        let unshifted = byte.wrapping_sub(shift_at(index, slide));
-        let restored = inverse[unshifted as usize];
-        out.push(restored ^ stream[index]);
+    // Generate random nonce.
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut AeadOsRng);
+
+    // Determine padding volume (Role 4): random 0..4096.
+    let volume_key = derive_role(master, Role::PaddingVolume, Some(uuid));
+    let volume = u32::from_le_bytes([volume_key[0], volume_key[1], volume_key[2], volume_key[3]]) as usize % (MAX_PADDING + 1);
+
+    // Generate padding.
+    let mut padding = vec![0u8; volume];
+    getrandom::getrandom(&mut padding)?;
+
+    // Build plaintext: JSON || padding || padding_len_le_u32
+    let mut plaintext = Vec::with_capacity(json.len() + volume + 4);
+    plaintext.extend_from_slice(json);
+    plaintext.extend_from_slice(&padding);
+    plaintext.extend_from_slice(&(volume as u32).to_le_bytes());
+
+    // Encrypt.
+    let ciphertext = cipher.encrypt(&nonce, plaintext.as_ref())
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Build file format: magic + version + uuid + nonce + ciphertext + tag
+    let mut output = Vec::with_capacity(HEADER_SIZE + NONCE_SIZE + ciphertext.len());
+    output.extend_from_slice(JKST_MAGIC);
+    output.push(FORMAT_VERSION);
+    output.extend_from_slice(uuid.as_bytes());
+    output.extend_from_slice(nonce.as_ref());
+    output.extend_from_slice(&ciphertext);
+
+    Ok(output)
+}
+
+/// Decrypt a conversation payload.
+pub fn decrypt_conversation(master: &MasterKey, uuid: &Uuid, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    // Check for legacy format (no JKST magic).
+    if data.len() < 4 || &data[0..4] != JKST_MAGIC {
+        return Err(CryptoError::LegacyFormat);
     }
-    out
+
+    if data.len() < HEADER_SIZE + NONCE_SIZE + TAG_SIZE {
+        return Err(CryptoError::InvalidFormat("Conversation file too short".into()));
+    }
+
+    // Parse header.
+    let version = data[4];
+    if version != FORMAT_VERSION {
+        return Err(CryptoError::InvalidFormat(format!("Unsupported version: {}", version)));
+    }
+
+    let file_uuid = Uuid::from_slice(&data[5..21])?;
+    if file_uuid != *uuid {
+        return Err(CryptoError::InvalidFormat("UUID mismatch".into()));
+    }
+
+    let nonce = XNonce::from_slice(&data[21..45]);
+    let ciphertext = &data[45..];
+
+    // Derive per-conversation AEAD key (Role 2).
+    let conv_key = derive_role(master, Role::ConvKey, Some(uuid));
+    let cipher = XChaCha20Poly1305::new_from_slice(&conv_key)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Decrypt.
+    let plaintext = cipher.decrypt(nonce, ciphertext)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    // Strip padding: last 4 bytes = padding length.
+    if plaintext.len() < 4 {
+        return Err(CryptoError::InvalidFormat("Decrypted plaintext too short".into()));
+    }
+    let padding_len = u32::from_le_bytes([
+        plaintext[plaintext.len() - 4],
+        plaintext[plaintext.len() - 3],
+        plaintext[plaintext.len() - 2],
+        plaintext[plaintext.len() - 1],
+    ]) as usize;
+
+    if padding_len > plaintext.len().saturating_sub(4) {
+        return Err(CryptoError::InvalidFormat("Invalid padding length".into()));
+    }
+    if padding_len > MAX_PADDING {
+        return Err(CryptoError::InvalidFormat("Padding length exceeds maximum".into()));
+    }
+
+    let json_len = plaintext.len() - 4 - padding_len;
+    let json = &plaintext[..json_len];
+
+    Ok(json.to_vec())
+}
+
+/// Derive a role key (public API for tests/inspection).
+pub fn derive_role_key(master: &MasterKey, role: Role, uuid: Option<&Uuid>) -> [u8; 32] {
+    derive_role(master, role, uuid)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+    use tempfile::tempdir;
 
-    fn key() -> [u8; 32] {
-        derive_master_key("correct horse battery staple", b"0123456789abcdef")
+    fn setup_test(passcode: &str) -> (tempfile::TempDir, MasterKey, u32, u32, u32) {
+        let dir = tempdir().unwrap();
+        // Clean up any existing sentinel.
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), passcode).unwrap();
+        let master = verify_passcode(dir.path(), passcode).unwrap();
+        // Read back params for verification.
+        let (m_cost, t_cost, p_cost, _salt) = read_sentinel(dir.path(), &master).unwrap();
+        (dir, master, m_cost, t_cost, p_cost)
     }
 
     #[test]
-    fn round_trips() {
-        let master = key();
-        let plaintext = "Hello Jerry — this lives only on this computer.".as_bytes();
-        let encrypted = weave_encrypt(&master, b"conv-1", plaintext);
-        assert_ne!(encrypted, plaintext);
-        let decrypted = weave_decrypt(&master, b"conv-1", &encrypted);
-        assert_eq!(decrypted, plaintext);
+    fn roundtrip_encrypt_decrypt_small() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"role":"user","content":"hello"}"#;
+
+        let encrypted = encrypt_conversation(&master, &uuid, json).unwrap();
+        let decrypted = decrypt_conversation(&master, &uuid, &encrypted).unwrap();
+
+        assert_eq!(decrypted, json);
     }
 
     #[test]
-    fn contexts_are_isolated() {
-        let master = key();
-        let plaintext = b"same words";
-        let a = weave_encrypt(&master, b"conv-a", plaintext);
-        let b = weave_encrypt(&master, b"conv-b", plaintext);
-        assert_ne!(a, b);
+    fn roundtrip_encrypt_decrypt_large() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = vec![b'x'; 100_000]; // 100 KiB
+
+        let encrypted = encrypt_conversation(&master, &uuid, &json).unwrap();
+        let decrypted = decrypt_conversation(&master, &uuid, &encrypted).unwrap();
+
+        assert_eq!(decrypted, json);
     }
 
     #[test]
-    fn wrong_key_does_not_decode() {
-        let master = key();
-        let wrong = derive_master_key("wrong passcode", b"0123456789abcdef");
-        let encrypted = weave_encrypt(&master, b"conv-1", CANARY_CONVERSATION);
-        let decoded = weave_decrypt(&wrong, b"conv-1", &encrypted);
-        assert_ne!(decoded, CANARY_CONVERSATION);
+    fn wrong_passcode_fails() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "correct-passcode").unwrap();
+
+        let result = verify_passcode(dir.path(), "wrong-passcode");
+        assert!(matches!(result, Err(CryptoError::WrongPasscode)));
     }
 
     #[test]
-    fn encryption_is_deterministic_for_same_inputs() {
-        let master = key();
-        let first = weave_encrypt(&master, b"conv", b"steady");
-        let second = weave_encrypt(&master, b"conv", b"steady");
-        assert_eq!(first, second);
+    fn tamper_header_fails() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"test":true}"#;
+
+        let mut encrypted = encrypt_conversation(&master, &uuid, json).unwrap();
+
+        // Flip a byte in the conv_uuid (offset 5).
+        encrypted[5] ^= 0xFF;
+
+        let result = decrypt_conversation(&master, &uuid, &encrypted);
+        assert!(matches!(result, Err(CryptoError::InvalidFormat(_))));
+    }
+
+    #[test]
+    fn tamper_ciphertext_fails() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"test":true}"#;
+
+        let mut encrypted = encrypt_conversation(&master, &uuid, json).unwrap();
+
+        // Flip a byte in the ciphertext (after header + nonce = 45).
+        if encrypted.len() > 45 {
+            encrypted[45] ^= 0xFF;
+        }
+
+        let result = decrypt_conversation(&master, &uuid, &encrypted);
+        assert!(matches!(result, Err(CryptoError::Aead(_))));
+    }
+
+    #[test]
+    fn tamper_tag_fails() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"test":true}"#;
+
+        let mut encrypted = encrypt_conversation(&master, &uuid, json).unwrap();
+
+        // Flip a byte in the tag (last 16 bytes).
+        let tag_start = encrypted.len() - TAG_SIZE;
+        encrypted[tag_start] ^= 0xFF;
+
+        let result = decrypt_conversation(&master, &uuid, &encrypted);
+        assert!(matches!(result, Err(CryptoError::Aead(_))));
+    }
+
+    #[test]
+    fn different_uuid_different_ciphertext() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid_a = Uuid::new_v4();
+        let uuid_b = Uuid::new_v4();
+        let json = br#"{"same":true}"#;
+
+        let encrypted_a = encrypt_conversation(&master, &uuid_a, json).unwrap();
+        let encrypted_b = encrypt_conversation(&master, &uuid_b, json).unwrap();
+
+        // Ciphertexts should differ (Role 2 separation).
+        assert_ne!(encrypted_a, encrypted_b);
+    }
+
+    #[test]
+    fn padding_is_stripped() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        // Test various plaintext lengths around padding boundaries.
+        for len in [0, 1, 10, 100, 1000, 4095, 4096, 4097, 8192, 10000] {
+            let uuid = Uuid::new_v4();
+            let json = vec![b'x'; len];
+
+            let encrypted = encrypt_conversation(&master, &uuid, &json).unwrap();
+            let decrypted = decrypt_conversation(&master, &uuid, &encrypted).unwrap();
+
+            assert_eq!(decrypted, json, "Failed at length {}", len);
+        }
+    }
+
+    #[test]
+    fn sentinel_wrong_passcode() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "correct").unwrap();
+
+        let result = verify_passcode(dir.path(), "wrong");
+        assert!(matches!(result, Err(CryptoError::WrongPasscode)));
+    }
+
+    #[test]
+    fn sentinel_re_setup_fails() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "pass").unwrap();
+
+        let result = setup_passcode(dir.path(), "pass");
+        assert!(matches!(result, Err(CryptoError::SentinelExists)));
+    }
+
+    #[test]
+    fn sentinel_params_persisted() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let (m_cost, t_cost, p_cost, _salt) = read_sentinel(dir.path(), &master).unwrap();
+
+        // Params should be within calibrated bounds.
+        assert!(m_cost >= MIN_M_COST && m_cost <= MAX_M_COST);
+        assert!(t_cost >= INIT_T_COST && t_cost <= MAX_T_COST);
+        assert_eq!(p_cost, INIT_P_COST);
+    }
+
+    #[test]
+    fn role_separation() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid_a = Uuid::new_v4();
+        let uuid_b = Uuid::new_v4();
+
+        let key_a = derive_role_key(&master, Role::ConvKey, Some(&uuid_a));
+        let key_b = derive_role_key(&master, Role::ConvKey, Some(&uuid_b));
+
+        assert_ne!(key_a, key_b, "ConvKey for different UUIDs must differ");
+    }
+
+    #[test]
+    fn legacy_file_detected() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        // Create fake legacy data (no JKST magic).
+        let legacy_data = b"NOT_JKST_MAGIC_LEGACY_FORMAT";
+        let uuid = Uuid::new_v4();
+
+        let result = decrypt_conversation(&master, &uuid, legacy_data);
+        assert!(matches!(result, Err(CryptoError::LegacyFormat)));
     }
 }

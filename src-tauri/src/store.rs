@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::crypto::{self, CANARY_CONFIG, CANARY_CONVERSATION};
+use crate::crypto::{
+    self, CryptoError, MasterKey, decrypt_conversation,
+    encrypt_conversation, setup_passcode, verify_passcode,
+};
 
 const CONFIG_FILE: &str = "config.json";
 const CONVERSATIONS_DIR: &str = "conversations";
@@ -350,14 +354,6 @@ pub struct Conversation {
     pub updated: u64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ConversationFile {
-    v: u32,
-    id: String,
-    updated: u64,
-    ciphertext: String,
-}
-
 pub struct Store {
     pub data_dir: PathBuf,
 }
@@ -431,23 +427,19 @@ impl Store {
     }
 
     pub fn create_config(&self, passcode: &str) -> Result<([u8; 32], Config), String> {
-        let salt_bytes: [u8; 16] = {
-            let mut salt = [0u8; 16];
-            rand::thread_rng().fill_bytes(&mut salt);
-            salt
-        };
-        let master = crypto::derive_master_key(passcode, &salt_bytes);
-        let canary = hex::encode(crypto::weave_encrypt(
-            &master,
-            b"config",
-            CANARY_CONFIG,
-        ));
+        // Create sentinel with calibrated Argon2id params (Keystone v1).
+        setup_passcode(&self.data_dir, passcode).map_err(|e| e.to_string())?;
+
+        // Verify to get the master key.
+        let master = verify_passcode(&self.data_dir, passcode).map_err(|e| e.to_string())?;
+
+        // Config no longer stores salt/canary — Keystone uses the sentinel.
         let config = Config {
             version: 1,
-            salt: hex::encode(salt_bytes),
+            salt: String::new(), // Unused in Keystone v1, kept for compat.
             setup_complete: false,
             models: ModelPaths::default(),
-            canary,
+            canary: String::new(), // Unused in Keystone v1, kept for compat.
             kv_quant: None,
             target_ctx: None,
             web_search_enabled: default_web_search_enabled(),
@@ -466,26 +458,23 @@ impl Store {
             welcome_tour_enabled: default_welcome_tour_enabled(),
         };
         self.save_config(&config)?;
-        Ok((master, config))
+        Ok((master.to_bytes(), config))
     }
 
     pub fn verify_passcode(&self, passcode: &str) -> Result<([u8; 32], Config), String> {
+        let master = verify_passcode(&self.data_dir, passcode).map_err(|e| match e {
+            CryptoError::WrongPasscode => "That passcode didn't work. Try again.".to_string(),
+            CryptoError::SentinelNotFound => "Jerry isn't set up on this computer yet.".to_string(),
+            CryptoError::LegacyFormat => "Jerry's settings file is damaged and can't be read.".to_string(),
+            _ => format!("Couldn't verify passcode: {e}"),
+        })?;
+
         let config = self.read_config()?;
-        let salt = hex::decode(&config.salt)
-            .map_err(|_| "Jerry's settings file is damaged and can't be read.".to_string())?;
-        let master = crypto::derive_master_key(passcode, &salt);
-        let canary = hex::decode(&config.canary)
-            .map_err(|_| "Jerry's settings file is damaged and can't be read.".to_string())?;
-        let decoded = crypto::weave_decrypt(&master, b"config", &canary);
-        if decoded == CANARY_CONFIG {
-            Ok((master, config))
-        } else {
-            Err("That passcode didn't work. Try again.".to_string())
-        }
+        Ok((master.to_bytes(), config))
     }
 
     pub fn new_conversation(&self, master: &[u8; 32]) -> Result<Conversation, String> {
-        let id = format!("{}-{}", now_ms(), random_hex(4));
+        let id = Uuid::new_v4().to_string();
         let conversation = Conversation {
             id,
             title: "New chat".to_string(),
@@ -509,20 +498,12 @@ impl Store {
         let payload_bytes = serde_json::to_vec(&payload)
             .map_err(|error| format!("Couldn't prepare the conversation: {error}"))?;
 
-        let mut plaintext = Vec::with_capacity(CANARY_CONVERSATION.len() + payload_bytes.len());
-        plaintext.extend_from_slice(CANARY_CONVERSATION);
-        plaintext.extend_from_slice(&payload_bytes);
-
-        let ciphertext = crypto::weave_encrypt(master, conversation.id.as_bytes(), &plaintext);
-        let wrapper = ConversationFile {
-            v: 1,
-            id: conversation.id.clone(),
-            updated: conversation.updated,
-            ciphertext: hex::encode(ciphertext),
-        };
-        let raw = serde_json::to_vec(&wrapper)
-            .map_err(|error| format!("Couldn't prepare the conversation file: {error}"))?;
-        write_private(&self.conversation_path(&conversation.id), &raw)
+        let uuid = Uuid::parse_str(&conversation.id)
+            .map_err(|_| "Invalid conversation UUID".to_string())?;
+        let master_key = MasterKey::new(*master);
+        let ciphertext = encrypt_conversation(&master_key, &uuid, &payload_bytes)
+            .map_err(|e| format!("Couldn't encrypt conversation: {e}"))?;
+        write_private(&self.conversation_path(&conversation.id), &ciphertext)
     }
 
     fn conversation_path(&self, id: &str) -> PathBuf {
@@ -534,23 +515,30 @@ impl Store {
         master: &[u8; 32],
         id: &str,
     ) -> Result<Conversation, String> {
-        let raw = fs::read_to_string(self.conversation_path(id))
+        let path = self.conversation_path(id);
+        let ciphertext = fs::read(&path)
             .map_err(|_| "That conversation couldn't be found.".to_string())?;
-        let wrapper: ConversationFile = serde_json::from_str(&raw)
-            .map_err(|_| "That conversation file is damaged.".to_string())?;
-        let ciphertext = hex::decode(&wrapper.ciphertext)
-            .map_err(|_| "That conversation file is damaged.".to_string())?;
-        let plaintext = crypto::weave_decrypt(master, id.as_bytes(), &ciphertext);
 
-        if plaintext.len() < CANARY_CONVERSATION.len()
-            || &plaintext[..CANARY_CONVERSATION.len()] != CANARY_CONVERSATION
-        {
-            return Err(
-                "That conversation can't be unlocked with this passcode.".to_string(),
-            );
-        }
+        let uuid = Uuid::parse_str(id)
+            .map_err(|_| "Invalid conversation UUID".to_string())?;
+        let master_key = MasterKey::new(*master);
 
-        let payload: ConversationPayload = serde_json::from_slice(&plaintext[CANARY_CONVERSATION.len()..])
+        let plaintext = decrypt_conversation(&master_key, &uuid, &ciphertext)
+            .map_err(|e| match e {
+                CryptoError::LegacyFormat => {
+                    // Legacy .jr file (pre-Keystone) — log once, don't crash.
+                    eprintln!(
+                        "WARNING: Legacy conversation file '{}' cannot be decrypted (Triple Weave format).",
+                        id
+                    );
+                    "That conversation was created with an older version of Jerry and can no longer be opened.".to_string()
+                }
+                CryptoError::Aead(_) => "That conversation can't be unlocked with this passcode.".to_string(),
+                CryptoError::WrongPasscode => "That conversation can't be unlocked with this passcode.".to_string(),
+                _ => format!("Couldn't decrypt conversation: {e}"),
+            })?;
+
+        let payload: ConversationPayload = serde_json::from_slice(&plaintext)
             .map_err(|_| "That conversation file is damaged.".to_string())?;
 
         Ok(Conversation {
@@ -1472,8 +1460,10 @@ mod tests {
             .expect("load");
         assert_eq!(loaded.messages[0].content, "hello world");
 
-        let raw = fs::read_to_string(store.conversation_path(&conversation.id)).expect("raw");
-        assert!(!raw.contains("hello world"), "conversation must be encrypted on disk");
+        let raw = fs::read(store.conversation_path(&conversation.id)).expect("raw");
+        // File should start with JKST magic and not contain plaintext.
+        assert_eq!(&raw[..4], b"JKST", "conversation must use Keystone v1 format");
+        assert!(!raw.windows(11).any(|w| w == b"hello world"), "conversation must be encrypted on disk");
 
         let _ = fs::remove_dir_all(&store.data_dir);
     }
@@ -1518,7 +1508,9 @@ mod tests {
         let store = temp_store("key");
         let (master, _config) = store.create_config("correct horse").expect("config");
         let conversation = store.new_conversation(&master).expect("new conversation");
-        let wrong = crypto::derive_master_key("wrong", b"0123456789abcdef");
+        // Use a random master key (different from the one used to encrypt)
+        let mut wrong = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut wrong);
         assert!(store.load_conversation(&wrong, &conversation.id).is_err());
         let _ = fs::remove_dir_all(&store.data_dir);
     }

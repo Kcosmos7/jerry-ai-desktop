@@ -18,9 +18,15 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-pbkdf2 = "0.12"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+zeroize = "1.8"
 rand = "0.8"
+getrandom = "0.2"
+base64 = "0.22"
 hex = "0.4"
+tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 scraper = "0.20"
 urlencoding = "2.1"
@@ -32,3 +38,4 @@ zip = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "fs"] }
 fs4 = "0.6"
 ptts = { version = "0.10", features = ["audio", "hf"] }
+uuid = { version = "1", features = ["v4", "serde"] }
