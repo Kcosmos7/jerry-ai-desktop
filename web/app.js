@@ -332,7 +332,16 @@
     return allowed ? allowed.has(to) : false;
   }
 
+  // Guard to prevent concurrent state transitions
+  let isTransitioning = false;
+
   function setAppState(newState, meta = {}) {
+    // Prevent re-entrant transitions
+    if (isTransitioning) {
+      console.warn(`State transition blocked: already transitioning (${app.state} -> ${newState})`);
+      return false;
+    }
+
     const oldState = app.state;
     if (oldState === newState) return false; // no-op
 
@@ -341,51 +350,56 @@
       return false;
     }
 
-    app.state = newState;
-    app.stateMeta = meta;
+    isTransitioning = true;
+    try {
+      app.state = newState;
+      app.stateMeta = meta;
 
-    // Dispatch for ambient animation
-    window.dispatchEvent(new CustomEvent("app:state", {
-      detail: { state: newState, meta }
-    }));
+      // Dispatch for ambient animation
+      window.dispatchEvent(new CustomEvent("app:state", {
+        detail: { state: newState, meta }
+      }));
 
-    // Update UI components that react to global state
-    syncUIForState(newState, meta);
+      // Update UI components that react to global state
+      syncUIForState(newState, meta);
 
-    // Stats sidebar phase (must match mock expectations: "reading" for prefill, "writing" for generation)
-    if (newState === AppState.RECEIVING || newState === AppState.SEARCHING || newState === AppState.THINKING) {
-      stats.phase = "reading";
-    } else if (newState === AppState.GENERATING) {
-      stats.phase = "writing";
-    } else if (newState === AppState.SPEAKING) {
-      stats.phase = "speaking";
-    } else {
-      stats.phase = null;
+      // Stats sidebar phase (must match mock expectations: "reading" for prefill, "writing" for generation)
+      if (newState === AppState.RECEIVING || newState === AppState.SEARCHING || newState === AppState.THINKING) {
+        stats.phase = "reading";
+      } else if (newState === AppState.GENERATING) {
+        stats.phase = "writing";
+      } else if (newState === AppState.SPEAKING) {
+        stats.phase = "speaking";
+      } else {
+        stats.phase = null;
+      }
+      refreshStats();
+
+      // Auto-transition: COMPLETED -> IDLE after 2s (unless voice is speaking)
+      if (newState === AppState.COMPLETED) {
+        clearTimeout(app._idleTimer);
+        app._idleTimer = setTimeout(() => {
+          if (app.state === AppState.COMPLETED && !app.voiceEnabled) {
+            setAppState(AppState.IDLE);
+          }
+        }, 2000);
+      }
+
+      // Auto-transition: SPEAKING -> COMPLETED handled by voice playback onEnd
+      // ERROR -> IDLE after 2.4s (matching original setComposerSpectrum behavior)
+      if (newState === AppState.ERROR) {
+        clearTimeout(app._idleTimer);
+        app._idleTimer = setTimeout(() => {
+          if (app.state === AppState.ERROR) {
+            setAppState(AppState.IDLE);
+          }
+        }, 2400);
+      }
+
+      return true;
+    } finally {
+      isTransitioning = false;
     }
-    refreshStats();
-
-    // Auto-transition: COMPLETED -> IDLE after 2s (unless voice is speaking)
-    if (newState === AppState.COMPLETED) {
-      clearTimeout(app._idleTimer);
-      app._idleTimer = setTimeout(() => {
-        if (app.state === AppState.COMPLETED && !app.voiceEnabled) {
-          setAppState(AppState.IDLE);
-        }
-      }, 2000);
-    }
-
-    // Auto-transition: SPEAKING -> COMPLETED handled by voice playback onEnd
-    // ERROR -> IDLE after 2.4s (matching original setComposerSpectrum behavior)
-    if (newState === AppState.ERROR) {
-      clearTimeout(app._idleTimer);
-      app._idleTimer = setTimeout(() => {
-        if (app.state === AppState.ERROR) {
-          setAppState(AppState.IDLE);
-        }
-      }, 2400);
-    }
-
-    return true;
   }
 
   // Expose setAppState on app object for modules like welcome.js
@@ -465,6 +479,19 @@
     stopRequested = false;
   }
 
+  // Prevent multiple simultaneous sends
+  let isSending = false;
+
+  async function sendMessage() {
+    if (isSending) return;
+    isSending = true;
+    try {
+      await handleSend();
+    } finally {
+      isSending = false;
+    }
+  }
+
   const app = {
     snapshot: null,
     current: null,
@@ -507,12 +534,48 @@
 
   function toast(message, ms = 3600) {
     const el = $("toast");
+    if (!el) return;
     el.textContent = message;
     el.hidden = false;
     clearTimeout(toast._timer);
     toast._timer = setTimeout(() => {
-      el.hidden = true;
+      if (el && !el.hidden) el.hidden = true;
     }, ms);
+  }
+
+  // Properly clean up all app resources
+  function cleanupApp() {
+    // Clear all intervals
+    if (app.enginePoll) {
+      clearInterval(app.enginePoll);
+      app.enginePoll = null;
+    }
+    if (app._idleTimer) {
+      clearTimeout(app._idleTimer);
+      app._idleTimer = null;
+    }
+    if (toast._timer) {
+      clearTimeout(toast._timer);
+      toast._timer = null;
+    }
+    // Stop voice playback
+    stopVoice();
+    // Destroy ambient
+    if (app.ambient) {
+      app.ambient.destroy();
+      app.ambient = null;
+    }
+    // Close any open panels/menus
+    closeMsgMenu();
+    hideSearchPanel();
+    // Clear pending delete
+    app.pendingDelete = null;
+    // Clear voice playback
+    app.currentVoicePlayback = null;
+    // Clear search state
+    app.searchResults = null;
+    app.searchQuery = null;
+    app.searchPanelOpen = false;
   }
 
   function relativeTime(ts) {
@@ -567,13 +630,19 @@
     // Can stop from GENERATING, SPEAKING, or THINKING states
     if (![AppState.GENERATING, AppState.SPEAKING, AppState.THINKING].includes(app.state) || stopRequested) return;
     stopRequested = true;
-    $("stopBtn").disabled = true;
+    const stopBtn = $("stopBtn");
+    if (stopBtn) stopBtn.disabled = true;
     // The stream ends at the next chunk; whatever text already arrived
     // stays as the reply. The engine itself keeps running.
     try {
       await invoke("stop_generation");
     } catch {
       /* the reply settles on its own either way */
+    } finally {
+      // Always reset the stop flag so the next send works
+      stopRequested = false;
+      const btn = $("stopBtn");
+      if (btn) btn.disabled = false;
     }
     // Stop voice playback if speaking
     if (app.state === AppState.SPEAKING) {
@@ -581,11 +650,19 @@
     }
   }
 
-  function autosize(textarea) {
-    if (!textarea) return;
-    textarea.style.height = "auto";
-    textarea.style.height = Math.min(textarea.scrollHeight, 200) + "px";
-  }
+  // Debounced autosize to avoid layout thrashing
+  const autosizeDebounced = (() => {
+    let timeout = null;
+    return (textarea) => {
+      if (!textarea) return;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => {
+        if (!textarea) return;
+        textarea.style.height = "auto";
+        textarea.style.height = Math.min(textarea.scrollHeight, 200) + "px";
+      }, 0);
+    };
+  })();
 
   /* ---------------- voice playback engine ---------------- */
 
@@ -616,13 +693,7 @@
     stopVoice();
 
     try {
-      // Decode the audio buffer
-      const decoded = await ctx.decodeAudioData(
-        new Float32Array(audioBuffer.samples).buffer.slice(0), // Create ArrayBuffer from samples
-        // Actually, we need to create proper AudioBuffer
-      );
-
-      // Create proper AudioBuffer from samples
+      // Create proper AudioBuffer from samples (the backend returns raw samples, not encoded audio)
       const buffer = ctx.createBuffer(
         audioBuffer.channels,
         audioBuffer.samples.length / audioBuffer.channels,
@@ -656,8 +727,8 @@
           const progress = Math.min(1, elapsed / duration);
           onProgress(progress, elapsed, duration);
           // Compute RMS for ambient
-          if (app.ambient && app.ambient.getRMS) {
-            const rms = computeRMS(buffer, elapsed, duration);
+          if (app.ambient && typeof app.ambient.getRMS === "function") {
+            const rms = computeRMS(buffer, ctx.currentTime - startTime, duration);
             if (rms > 0) {
               window.dispatchEvent(new CustomEvent("ambient:audio", { detail: rms }));
             }
@@ -719,13 +790,15 @@
   // Stop current voice playback
   function stopVoice() {
     if (app.currentVoicePlayback) {
-      const { source, progressInterval } = app.currentVoicePlayback;
+      const { source, progressInterval, onEnd } = app.currentVoicePlayback;
       if (progressInterval) clearInterval(progressInterval);
       try {
         source.stop();
       } catch (e) {
         // Already stopped
       }
+      // Call onEnd callback to reset button UI
+      if (onEnd) onEnd();
       app.currentVoicePlayback = null;
       if (app.state === AppState.SPEAKING) {
         setAppState(AppState.COMPLETED);
@@ -1188,6 +1261,9 @@
       }
     }, 2500);
   }
+
+  // Clean up on page unload
+  window.addEventListener("beforeunload", cleanupApp);
 
   /* ---------------- main app ---------------- */
 
@@ -1977,6 +2053,8 @@
   }
 
   // Show/hide search panel
+  let searchPanelFocusTrap = null;
+
   function showSearchPanel() {
     const panel = $("searchPanel");
     if (!panel) return;
@@ -1984,6 +2062,32 @@
     app.searchPanelOpen = true;
     // Focus the close button for accessibility
     setTimeout(() => $("searchPanelClose")?.focus(), 50);
+
+    // Add focus trap
+    searchPanelFocusTrap = (event) => {
+      if (event.key === "Tab") {
+        const focusableElements = panel.querySelectorAll(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+        );
+        const firstElement = focusableElements[0];
+        const lastElement = focusableElements[focusableElements.length - 1];
+
+        if (event.shiftKey) {
+          if (document.activeElement === firstElement) {
+            event.preventDefault();
+            lastElement.focus();
+          }
+        } else {
+          if (document.activeElement === lastElement) {
+            event.preventDefault();
+            firstElement.focus();
+          }
+        }
+      } else if (event.key === "Escape") {
+        hideSearchPanel();
+      }
+    };
+    document.addEventListener("keydown", searchPanelFocusTrap);
   }
 
   function hideSearchPanel() {
@@ -1991,6 +2095,11 @@
     if (!panel) return;
     panel.hidden = true;
     app.searchPanelOpen = false;
+    // Remove focus trap
+    if (searchPanelFocusTrap) {
+      document.removeEventListener("keydown", searchPanelFocusTrap);
+      searchPanelFocusTrap = null;
+    }
     // Return focus to search button
     $("searchBtn")?.focus();
   }
@@ -2160,7 +2269,7 @@
       app.current = updated;
       upsertSummary(updated);
       input.value = "";
-      autosize(input);
+      autosizeDebounced(input);
       setSendReady();
       renderConversation(updated);
       renderSidebar();
@@ -2660,6 +2769,14 @@
     showDownloadConfirm();
     $("dlOverlay").hidden = false;
     $("dlStart").focus();
+
+    // Add ESC key handler to close download popup
+    downloadEscHandler = (event) => {
+      if (event.key === "Escape") {
+        closeDownloadPopup();
+      }
+    };
+    document.addEventListener("keydown", downloadEscHandler);
   }
 
   function showDownloadConfirm() {
@@ -2795,8 +2912,15 @@
     toast(`${name} is ready to use.`);
   }
 
+  let downloadEscHandler = null;
+
   function closeDownloadPopup() {
+    if (download) download.canceled = true;
     $("dlOverlay").hidden = true;
+    if (downloadEscHandler) {
+      document.removeEventListener("keydown", downloadEscHandler);
+      downloadEscHandler = null;
+    }
     download = null;
   }
 
@@ -3417,7 +3541,7 @@
     });
 
     $("newChatBtn").addEventListener("click", createConversation);
-    $("composer").addEventListener("submit", handleSend);
+    $("composer").addEventListener("submit", sendMessage);
     $("stopBtn").addEventListener("click", stopGeneration);
     $("searchBtn").addEventListener("click", () => {
       const query = $("input").value.trim();
@@ -3457,7 +3581,7 @@
     });
 
     $("input").addEventListener("input", (event) => {
-      autosize(event.target);
+      autosizeDebounced(event.target);
       setSendReady();
     });
     $("input").addEventListener("keydown", (event) => {
