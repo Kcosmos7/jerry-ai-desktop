@@ -985,6 +985,80 @@ body:not(.stats-on) #stats {
 .gen-card .btn-primary { width: 100%; margin-top: 4px; }
 .gen-card #genError { text-align: center; }
 
+/* ============ Welcome tour (Screen J) ============ */
+
+.welcome-overlay {
+  background: color-mix(in srgb, var(--paper) 88%, var(--surface));
+  z-index: 100;
+}
+.welcome-overlay[hidden] { display: none; }
+
+.welcome-card {
+  position: relative;
+  width: 100%; max-width: 560px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-dialog);
+  box-shadow: var(--shadow-pop);
+  padding: 40px 48px;
+  text-align: center;
+  animation: fade-in var(--t-dialog) ease-out;
+}
+
+.welcome-skip {
+  position: absolute; top: 24px; right: 24px;
+}
+
+.welcome-avatar {
+  width: 120px; height: 120px; margin: 0 auto 24px;
+  border-radius: 50%;
+  display: grid; place-items: center;
+}
+.welcome-spectrum { width: 120px; height: 120px; }
+
+.welcome-title {
+  font-family: var(--font-ui);
+  font-size: var(--fs-h1);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+.welcome-sub {
+  font-size: var(--fs-body);
+  color: var(--muted);
+  margin-top: 12px;
+  max-width: 420px;
+  margin-left: auto;
+  margin-right: auto;
+  line-height: 1.55;
+}
+
+.welcome-progress {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--faint);
+  margin-top: 24px;
+}
+
+.welcome-actions {
+  display: flex; gap: 12px; justify-content: center;
+  margin-top: 32px;
+}
+
+.welcome-spotlight {
+  position: fixed; inset: 0; z-index: 90;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    transparent 0,
+    transparent var(--spot-r, 120px),
+    rgba(0, 0, 0, 0.7) 100%
+  );
+}
+.welcome-spotlight[hidden] { display: none; }
+
 /* ---- Stage 13 — settings controls ---- */
 
 /* A select that matches .gate-input's field treatment: same border, radius,

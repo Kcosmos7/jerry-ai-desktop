@@ -131,6 +131,18 @@ pub struct Config {
     /// Output device the user picked ("" = whatever the system uses).
     #[serde(default = "default_voice_sink_id")]
     pub voice_sink_id: String,
+
+    // ---- Welcome tour (Stage 14) ----
+    /// Whether the one-time welcome tour has been completed.
+    #[serde(default = "default_welcome_tour_completed")]
+    pub welcome_tour_completed: bool,
+    /// Tour script version — bumped when the tour content changes so
+    /// returning users can see updates.
+    #[serde(default = "default_welcome_tour_version")]
+    pub welcome_tour_version: u32,
+    /// User can disable the tour in Settings → Welcome.
+    #[serde(default = "default_welcome_tour_enabled")]
+    pub welcome_tour_enabled: bool,
 }
 
 /* ---- defaults for the user preferences above (see `Config`) ---- */
@@ -177,12 +189,26 @@ fn default_voice_sink_id() -> String {
     String::new()
 }
 
+/* ---- Welcome tour defaults (Stage 14) ---- */
+
+fn default_welcome_tour_completed() -> bool {
+    false
+}
+
+fn default_welcome_tour_version() -> u32 {
+    0
+}
+
+fn default_welcome_tour_enabled() -> bool {
+    true
+}
+
 /// The user preferences the settings screens read and write: web search,
-/// performance sidebar, ambient animation, and voice. Snake_case JSON
-/// names, one per `Config` field of the same name. Out-of-range values
-/// are corrected on save ([`UserSettings::sanitized`]), never rejected —
-/// a settings screen must not be able to fail with an error the user
-/// can't act on.
+/// performance sidebar, ambient animation, voice, and welcome tour.
+/// Snake_case JSON names, one per `Config` field of the same name.
+/// Out-of-range values are corrected on save ([`UserSettings::sanitized`]),
+/// never rejected — a settings screen must not be able to fail with an
+/// error the user can't act on.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UserSettings {
     pub web_search_enabled: bool,
@@ -195,6 +221,10 @@ pub struct UserSettings {
     pub voice_default: String,
     pub voice_volume: f32,
     pub voice_sink_id: String,
+    // Welcome tour (Stage 14)
+    pub welcome_tour_completed: bool,
+    pub welcome_tour_version: u32,
+    pub welcome_tour_enabled: bool,
 }
 
 impl Config {
@@ -212,6 +242,10 @@ impl Config {
             voice_default: self.voice_default.clone(),
             voice_volume: self.voice_volume,
             voice_sink_id: self.voice_sink_id.clone(),
+            // Welcome tour (Stage 14)
+            welcome_tour_completed: self.welcome_tour_completed,
+            welcome_tour_version: self.welcome_tour_version,
+            welcome_tour_enabled: self.welcome_tour_enabled,
         }
     }
 }
@@ -220,7 +254,8 @@ impl UserSettings {
     /// Coerce every value into the range the app actually supports:
     /// results 1..=8, intensity/voice from their known sets, volume
     /// 0.0..=1.0 (NaN becomes full volume), device id at most 256
-    /// characters. Booleans pass through untouched.
+    /// characters, welcome tour version clamped to >= 0. Booleans pass
+    /// through untouched.
     pub fn sanitized(mut self) -> UserSettings {
         self.search_max_results = self.search_max_results.clamp(1, 8);
         if !matches!(self.ambient_intensity.as_str(), "subtle" | "normal" | "expressive") {
@@ -236,6 +271,12 @@ impl UserSettings {
         };
         if self.voice_sink_id.chars().count() > 256 {
             self.voice_sink_id = self.voice_sink_id.chars().take(256).collect();
+        }
+        // Welcome tour (Stage 14): u32 can't be negative in JSON, but
+        // guard against hand-edited configs with a signed int that
+        // serde coerces to a huge u32 — clamp absurdly large values to 0.
+        if self.welcome_tour_version > 10_000 {
+            self.welcome_tour_version = 0;
         }
         self
     }
@@ -253,6 +294,10 @@ impl UserSettings {
         config.voice_default = settings.voice_default;
         config.voice_volume = settings.voice_volume;
         config.voice_sink_id = settings.voice_sink_id;
+        // Welcome tour (Stage 14)
+        config.welcome_tour_completed = settings.welcome_tour_completed;
+        config.welcome_tour_version = settings.welcome_tour_version;
+        config.welcome_tour_enabled = settings.welcome_tour_enabled;
     }
 }
 
@@ -415,6 +460,10 @@ impl Store {
             voice_default: default_voice_default(),
             voice_volume: default_voice_volume(),
             voice_sink_id: default_voice_sink_id(),
+            // Welcome tour (Stage 14)
+            welcome_tour_completed: default_welcome_tour_completed(),
+            welcome_tour_version: default_welcome_tour_version(),
+            welcome_tour_enabled: default_welcome_tour_enabled(),
         };
         self.save_config(&config)?;
         Ok((master, config))
@@ -1158,6 +1207,10 @@ mod tests {
             voice_default: "builtin".to_string(),
             voice_volume: 1.0,
             voice_sink_id: String::new(),
+            // Welcome tour (Stage 14)
+            welcome_tour_completed: false,
+            welcome_tour_version: 0,
+            welcome_tour_enabled: true,
         }
     }
 
@@ -1190,6 +1243,10 @@ mod tests {
             voice_default: "jerryv2".to_string(),
             voice_volume: 0.4,
             voice_sink_id: "speaker-1".to_string(),
+            // Welcome tour (Stage 14)
+            welcome_tour_completed: true,
+            welcome_tour_version: 2,
+            welcome_tour_enabled: false,
         };
         settings.clone().apply_to(&mut config);
         store.save_config(&config).expect("save");
@@ -1733,5 +1790,74 @@ mod tests {
         assert_eq!(arch.n_layer, 2);
         assert_eq!(arch.kv_heads, vec![2; 2]);
         let _ = fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
+    /* ---------- Welcome tour (Stage 14) ---------- */
+
+    #[test]
+    fn welcome_tour_defaults_when_missing_from_legacy_config() {
+        // A config written before Stage 14 (no welcome fields) must parse,
+        // and every welcome field must come back at its default.
+        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
+        let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
+        assert!(!parsed.welcome_tour_completed);
+        assert_eq!(parsed.welcome_tour_version, 0);
+        assert!(parsed.welcome_tour_enabled);
+
+        // The UserSettings view must also reflect the defaults.
+        let settings = parsed.user_settings();
+        assert!(!settings.welcome_tour_completed);
+        assert_eq!(settings.welcome_tour_version, 0);
+        assert!(settings.welcome_tour_enabled);
+    }
+
+    #[test]
+    fn welcome_tour_round_trip_through_config_file() {
+        let store = temp_store("welcome-tour");
+        let (_master, mut config) = store.create_config("1234").expect("config");
+
+        let settings = UserSettings {
+            web_search_enabled: true,
+            search_max_results: 5,
+            stats_default: true,
+            ambient_enabled: true,
+            ambient_intensity: "normal".to_string(),
+            voice_enabled: false,
+            voice_auto_play: false,
+            voice_default: "builtin".to_string(),
+            voice_volume: 1.0,
+            voice_sink_id: String::new(),
+            // Welcome tour (Stage 14)
+            welcome_tour_completed: true,
+            welcome_tour_version: 3,
+            welcome_tour_enabled: false,
+        };
+        settings.clone().apply_to(&mut config);
+        store.save_config(&config).expect("save");
+
+        let reloaded = store.read_config().expect("read back").user_settings();
+        assert_eq!(reloaded, settings);
+
+        // Also verify the raw Config fields persisted.
+        let raw = store.read_config().expect("read raw");
+        assert!(raw.welcome_tour_completed);
+        assert_eq!(raw.welcome_tour_version, 3);
+        assert!(!raw.welcome_tour_enabled);
+
+        let _ = fs::remove_dir_all(&store.data_dir);
+    }
+
+    #[test]
+    fn welcome_tour_sanitize_version_clamps_absurd_values() {
+        // u32 in JSON can't be negative, but a hand-edited config with a
+        // signed integer that serde coerces to a huge u32 should be
+        // clamped to 0 rather than kept as-is.
+        let mut settings = default_settings();
+        settings.welcome_tour_version = 999; // normal bump — accepted
+        assert_eq!(settings.clone().sanitized().welcome_tour_version, 999);
+
+        // Absurdly large (simulating a negative i32 that wrapped) → clamped.
+        settings.welcome_tour_version = 100_000;
+        assert_eq!(settings.sanitized().welcome_tour_version, 0);
     }
 }

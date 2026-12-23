@@ -388,6 +388,9 @@
     return true;
   }
 
+  // Expose setAppState on app object for modules like welcome.js
+  app.setAppState = setAppState;
+
   // Centralized UI sync — all components that reflect global state
   function syncUIForState(state, meta) {
     // Composer: send/stop button swap
@@ -493,6 +496,12 @@
     ambientEnabled: true,
     ambientIntensity: "normal",
   };
+
+  // Attach methods to app object so they're accessible to modules like welcome.js
+  // These are defined later in the IIFE but we assign them here for early reference
+  app.synthesizeAndPlay = null; // will be assigned after function definition
+  app.setAppState = null; // will be assigned after function definition
+  app.saveUserSettings = null; // will be assigned after function definition
 
   /* ---------------- small helpers ---------------- */
 
@@ -796,6 +805,9 @@
       });
     }
   }
+
+  // Expose synthesizeAndPlay on app object for modules like welcome.js
+  app.synthesizeAndPlay = synthesizeAndPlay;
 
   // Load voice settings from the shared settings store (localStorage
   // mirrors whatever the backend holds, so this stays synchronous).
@@ -1102,6 +1114,13 @@
     try {
       const snapshot = await invoke("complete_setup");
       $("wizard").hidden = true;
+      // Load settings BEFORE entering app, so welcome tour can check them
+      await loadUserSettings();
+      // Run welcome tour if enabled and not completed
+      if (app.welcomeTourEnabled && !app.welcomeTourCompleted) {
+        const { startWelcomeTour } = await import("./welcome.js");
+        await startWelcomeTour(app);
+      }
       enterApp(snapshot);
       toast("You're all set. Welcome to Jerry.");
     } catch (error) {
@@ -1698,6 +1717,11 @@
     voice_default: "builtin",
     voice_volume: 1.0,
     voice_sink_id: "",
+    // Welcome tour (Stage 14)
+    welcome_tour_completed: false,
+    welcome_tour_version: 0,
+    welcome_tour_enabled: true,
+    welcome_personality: "formal",
   };
 
   // Same clamps the backend applies, so a stale or hand-edited value
@@ -1735,6 +1759,16 @@
           ? volume
           : SETTINGS_DEFAULTS.voice_volume,
       voice_sink_id: typeof source.voice_sink_id === "string" ? source.voice_sink_id : "",
+      // Welcome tour (Stage 14) — personality is UI-only (not in backend),
+      // so it only lives in localStorage.
+      welcome_tour_completed: bool(source.welcome_tour_completed, SETTINGS_DEFAULTS.welcome_tour_completed),
+      welcome_tour_version: Number.isFinite(Number(source.welcome_tour_version))
+        ? Number(source.welcome_tour_version)
+        : SETTINGS_DEFAULTS.welcome_tour_version,
+      welcome_tour_enabled: bool(source.welcome_tour_enabled, SETTINGS_DEFAULTS.welcome_tour_enabled),
+      welcome_personality: ["formal", "warm", "concise"].includes(source.welcome_personality)
+        ? source.welcome_personality
+        : SETTINGS_DEFAULTS.welcome_personality,
     };
   }
 
@@ -1750,6 +1784,7 @@
     };
     const searchMax = parseInt(get("jerry.searchMax"), 10);
     const volume = parseFloat(get("jerry.voiceVolume"));
+    const welcomeVersion = parseInt(get("jerry.welcomeVersion"), 10);
     return sanitizeSettings({
       web_search_enabled:
         get("jerry.webSearch") === null
@@ -1766,6 +1801,11 @@
       voice_default: get("jerry.voiceDefaultVoice") || SETTINGS_DEFAULTS.voice_default,
       voice_volume: Number.isFinite(volume) ? volume : SETTINGS_DEFAULTS.voice_volume,
       voice_sink_id: get("jerry.voiceSink") || "",
+      // Welcome tour (Stage 14) — mirrored in localStorage only (not in backend)
+      welcome_tour_completed: get("jerry.welcomeCompleted") === "true",
+      welcome_tour_version: Number.isFinite(welcomeVersion) ? welcomeVersion : SETTINGS_DEFAULTS.welcome_tour_version,
+      welcome_tour_enabled: get("jerry.welcomeEnabled") !== "false",
+      welcome_personality: get("jerry.welcomePersonality") || SETTINGS_DEFAULTS.welcome_personality,
     });
   }
 
@@ -1786,6 +1826,11 @@
       localStorage.setItem("jerry.voiceDefaultVoice", saved.voice_default);
       localStorage.setItem("jerry.voiceVolume", String(saved.voice_volume));
       localStorage.setItem("jerry.voiceSink", saved.voice_sink_id);
+      // Welcome tour (Stage 14) — mirrored in localStorage only (not in backend)
+      localStorage.setItem("jerry.welcomeCompleted", String(saved.welcome_tour_completed));
+      localStorage.setItem("jerry.welcomeVersion", String(saved.welcome_tour_version));
+      localStorage.setItem("jerry.welcomeEnabled", String(saved.welcome_tour_enabled));
+      localStorage.setItem("jerry.welcomePersonality", saved.welcome_personality);
     } catch {
       /* preview-only storage; ignore failures */
     }
@@ -1804,6 +1849,11 @@
       voice_default: app.voiceDefaultVoice,
       voice_volume: app.voiceVolume,
       voice_sink_id: app.voiceSink,
+      // Welcome tour (Stage 14)
+      welcome_tour_completed: app.welcomeTourCompleted,
+      welcome_tour_version: app.welcomeTourVersion,
+      welcome_tour_enabled: app.welcomeTourEnabled,
+      welcome_personality: app.welcomePersonality,
     });
   }
 
@@ -1818,6 +1868,11 @@
     app.voiceDefaultVoice = applied.voice_default;
     app.voiceVolume = applied.voice_volume;
     app.voiceSink = applied.voice_sink_id;
+    // Welcome tour (Stage 14)
+    app.welcomeTourCompleted = applied.welcome_tour_completed;
+    app.welcomeTourVersion = applied.welcome_tour_version;
+    app.welcomeTourEnabled = applied.welcome_tour_enabled;
+    app.welcomePersonality = applied.welcome_personality;
     // The stats default is applied at boot, before unlock, so the
     // authoritative value has to be in localStorage for next launch.
     writeStoredSettings(applied);
@@ -1853,6 +1908,9 @@
     writeStoredSettings(authoritative);
     return authoritative;
   }
+
+  // Expose saveUserSettings on app object for modules like welcome.js
+  app.saveUserSettings = saveUserSettings;
 
   /* ---------------- Web Search ---------------- */
 
@@ -3125,6 +3183,16 @@
     updateVoiceUI();
     populateAudioDevices();
 
+    // Welcome tour controls (Stage 14)
+    const welcomeEnabled = $("genWelcomeEnabled");
+    if (welcomeEnabled) {
+      welcomeEnabled.checked = app.welcomeTourEnabled;
+      syncSwitch(welcomeEnabled);
+    }
+    for (const button of document.querySelectorAll("#genOverlay [data-welcome]")) {
+      button.setAttribute("aria-checked", String(button.dataset.welcome === app.welcomePersonality));
+    }
+
     $("genOverlay").hidden = false;
     // Focus without scrolling: .gen-card is the scroll container, and
     // focusing the bottom Done button would open the dialog already
@@ -3539,6 +3607,29 @@
         saveUserSettings();
       });
     }
+
+    // Welcome tour controls (Stage 14)
+    $("genWelcomeEnabled").addEventListener("change", () => {
+      app.welcomeTourEnabled = $("genWelcomeEnabled").checked;
+      syncSwitch($("genWelcomeEnabled"));
+      saveUserSettings();
+      toast(app.welcomeTourEnabled ? "Welcome tour enabled." : "Welcome tour disabled.");
+    });
+    for (const button of document.querySelectorAll("#genOverlay [data-welcome]")) {
+      button.addEventListener("click", () => {
+        for (const other of document.querySelectorAll("#genOverlay [data-welcome]")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        app.welcomePersonality = button.dataset.welcome;
+        saveUserSettings();
+        toast(`Welcome personality: ${button.dataset.welcome.charAt(0).toUpperCase() + button.dataset.welcome.slice(1)}`);
+      });
+    }
+    $("genWelcomeReplay").addEventListener("click", async () => {
+      const { startWelcomeTour } = await import("./welcome.js");
+      await startWelcomeTour(app);
+    });
+
     $("genAudioDevice").addEventListener("change", async () => {
       const select = $("genAudioDevice");
       app.voiceSink = select.value || "";

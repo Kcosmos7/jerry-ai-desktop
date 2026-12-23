@@ -310,3 +310,16 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - **Ambient animation bug fixed (it had never run in the app):** `initAmbient` guarded on the nonexistent `window.attachAmbient` (the module exports `window.JerryAmbient.attach`) and only ran `if (hasTauri)`; `ambient.js` also had `_resize()` before system init (TypeError), `_startLoop()` called but never defined, `style.height` written onto the `height` attribute (NaN → invisible buffer), particle pool never respawning (canvas went blank after ~2 s), and `dpr` applied twice. Now initializes in browser preview too and honors the ambient setting.
    - **Accessibility:** every settings toggle is `role="switch"` with `aria-checked` synced on change and on dialog open; volume/device rows label their controls via `aria-labelledby`.
    - Verified: `cargo test` 93 pass (4 new — pre-Stage-13 config migration, settings round trip, sanitization clamps, max-results clamp); Playwright 27/27 (sync → toggle → persistence across reload → two-step reset, ambient canvas on/off, zero console errors *and* warnings) + search-button-visible-by-default/slice check; full instrumented probe `ERRORS: none`; `node --check` on `app.js` and `ambient/ambient.js`.
+
+## Stage 14 — Butler Welcome Experience (manual native check)
+
+24. **Stage 14 — Butler welcome experience (complete):** A memorable first-launch tour with Reginald the butler (Phonon + JerryV2 voice):
+   - **Rust config:** `welcome_tour_completed`, `welcome_tour_version`, `welcome_tour_enabled` fields on `Config` with `#[serde(default)]` migration; 3 new tests (96 total pass).
+   - **Welcome overlay** (`#welcomeOverlay`): full-screen modal after setup, before chat; butler avatar with spectrum ring; 8-step script with personality variants (formal/warm/concise); progress indicator; Next/Skip buttons; focus trap; Escape to skip.
+   - **Spotlight animation** (`#welcomeSpotlight`): CSS radial gradient with `--spot-x/--spot-y/--spot-r` custom properties; highlights sidebar → chat → stats → topbar → model chip → voice controls → closing; respects `prefers-reduced-motion` (instant snap).
+   - **TTS integration:** Uses `synthesizeAndPlay` with JerryV2 voice for formal, builtin for warm/concise; ambient state syncs to `SPEAKING` via existing `setAppState`; graceful fallback if TTS fails (text-only, continue).
+   - **Settings integration** (General → Welcome Experience): enable/disable toggle, personality segmented control (formal/warm/concise), "Replay welcome tour" button; all persist via `get_settings`/`save_settings` + localStorage mirror.
+   - **Flow:** `finishSetup` (after `complete_setup`) → loads settings → runs tour if enabled & not completed → `enterApp`; tour marks `welcome_tour_completed=true`, `version=1` on finish/skip.
+   - **Voice disabled:** tour runs text-only, no TTS, ambient stays idle.
+   - **Reduced motion:** spotlight snaps without radius animation.
+   - Verified: `cargo test` 96 pass (+3 welcome tests); `node --check` on `app.js`, `welcome.js`; welcome markup/styles in index.html/styles.css; personality variants implemented; spotlight targets correct UI regions; settings sync works.

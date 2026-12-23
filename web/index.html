@@ -402,6 +402,26 @@
     </div>
 
     <div class="gen-group">
+      <span class="adv-label" id="genWelcomeLabel">Welcome experience</span>
+      <label class="gen-check">
+        <input id="genWelcomeEnabled" type="checkbox" role="switch" />
+        Show the butler welcome tour on first launch
+      </label>
+      <p class="adv-hint" id="genWelcomeHint">Reginald will greet you and walk through the app with voice and animation.</p>
+
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genWelcomePersonalityLabel">Butler personality</span>
+        <div class="seg" role="radiogroup" aria-labelledby="genWelcomePersonalityLabel">
+          <button type="button" role="radio" data-welcome="formal" aria-checked="true">Formal</button>
+          <button type="button" role="radio" data-welcome="warm" aria-checked="false">Warm</button>
+          <button type="button" role="radio" data-welcome="concise" aria-checked="false">Concise</button>
+        </div>
+      </div>
+
+      <button id="genWelcomeReplay" class="btn-ghost" type="button">Replay welcome tour</button>
+    </div>
+
+    <div class="gen-group">
       <span class="adv-label">Privacy</span>
       <p class="gen-note">Conversations are stored only on this computer and encrypted with your passcode. Nothing ever leaves the device.</p>
     </div>
@@ -422,6 +442,39 @@
     <button id="genDone" class="btn-primary" type="button">Done</button>
     <button id="genClose" class="dl-x" type="button" aria-label="Close">&times;</button>
   </div>
+</div>
+
+<!-- Welcome tour (Screen J) — full-screen modal, shown once on first launch -->
+<div id="welcomeOverlay" class="overlay welcome-overlay" hidden>
+  <div class="welcome-card" role="dialog" aria-modal="true" aria-labelledby="welcomeTitle" aria-describedby="welcomeSub">
+    <!-- Skip button (top-right) -->
+    <button id="welcomeSkip" class="icon-btn welcome-skip" type="button" aria-label="Skip welcome tour">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+    </button>
+
+    <!-- Butler avatar/indicator area -->
+    <div class="welcome-avatar" aria-hidden="true">
+      <svg class="welcome-spectrum" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="50" fill="none" stroke="var(--accent)" stroke-width="2"/></svg>
+    </div>
+
+    <!-- Script line (butler speaks this) -->
+    <h1 id="welcomeTitle" class="welcome-title"></h1>
+    <p id="welcomeSub" class="welcome-sub"></p>
+
+    <!-- Progress indicator: "1 of 8", "2 of 8", etc. -->
+    <div class="welcome-progress" aria-live="polite">
+      <span id="welcomeStepNum">1</span> <span aria-hidden="true">of</span> <span id="welcomeTotal">8</span>
+    </div>
+
+    <!-- Action buttons -->
+    <div class="welcome-actions">
+      <button id="welcomeNext" class="btn-primary" type="button">Next</button>
+      <button id="welcomeSkipAlt" class="btn-ghost" type="button" hidden>Skip tour</button>
+    </div>
+  </div>
+
+  <!-- Spotlight overlay (injected by welcome.js) -->
+  <div id="welcomeSpotlight" class="welcome-spotlight" hidden></div>
 </div>
 
 <!-- Advanced dashboard workspace (Screen H) — a full workspace, not a
@@ -490,6 +543,7 @@
 <script src="spectrum.js"></script>
 <script src="ambient/ambient.js"></script>
 <script src="dashboard.js"></script>
+<script src="welcome.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
