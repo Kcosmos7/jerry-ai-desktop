@@ -1,6 +1,6 @@
 /* Jerry AI Desktop — Welcome Tour (Stage 14: Butler Welcome Experience)
  *
- * A one-time guided tour with Reginald the butler. app.js calls this
+ * A one-time guided tour with Jerry the butler. app.js calls this
  * after the app has unlocked and rendered — from finishSetup on a fresh
  * install, and from Settings → Replay — so every spotlight lands on
  * live, interactive UI rather than on a screen that is still `inert`.
@@ -21,7 +21,7 @@
   // ============================================================
   const SCRIPTS = {
     formal: [
-      "Good evening, sir. Welcome to Jerry. I am Reginald, your personal assistant.",
+      "Good evening, sir. Welcome. I am Jerry, your personal assistant.",
       "Allow me to give you the briefest of tours.",
       "To your left — your conversations. Utterly private, encrypted with your passcode.",
       "In the center — our dialogue. I shall speak when spoken to, and think when you ask.",
@@ -31,7 +31,7 @@
       "Now then, sir. How may I be of service?"
     ],
     warm: [
-      "Good evening! Welcome to Jerry. I'm Reginald, your personal assistant.",
+      "Good evening! Welcome — I'm Jerry, your personal assistant.",
       "Let me show you around — it'll just take a moment.",
       "On your left are your conversations. Completely private, protected by your passcode.",
       "Here in the middle is where we'll chat. I'll listen, think, and reply.",
@@ -41,7 +41,7 @@
       "So then — how can I help you today?"
     ],
     concise: [
-      "Welcome to Jerry. I'm Reginald.",
+      "Hello. I'm Jerry.",
       "Quick tour — eight steps.",
       "Left: your encrypted conversations.",
       "Center: our chat. You speak, I think, I reply.",
@@ -53,7 +53,7 @@
   };
 
   // One entry per script line — the indices have to line up with
-  // SCRIPTS above. The first two lines are Reginald's greeting and his
+  // SCRIPTS above. The first two lines are Jerry's greeting and his
   // promise of a tour, so there is nothing to point at yet; the last is
   // the sign-off. Every personality follows the same shape (greeting →
   // left → center → right → top → Settings → sign-off), so this single
@@ -195,12 +195,12 @@
     const totalSteps = script.length;
     totalEl.textContent = String(totalSteps);
 
-    // Formal Reginald gets his own voice; the other flavours use the
-    // built-in one.
+    // The formal personality gets Jerry's own voice; the other
+    // flavours use the built-in one.
     const voiceId = personality === "formal" ? "jerryv2" : "builtin";
 
     // The tour speaks whether or not voice replies are switched on —
-    // that is Reginald's whole job here. The fetch itself is started
+    // that is Jerry's whole job here. The fetch itself is started
     // once the greeting is on screen (see below) so a 65 MB download
     // never delays the tour card appearing.
     let voiceReady = false;

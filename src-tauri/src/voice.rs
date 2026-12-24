@@ -281,7 +281,7 @@ async fn download_voice_assets_internal(
             tokio::fs::copy(&bundled, &jerryv2_path).await?;
         }
         // Not finding it is not fatal: voice_name_for() falls back to
-        // the built-in voice, so Reginald still speaks.
+        // the built-in voice, so Jerry still speaks.
     }
 
     Ok(())
@@ -301,7 +301,7 @@ async fn download_voice_assets_internal(
 /// directory, where `assets/voice/` does not exist, and the executable
 /// sits in `target/debug/` with no `assets/` above it either. Before
 /// this, every launch from the normal place silently skipped the copy,
-/// the synthesiser was built without Reginald's voice, and every line
+/// the synthesiser was built without Jerry's voice, and every line
 /// he tried to speak failed.
 fn bundled_jerryv2() -> Option<PathBuf> {
     let mut candidates = vec![PathBuf::from("assets/voice/JerryV2.safetensors")];
@@ -316,7 +316,7 @@ fn bundled_jerryv2() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.exists())
 }
 
-/// Which synthesiser voice to actually ask for. Reginald requests his
+/// Which synthesiser voice to actually ask for. Jerry's formal voice requests his
 /// own voice, but that file is optional — when it is missing the line
 /// must still be spoken, just with the built-in voice. Silence is never
 /// the right fallback for a greeting.
@@ -546,7 +546,7 @@ mod tests {
         assert!(path.ends_with("assets/voice/JerryV2.safetensors"));
     }
 
-    /// Asking for Reginald's voice when his file is absent must fall back
+    /// Asking for Jerry's voice when his file is absent must fall back
     /// to the built-in voice, never to silence.
     #[test]
     fn missing_custom_voice_falls_back_to_builtin() {
@@ -565,7 +565,7 @@ mod tests {
 
     /// Downloads the real Phonon voice model and synthesises a real line,
     /// then checks the audio actually came back. This is the only test
-    /// that proves Reginald can speak on the native side — in particular
+    /// that proves Jerry can speak on the native side — in particular
     /// that the bundled JerryV2 voice was found and copied, which the
     /// browser preview can never exercise (it has no backend).
     ///
@@ -591,7 +591,7 @@ mod tests {
         assert!(
             jerryv2_voice_path(&dir).exists(),
             "the bundled JerryV2 voice was never copied into the data dir — \
-             Reginald would silently fall back to the built-in voice"
+             Jerry's custom voice would silently fall back to the built-in voice"
         );
 
         let line = "Good evening, sir. Welcome to Jerry.";

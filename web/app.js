@@ -105,7 +105,7 @@
     spectrum.composer = attach(document.querySelector(".composer-host"));
     spectrum.welcome = attach($("emptyState"));
     spectrum.gate = attach(document.querySelector(".gate-card"));
-    // Reginald's portrait: designsystem §4 asks for the flowing
+    // Jerry's portrait: designsystem §4 asks for the flowing
     // spectrum "behind or around the welcome area", and the tour is the
     // first thing a new user sees.
     spectrum.butler = attach(document.querySelector(".welcome-avatar"));
@@ -901,7 +901,7 @@
   // welcome tour skipping a step) can cut the line off cleanly.
   app.stopVoice = stopVoice;
 
-  // Make sure Reginald can actually speak. The Phonon voice model
+  // Make sure Jerry can actually speak. The Phonon voice model
   // (~65 MB) is fetched on demand through the one command that already
   // backs the Settings download button, so both paths share a single
   // implementation. Never rejects: a missing backend or a failed
@@ -928,21 +928,21 @@
       // Long timeout: the toast stays up for the whole download and its
       // text is rewritten in place so the entrance animation does not
       // restart on every progress tick.
-      toast("Downloading Reginald's voice — about 65 MB…", 180000);
+      toast("Downloading Jerry's voice — about 65 MB…", 180000);
       channel.onmessage = (progress) => {
         if (!progress || !progress.total) return;
         const pct = Math.round((progress.received / progress.total) * 100);
-        if (el && !el.hidden) el.textContent = `Downloading Reginald's voice… ${pct}%`;
+        if (el && !el.hidden) el.textContent = `Downloading Jerry's voice… ${pct}%`;
       };
       await invoke("download_voice_assets", { channel });
     } catch (error) {
       console.warn("Voice assets:", error);
-      toast("Reginald's voice couldn't be downloaded. The tour will run quietly.");
+      toast("Jerry's voice couldn't be downloaded. The tour will run quietly.");
       return { ready: false, reason: "failed" };
     }
 
     const ready = await isReady();
-    toast(ready ? "Reginald's voice is ready." : "Reginald's voice isn't ready yet.");
+    toast(ready ? "Jerry's voice is ready." : "Jerry's voice isn't ready yet.");
     return { ready };
   };
 

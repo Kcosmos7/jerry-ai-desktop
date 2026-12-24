@@ -324,7 +324,7 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
 
 ## Stage 14 — Butler Welcome Experience (manual native check)
 
-24. **Stage 14 — Butler welcome experience (complete):** A memorable first-launch tour with Reginald the butler (Phonon + JerryV2 voice):
+24. **Stage 14 — Butler welcome experience (complete):** A memorable first-launch tour with Jerry the butler (Phonon + JerryV2 voice):
    - **Rust config:** `welcome_tour_completed`, `welcome_tour_version`, `welcome_tour_enabled` fields on `Config` with `#[serde(default)]` migration; 3 new tests (96 total pass).
    - **Welcome overlay** (`#welcomeOverlay`): full-screen modal after setup, before chat; butler avatar with spectrum ring; 8-step script with personality variants (formal/warm/concise); progress indicator; Next/Skip buttons; focus trap; Escape to skip.
    - **Spotlight animation** (`#welcomeSpotlight`): a paper veil with an **elliptical hole masked out** (`mask-image: radial-gradient(ellipse …)`, driven by `@property --spot-rx/--spot-ry`), so the hole reveals the real interface instead of dimming it; aims at sidebar → chat → stats → topbar → Settings gear; a 96px floor keeps a small control from producing an invisible hole; respects `prefers-reduced-motion` (instant snap).
@@ -354,7 +354,7 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
    - **Manual native checks (WebKitGTK has no CDP, but `WebKitWebDriver` covers the flow — what is left needs a real display and speakers):**
      1. Delete `~/.local/share/com.jerryai.jerry/`, run `cargo tauri dev`, create a passcode, pick or download the model, **Finish setup**.
      2. The app must land **unlocked** on the Welcome conversation — not frozen behind the wizard. The tour then opens on its own.
-     3. Reginald's card is at the bottom; each Next moves a visible bright hole to sidebar → chat → stats → topbar → gear. Nothing is hidden behind the card, and the voice-download toast (top of the window, ~65 MB) never covers the buttons.
-     4. All eight lines are **audible**; the butler avatar carries the flowing spectrum.
+     3. Jerry's card is at the bottom; each Next moves a visible bright hole to sidebar → chat → stats → topbar → gear. Nothing is hidden behind the card, and the voice-download toast (top of the window, ~65 MB) never covers the buttons.
+     4. All eight lines are **audible**; the butler avatar carries the flowing spectrum. (Audible only in the native app: the browser preview's `synthesize_voice` mock returns an all-zero buffer on purpose — no voice model can run in a tab — so a silent tour in a URL-bar window is expected, not a bug.)
      5. **Skip tour**, **✕** and **Escape** all end it immediately, restore the sidebar/stats to how they were, and leave the app usable. Reopening from **Settings → Welcome Experience → Replay welcome tour** works too.
      6. Relaunch: the tour does **not** run again; `config.json` shows `welcome_tour_completed: true`.
