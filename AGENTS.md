@@ -55,6 +55,14 @@ cargo test live_voice -- --ignored      # opt-in: ~65 MB Phonon voice into /tmp/
 
 `cargo tauri dev` is the **only** way to run a debug build: the Tauri CLI is also the dev server, holding `web/` on `127.0.0.1:1430`. Running `./target/debug/jerry` on its own leaves nothing listening, so the WebView renders "Could not connect to 127.0.0.1:1430" instead of the app (verified with a screenshot, not guessed). A release/bundled build embeds the frontend and does not need the CLI.
 
+### Build size (verified Dec 2026)
+
+Only `src-tauri/target/` ever grows — the real code is ~1 MB and `.git` is 4.6 MB, so a "45 GB project" figure is always a stale reading of build cache. `Cargo.toml` sets `[profile.dev] debug = "line-tables-only"`; cargo's default `debug = 2` (full DWARF) put `target/` at **19 GB** across this ~765-crate tree, and with line tables a clean rebuild lands at **5.7 GB** (`debug` 3.6 GB — 3.5 GB of it build-script output; `release` 1.7 GB and `doc` 435 MB are separate and untouched). Our own artifacts: `libjerry_lib.a` 1.2 GB → 570 MB, `.rlib` 211 MB → 49 MB, `.so` 365 MB → 89 MB, the binary 455 MB → 174 MB. Line tables survive (`readelf --debug-dump=decodedline target/debug/jerry` lists `src/lib.rs` entries), so `RUST_BACKTRACE` still gives file:line — only type info, macro expansion and inlined-frame detail are gone. Set `debug = 2` back for the duration of an lldb/gdb session.
+
+**A full rebuild of all 765 crates takes ~54 s** (7m23s CPU), so `rm -rf src-tauri/target/debug` is cheap and safe, and it is the only way to clear the stale-hash-dir leak: cargo creates a fresh `build/<pkg>-<hash>/` whenever the profile or fingerprint changes and never deletes the old one (11 stale `jerry/` dirs had piled up 3.6 GB; once before that, 78 dirs held 25 GB). Run it when `target/` looks too big — nothing but time is lost.
+
+Caveat: cargo's `debug` setting does not reach C code compiled by build scripts (the `cc` crate reads cargo's `DEBUG` env var instead), so ~16 MB of `.debug_info` in the binary comes from brotli/zstd/xz and is not governed by this profile.
+
 Preview the UI in a browser (uses the built-in mock backend, no Tauri needed):
 
 ```sh

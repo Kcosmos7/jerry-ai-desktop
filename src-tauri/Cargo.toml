@@ -39,3 +39,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sy
 fs4 = "0.6"
 ptts = { version = "0.10", features = ["audio", "hf"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# Build size. Cargo's dev default (`debug = 2`, full DWARF) put target/ at
+# ~18 GB for this dependency tree (Tauri + GTK + candle/tokenizers, ~765
+# crates) — our own lib alone was a 1.2 GB .a, and cargo keeps a second
+# copy of it under build/*/out/. Line tables still give file:line in
+# panics and RUST_BACKTRACE; they drop type info, macro expansion and
+# inlined-frame detail, which is what a native debugger wants. Set this
+# back to `debug = 2` only for the duration of an lldb/gdb session.
+[profile.dev]
+debug = "line-tables-only"
