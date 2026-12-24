@@ -402,8 +402,8 @@
     }
   }
 
-  // Expose setAppState on app object for modules like welcome.js
-  app.setAppState = setAppState;
+  // (app.setAppState is assigned right after the app object below, once
+  // `const app` exists — assigning it earlier trips the temporal dead zone.)
 
   // Centralized UI sync — all components that reflect global state
   function syncUIForState(state, meta) {
@@ -527,7 +527,7 @@
   // Attach methods to app object so they're accessible to modules like welcome.js
   // These are defined later in the IIFE but we assign them here for early reference
   app.synthesizeAndPlay = null; // will be assigned after function definition
-  app.setAppState = null; // will be assigned after function definition
+  app.setAppState = setAppState; // function declaration — hoisted, safe here
   app.saveUserSettings = null; // will be assigned after function definition
 
   /* ---------------- small helpers ---------------- */
@@ -3951,7 +3951,19 @@
     }
   }
 
-  document.addEventListener("DOMContentLoaded", boot);
+  // A crash inside boot() would otherwise be an invisible unhandled
+  // rejection that leaves the user stuck on the pristine gate markup.
+  document.addEventListener("DOMContentLoaded", () => {
+    boot().catch((error) => {
+      console.error("Jerry failed to start:", error);
+      try {
+        showGate("unlock");
+        showGateError("Something went wrong while starting Jerry. Please restart the app.");
+      } catch {
+        /* the gate isn't ready — nothing more we can show */
+      }
+    });
+  });
 
   /* ============================================================
      Browser mock backend — used only when not running in Tauri.
