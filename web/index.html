@@ -370,7 +370,7 @@
         <input id="genVoiceEnabled" type="checkbox" role="switch" />
         Enable voice replies
       </label>
-      <p class="adv-hint" id="genVoiceHint" hidden>Download the voice model (~66 MB) to enable voice.</p>
+      <p class="adv-hint" id="genVoiceHint" hidden>Download the voice model (~65 MB) to enable voice.</p>
 
       <label class="gen-check">
         <input id="genVoiceAutoPlay" type="checkbox" role="switch" />
@@ -398,7 +398,7 @@
         <select id="genAudioDevice" class="gen-select" aria-labelledby="genAudioDeviceLabel"></select>
       </div>
 
-      <button id="genVoiceDownload" class="btn-ghost" type="button" hidden>Download voice model (~66 MB)</button>
+      <button id="genVoiceDownload" class="btn-ghost" type="button" hidden>Download voice model (~65 MB)</button>
     </div>
 
     <div class="gen-group">
@@ -446,7 +446,7 @@
 
 <!-- Welcome tour (Screen J) — full-screen modal, shown once on first launch -->
 <div id="welcomeOverlay" class="overlay welcome-overlay" hidden>
-  <div class="welcome-card" role="dialog" aria-modal="true" aria-labelledby="welcomeTitle" aria-describedby="welcomeSub">
+  <div class="welcome-card" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="welcomeTitle" aria-describedby="welcomeSub">
     <!-- Skip button (top-right) -->
     <button id="welcomeSkip" class="icon-btn welcome-skip" type="button" aria-label="Skip welcome tour">
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
@@ -466,14 +466,20 @@
       <span id="welcomeStepNum">1</span> <span aria-hidden="true">of</span> <span id="welcomeTotal">8</span>
     </div>
 
-    <!-- Action buttons -->
+    <!-- Action buttons. "Skip tour" is spelled out rather than hidden
+         behind the ×: the tour's whole audience is people who have
+         never used an app like this, and a labelled escape hatch beats
+         an unlabelled icon. -->
     <div class="welcome-actions">
       <button id="welcomeNext" class="btn-primary" type="button">Next</button>
-      <button id="welcomeSkipAlt" class="btn-ghost" type="button" hidden>Skip tour</button>
+      <button id="welcomeSkipAlt" class="btn-ghost" type="button">Skip tour</button>
     </div>
   </div>
 
-  <!-- Spotlight overlay (injected by welcome.js) -->
+  <!-- Paper veil with the spotlight hole masked out of it (see
+       .welcome-spotlight). It lives inside the overlay so the overlay
+       has to stay transparent — otherwise the hole reveals the overlay's
+       own background instead of the app. -->
   <div id="welcomeSpotlight" class="welcome-spotlight" hidden></div>
 </div>
 

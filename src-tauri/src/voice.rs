@@ -19,7 +19,7 @@ use tauri::ipc::Channel;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::download::{DownloadProgress, save_response_to};
+use crate::download::{DownloadProgress, FileCheck, save_response_to};
 
 /// Global cache for the loaded Phonon Synth instance.
 static SYNTH_CACHE: OnceCell<Arc<Mutex<Option<Synth>>>> = OnceCell::new();
@@ -69,17 +69,23 @@ fn tokenizer_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Download URLs (verified against Hugging Face).
-const MODEL_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/phonon-31m-en-q8.gguf?download=true";
-const MODEL_BYTES: u64 = 64_500_000; // ~64.5 MB q8 GGUF
+///
+/// The local file keeps its own name (`phonon-31m-en-q8.gguf`) even
+/// though upstream renamed the asset to `model.q8.gguf` in December
+/// 2026: the local name is what `model_file_path()` has always handed to
+/// the synthesiser, so leaving it alone means anyone who already has the
+/// file keeps it instead of downloading 64 MB again.
+const MODEL_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf?download=true";
+const MODEL_BYTES: u64 = 64_512_352; // q8 GGUF
 
 const CONFIG_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/config.json?download=true";
-const CONFIG_BYTES: u64 = 50_000; // ~50 KB
+const CONFIG_BYTES: u64 = 4_634;
 
 const TOKENIZER_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/tokenizer.json?download=true";
-const TOKENIZER_BYTES: u64 = 2_000_000; // ~2 MB
+const TOKENIZER_BYTES: u64 = 277_967;
 
 const BUILTIN_VOICE_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/default-voice.safetensors?download=true";
-const BUILTIN_VOICE_BYTES: u64 = 2_000_000; // ~2 MB
+const BUILTIN_VOICE_BYTES: u64 = 256_136;
 
 /// Status of voice assets for the frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +157,7 @@ async fn download_with_progress(
     url: &str,
     dest: &Path,
     cancel: &std::sync::atomic::AtomicBool,
+    check: FileCheck,
     on_progress: impl FnMut(u64, u64) + Send,
 ) -> Result<u64, VoiceError> {
     let response = reqwest::Client::new()
@@ -158,6 +165,18 @@ async fn download_with_progress(
         .send()
         .await
         .map_err(|e| VoiceError::Download(format!("network error: {}", e)))?;
+
+    // A file that upstream renamed or removed answers 404 with a short
+    // text body, which the GGUF check downstream would report as "that
+    // link doesn't point to a model file" — advice the user cannot act
+    // on, because these links are ours, not theirs. Say what happened.
+    if !response.status().is_success() {
+        return Err(VoiceError::Download(
+            "the voice files are not available from the server right now. \
+             Please try again later."
+                .to_string(),
+        ));
+    }
 
     if let Some(total) = response.content_length() {
         let parent = dest.parent().unwrap_or(Path::new("."));
@@ -173,7 +192,7 @@ async fn download_with_progress(
         }
     }
 
-    let received = save_response_to(response, dest, cancel, on_progress)
+    let received = save_response_to(response, dest, cancel, check, on_progress)
         .await
         .map_err(|e| VoiceError::Download(e.user_message()))?;
 
@@ -209,48 +228,104 @@ async fn download_voice_assets_internal(
 
     let total_bytes: u64 = files.iter().map(|(_, _, b)| *b).sum();
 
+    // Bytes already behind us, so the four files report one steady bar.
+    // Without this the counter restarted at zero for every file, so the
+    // toast jumped 94% → 0% → 4% and never reached 100%.
+    let mut finished: u64 = 0;
+
     for (url, dest, _expected_bytes) in files {
         if dest.exists() {
+            finished += std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             if let Some(tx) = &progress_tx {
-                let _ = tx.send(DownloadProgress { received: total_bytes, total: total_bytes });
+                let _ = tx.send(DownloadProgress { received: finished, total: total_bytes });
             }
             continue;
         }
 
         if let Some(tx) = &progress_tx {
-            let _ = tx.send(DownloadProgress { received: 0, total: total_bytes });
+            let _ = tx.send(DownloadProgress { received: finished, total: total_bytes });
         }
 
-        let mut progress_wrapper = |received: u64, _total: u64| {
+        let progress_wrapper = |received: u64, _total: u64| {
             if let Some(tx) = &progress_tx {
-                let _ = tx.send(DownloadProgress { received, total: total_bytes });
+                let _ = tx.send(DownloadProgress {
+                    received: finished + received,
+                    total: total_bytes,
+                });
             }
         };
 
-        download_with_progress(url, &dest, cancel, progress_wrapper).await?;
+        // Only the model is a GGUF. The config, tokenizer and voice
+        // embeddings are ordinary files and must never be held to the
+        // magic-byte check — that is what made every voice download fail.
+        let check = if dest.extension().and_then(|e| e.to_str()) == Some("gguf") {
+            FileCheck::Gguf
+        } else {
+            FileCheck::Any
+        };
+        download_with_progress(url, &dest, cancel, check, progress_wrapper).await?;
+        finished += std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    }
+
+    // Land on a whole bar. The byte counts above match the files exactly
+    // today, but a file that grows upstream would otherwise leave the
+    // progress stuck just short of done forever.
+    if let Some(tx) = &progress_tx {
+        let _ = tx.send(DownloadProgress { received: total_bytes, total: total_bytes });
     }
 
     // JerryV2 voice is bundled with the app - copy from assets if not present
     let jerryv2_path = jerryv2_voice_path(data_dir);
     if !jerryv2_path.exists() {
-        // Try to find the bundled asset
-        let bundled = PathBuf::from("assets/voice/JerryV2.safetensors");
-        if bundled.exists() {
+        if let Some(bundled) = bundled_jerryv2() {
             tokio::fs::copy(&bundled, &jerryv2_path).await?;
-        } else {
-            // Also try relative to the executable
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    let bundled = dir.join("../assets/voice/JerryV2.safetensors");
-                    if bundled.exists() {
-                        tokio::fs::copy(&bundled, &jerryv2_path).await?;
-                    }
-                }
-            }
         }
+        // Not finding it is not fatal: voice_name_for() falls back to
+        // the built-in voice, so Reginald still speaks.
     }
 
     Ok(())
+}
+
+/// The bundled JerryV2 voice, if it can be found. Checked in order of
+/// how likely each place is to be right:
+///
+/// 1. the working directory — a run started from the repository root,
+/// 2. beside the executable — a packaged build,
+/// 3. the crate's own directory at build time. `CARGO_MANIFEST_DIR` is
+///    baked in by rustc, so this candidate does not care where the app
+///    is launched from.
+///
+/// Candidate 3 is the one that actually matters: `cargo tauri dev` and
+/// `./target/debug/jerry` both run with `src-tauri/` as the working
+/// directory, where `assets/voice/` does not exist, and the executable
+/// sits in `target/debug/` with no `assets/` above it either. Before
+/// this, every launch from the normal place silently skipped the copy,
+/// the synthesiser was built without Reginald's voice, and every line
+/// he tried to speak failed.
+fn bundled_jerryv2() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("assets/voice/JerryV2.safetensors")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../assets/voice/JerryV2.safetensors"));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/voice/JerryV2.safetensors"),
+    );
+    candidates.into_iter().find(|path| path.exists())
+}
+
+/// Which synthesiser voice to actually ask for. Reginald requests his
+/// own voice, but that file is optional — when it is missing the line
+/// must still be spoken, just with the built-in voice. Silence is never
+/// the right fallback for a greeting.
+fn voice_name_for(data_dir: &Path, voice_id: VoiceId) -> &'static str {
+    match voice_id {
+        VoiceId::BuiltIn => "builtin",
+        VoiceId::JerryV2 if jerryv2_voice_path(data_dir).exists() => "jerryv2",
+        VoiceId::JerryV2 => "builtin",
+    }
 }
 
 /// Load the Synth into the cache.
@@ -315,10 +390,7 @@ pub async fn synthesize(
     let guard = cache.lock().await;
     let synth = guard.as_ref().ok_or_else(|| VoiceError::Init("synth not loaded".into()))?;
 
-    let voice_name = match voice_id {
-        VoiceId::BuiltIn => "builtin",
-        VoiceId::JerryV2 => "jerryv2",
-    };
+    let voice_name = voice_name_for(data_dir, voice_id);
 
     // Synthesize using ptts
     let opts = SpeechOptions::default().voice(voice_name);
@@ -462,5 +534,87 @@ mod tests {
         assert!(ready_json.contains("ready"));
         assert!(downloading_json.contains("downloading"));
         assert!(error_json.contains("error"));
+    }
+
+    /// The bundled voice must be findable from the working directory the
+    /// app actually runs with (`src-tauri/`), not just the repository root.
+    #[test]
+    fn bundled_voice_is_findable_from_the_build() {
+        let path = bundled_jerryv2()
+            .expect("assets/voice/JerryV2.safetensors ships with the repo");
+        assert!(path.exists(), "{path:?} does not exist");
+        assert!(path.ends_with("assets/voice/JerryV2.safetensors"));
+    }
+
+    /// Asking for Reginald's voice when his file is absent must fall back
+    /// to the built-in voice, never to silence.
+    #[test]
+    fn missing_custom_voice_falls_back_to_builtin() {
+        let dir = temp_data_dir();
+        assert_eq!(voice_name_for(&dir, VoiceId::JerryV2), "builtin");
+
+        // Once the file exists (simulated here), the custom voice is used.
+        let voice_path = jerryv2_voice_path(&dir);
+        std::fs::create_dir_all(voice_dir(&dir)).unwrap();
+        std::fs::write(&voice_path, b"fake").unwrap();
+        assert_eq!(voice_name_for(&dir, VoiceId::JerryV2), "jerryv2");
+        assert_eq!(voice_name_for(&dir, VoiceId::BuiltIn), "builtin");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Downloads the real Phonon voice model and synthesises a real line,
+    /// then checks the audio actually came back. This is the only test
+    /// that proves Reginald can speak on the native side — in particular
+    /// that the bundled JerryV2 voice was found and copied, which the
+    /// browser preview can never exercise (it has no backend).
+    ///
+    /// Ignored by default so normal test runs stay offline and fast;
+    /// run explicitly with `cargo test live_voice -- --ignored`.
+    /// Assets are cached under /tmp/opencode so re-runs are quick.
+    #[tokio::test]
+    #[ignore = "downloads the ~65 MB Phonon voice model, then synthesises real audio"]
+    async fn live_voice_synthesises_a_real_line() {
+        let dir = PathBuf::from("/tmp/opencode/jerry-test-voice");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("voice data dir");
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        ensure_voice_assets(&dir, &cancel, None)
+            .await
+            .expect("voice assets should download");
+
+        assert!(
+            matches!(voice_assets_status(&dir), VoiceAssetsStatus::Ready),
+            "voice assets not ready after download"
+        );
+        assert!(
+            jerryv2_voice_path(&dir).exists(),
+            "the bundled JerryV2 voice was never copied into the data dir — \
+             Reginald would silently fall back to the built-in voice"
+        );
+
+        let line = "Good evening, sir. Welcome to Jerry.";
+        let buffer = synthesize(&dir, line, VoiceId::JerryV2)
+            .await
+            .expect("synthesis should succeed");
+
+        assert!(buffer.sample_rate > 0, "bad sample rate");
+        assert_eq!(buffer.channels, 1, "Phonon outputs mono");
+        assert!(!buffer.samples.is_empty(), "no audio was produced");
+        // A real sentence is a couple of seconds of audio; anything under
+        // half a second means the synthesiser returned a stub.
+        let seconds = buffer.samples.len() as f32 / buffer.sample_rate as f32;
+        assert!(
+            seconds > 0.5,
+            "audio too short to be the sentence: {seconds:.2}s"
+        );
+
+        // It must not be digital silence.
+        let peak = buffer.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.01, "audio is silent (peak {peak})");
+        println!("live_voice: {seconds:.2}s at {} Hz, peak {peak:.3}", buffer.sample_rate);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

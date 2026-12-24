@@ -923,7 +923,7 @@ async fn run_download(
 
     let cancel = &state.download_cancel;
     let mut last_sent: Option<std::time::Instant> = None;
-    let outcome = download::save_response_to(response, &dest, cancel, |received, total| {
+    let outcome = download::save_response_to(response, &dest, cancel, download::FileCheck::Gguf, |received, total| {
         // Keep the webview responsive: at most one progress message per 120ms.
         let now = std::time::Instant::now();
         let due = last_sent

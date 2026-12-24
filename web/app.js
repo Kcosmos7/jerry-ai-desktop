@@ -105,6 +105,10 @@
     spectrum.composer = attach(document.querySelector(".composer-host"));
     spectrum.welcome = attach($("emptyState"));
     spectrum.gate = attach(document.querySelector(".gate-card"));
+    // Reginald's portrait: designsystem §4 asks for the flowing
+    // spectrum "behind or around the welcome area", and the tour is the
+    // first thing a new user sees.
+    spectrum.butler = attach(document.querySelector(".welcome-avatar"));
   }
 
   // The composer follows the reply lifecycle: thinking before the
@@ -317,13 +321,19 @@
 
   // Valid transitions: fromState -> Set of allowed toStates
   const VALID_TRANSITIONS = new Map([
-    [AppState.IDLE, new Set([AppState.RECEIVING])],
+    // SPEAKING is reachable straight from a settled state: voice replies
+    // auto-play (and the welcome tour speaks) once the app is idle or a
+    // reply has finished — there is no generation in flight to be
+    // coming from. Without these two edges the SPEAKING state could only
+    // ever be entered mid-generation, so every other spoken line was
+    // silently refused by this guard.
+    [AppState.IDLE, new Set([AppState.RECEIVING, AppState.SPEAKING])],
     [AppState.RECEIVING, new Set([AppState.SEARCHING, AppState.THINKING, AppState.ERROR])],
     [AppState.SEARCHING, new Set([AppState.THINKING, AppState.ERROR])],
     [AppState.THINKING, new Set([AppState.GENERATING, AppState.ERROR])],
     [AppState.GENERATING, new Set([AppState.SPEAKING, AppState.COMPLETED, AppState.ERROR])],
     [AppState.SPEAKING, new Set([AppState.COMPLETED, AppState.ERROR])],
-    [AppState.COMPLETED, new Set([AppState.IDLE, AppState.RECEIVING])],
+    [AppState.COMPLETED, new Set([AppState.IDLE, AppState.RECEIVING, AppState.SPEAKING])],
     [AppState.ERROR, new Set([AppState.IDLE, AppState.RECEIVING])],
   ]);
 
@@ -860,6 +870,12 @@
     }
 
     if (audioBuffer) {
+      // A caller may have moved on while the line was being synthesised
+      // (the welcome tour skips a step mid-sentence). Starting playback
+      // then would drop audio onto whatever is on screen next, so check
+      // for a change of heart at the last possible moment.
+      if (typeof options.shouldAbort === "function" && options.shouldAbort()) return;
+
       // Transition to SPEAKING state
       if (app.state === AppState.COMPLETED || app.state === AppState.IDLE) {
         setAppState(AppState.SPEAKING, { messageId, voiceId });
@@ -881,6 +897,54 @@
 
   // Expose synthesizeAndPlay on app object for modules like welcome.js
   app.synthesizeAndPlay = synthesizeAndPlay;
+  // …and the matching stop, so a caller that moves on mid-sentence (the
+  // welcome tour skipping a step) can cut the line off cleanly.
+  app.stopVoice = stopVoice;
+
+  // Make sure Reginald can actually speak. The Phonon voice model
+  // (~65 MB) is fetched on demand through the one command that already
+  // backs the Settings download button, so both paths share a single
+  // implementation. Never rejects: a missing backend or a failed
+  // download just comes back as `ready: false` and the caller stays
+  // silent rather than breaking.
+  app.ensureVoiceAssets = async function ensureVoiceAssets() {
+    const isReady = async () => {
+      try {
+        const status = await invoke("get_voice_assets_status");
+        return !!(status && status.status === "ready");
+      } catch {
+        return false;
+      }
+    };
+
+    if (await isReady()) return { ready: true };
+
+    // The browser preview has no backend to download through.
+    if (!hasTauri) return { ready: false, reason: "preview" };
+
+    const el = $("toast");
+    try {
+      const channel = new (window.__TAURI__.core.Channel)();
+      // Long timeout: the toast stays up for the whole download and its
+      // text is rewritten in place so the entrance animation does not
+      // restart on every progress tick.
+      toast("Downloading Reginald's voice — about 65 MB…", 180000);
+      channel.onmessage = (progress) => {
+        if (!progress || !progress.total) return;
+        const pct = Math.round((progress.received / progress.total) * 100);
+        if (el && !el.hidden) el.textContent = `Downloading Reginald's voice… ${pct}%`;
+      };
+      await invoke("download_voice_assets", { channel });
+    } catch (error) {
+      console.warn("Voice assets:", error);
+      toast("Reginald's voice couldn't be downloaded. The tour will run quietly.");
+      return { ready: false, reason: "failed" };
+    }
+
+    const ready = await isReady();
+    toast(ready ? "Reginald's voice is ready." : "Reginald's voice isn't ready yet.");
+    return { ready };
+  };
 
   // Load voice settings from the shared settings store (localStorage
   // mirrors whatever the backend holds, so this stays synchronous).
@@ -901,7 +965,7 @@
     btn.textContent = "Downloading…";
     if (hint) {
       hint.hidden = false;
-      hint.textContent = "Downloading voice model (~66 MB)…";
+      hint.textContent = "Downloading voice model (~65 MB)…";
     }
 
     try {
@@ -916,13 +980,13 @@
       $("genVoiceEnabled").checked = true;
       saveVoiceSettings();
       updateVoiceUI();
-      btn.textContent = "Download voice model (~66 MB)";
+      btn.textContent = "Download voice model (~65 MB)";
       btn.hidden = true;
       if (hint) hint.hidden = true;
       toast("Voice model downloaded. Voice is ready.");
     } catch (error) {
       btn.disabled = false;
-      btn.textContent = "Download voice model (~66 MB)";
+      btn.textContent = "Download voice model (~65 MB)";
       if (hint) hint.textContent = "Download failed. Click to retry.";
       toast(typeof error === "string" ? error : "Couldn't download voice model.");
     }
@@ -1184,25 +1248,59 @@
     const btn = $("wizardNext");
     btn.disabled = true;
     btn.textContent = "Finishing…";
+
+    // Only setup itself can fail here. Once the wizard is dismissed the
+    // user is already in the app, so a later problem must not try to
+    // report an error on a dialog that is no longer on screen.
+    let snapshot;
     try {
-      const snapshot = await invoke("complete_setup");
-      $("wizard").hidden = true;
-      // Load settings BEFORE entering app, so welcome tour can check them
-      await loadUserSettings();
-      // Run welcome tour if enabled and not completed
-      if (app.welcomeTourEnabled && !app.welcomeTourCompleted) {
-        const { startWelcomeTour } = await import("./welcome.js");
-        await startWelcomeTour(app);
-      }
-      enterApp(snapshot);
-      toast("You're all set. Welcome to Jerry.");
+      snapshot = await invoke("complete_setup");
     } catch (error) {
       btn.disabled = false;
       updateWizardNext();
       showWizardError(
         typeof error === "string" ? error : "Jerry couldn't finish setup.",
       );
+      return;
     }
+
+    $("wizard").hidden = true;
+    // Load settings BEFORE entering app, so welcome tour can check them
+    await loadUserSettings();
+    // Unlock and render first: the tour points a spotlight at the
+    // sidebar, the conversation and the stats panel, none of which are
+    // on screen (or out of `inert`) while the wizard is up.
+    enterApp(snapshot);
+
+    // The tour is the welcome — a toast underneath it would only crowd
+    // the card's buttons, so say it out loud only when there is no tour.
+    const willTour = app.welcomeTourEnabled && !app.welcomeTourCompleted;
+    if (!willTour) toast("You're all set. Welcome to Jerry.");
+
+    // The tour is a garnish, never a gate. It runs after the app is
+    // fully usable and any failure of it is swallowed — the user keeps
+    // a working app either way.
+    if (willTour) {
+      try {
+        await runWelcomeTour();
+      } catch (error) {
+        console.warn("Welcome tour:", error);
+      }
+    }
+  }
+
+  // welcome.js is a classic script that publishes itself on `window`
+  // (it declares no ES exports, so `import()` yields an empty namespace
+  // — destructuring `startWelcomeTour` from it gives `undefined` and
+  // calling that throws). Guard so a missing or broken tour module
+  // degrades to "no tour" instead of breaking setup.
+  async function runWelcomeTour() {
+    const tour = window.startWelcomeTour;
+    if (typeof tour !== "function") {
+      console.warn("Welcome tour module is not loaded.");
+      return null;
+    }
+    return tour(app);
   }
 
   async function chooseModelFile() {
@@ -3095,6 +3193,10 @@
 
   function applyNarrowDefaults() {
     if (!isNarrow()) return;
+    // The welcome tour opens the panels so its spotlights have something
+    // to land on, and restores the user's own layout when it finishes —
+    // a resize mid-tour must not collapse them behind its back.
+    if (document.body.classList.contains("touring")) return;
     document.body.classList.add("side-hidden");
     if (document.body.classList.contains("stats-on")) {
       setStatsVisible(false, false);
@@ -3750,8 +3852,15 @@
       });
     }
     $("genWelcomeReplay").addEventListener("click", async () => {
-      const { startWelcomeTour } = await import("./welcome.js");
-      await startWelcomeTour(app);
+      // Leave Settings first: it is a full-screen overlay of its own, so
+      // the tour would otherwise open underneath it.
+      closeGeneral();
+      try {
+        await runWelcomeTour();
+      } catch (error) {
+        console.warn("Welcome tour:", error);
+        toast("Jerry couldn't start the welcome tour.");
+      }
     });
 
     $("genAudioDevice").addEventListener("change", async () => {

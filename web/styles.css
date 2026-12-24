@@ -1019,34 +1019,49 @@ body:not(.stats-on) #stats {
 
 /* ============ Welcome tour (Screen J) ============ */
 
+/* The overlay itself is only a frame: it has to be see-through so the
+   spotlight below can punch a hole through its veil and reveal the real
+   interface. The paper tone the tour used to paint here now lives on
+   #welcomeSpotlight, which is masked to a hole.
+
+   The card is anchored to the bottom rather than centred. A centred
+   card sat directly on top of every hole it was supposed to reveal —
+   for the chat area it covered the target completely — and it ate two
+   thirds of a 700px-tall window. */
 .welcome-overlay {
-  background: color-mix(in srgb, var(--paper) 88%, var(--surface));
+  background: transparent;
   z-index: 100;
+  place-items: end center;
+  padding-bottom: 40px;
 }
 .welcome-overlay[hidden] { display: none; }
 
 .welcome-card {
   position: relative;
+  /* Sits above #welcomeSpotlight (z-index 90 in the same stacking
+     context) — without an explicit layer the card, which is only
+     `position: relative`, would paint *under* the veil. */
+  z-index: 100;
   width: 100%; max-width: 560px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--r-dialog);
   box-shadow: var(--shadow-pop);
-  padding: 40px 48px;
+  padding: 28px 40px;
   text-align: center;
   animation: fade-in var(--t-dialog) ease-out;
 }
 
 .welcome-skip {
-  position: absolute; top: 24px; right: 24px;
+  position: absolute; top: 20px; right: 20px;
 }
 
 .welcome-avatar {
-  width: 120px; height: 120px; margin: 0 auto 24px;
+  width: 84px; height: 84px; margin: 0 auto 16px;
   border-radius: 50%;
   display: grid; place-items: center;
 }
-.welcome-spectrum { width: 120px; height: 120px; }
+.welcome-spectrum { width: 84px; height: 84px; }
 
 .welcome-title {
   font-family: var(--font-ui);
@@ -1058,7 +1073,7 @@ body:not(.stats-on) #stats {
 .welcome-sub {
   font-size: var(--fs-body);
   color: var(--muted);
-  margin-top: 12px;
+  margin-top: 10px;
   max-width: 420px;
   margin-left: auto;
   margin-right: auto;
@@ -1071,25 +1086,76 @@ body:not(.stats-on) #stats {
   letter-spacing: .07em;
   text-transform: uppercase;
   color: var(--faint);
-  margin-top: 24px;
+  margin-top: 16px;
 }
 
 .welcome-actions {
   display: flex; gap: 12px; justify-content: center;
-  margin-top: 32px;
+  margin-top: 22px;
 }
+/* Both buttons stay on one line — a wrapped "Skip tour" beside a wide
+   Next button reads as a layout accident. */
+.welcome-actions .btn-primary,
+.welcome-actions .btn-ghost { white-space: nowrap; }
 
+/* The tour's spotlight: a paper veil over the whole window with a
+   circular hole masked out of it, so what shows through the hole is the
+   live interface underneath rather than a painted imitation. The veil
+   replaces the old flat overlay background — that is why .welcome-overlay
+   is transparent.
+
+   --spot-r drives the hole's radius. It is registered with @property so
+   it can transition; browsers without @property simply snap instead of
+   animating, and nothing else depends on the animation running. */
+@property --spot-rx {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --spot-ry {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
 .welcome-spotlight {
   position: fixed; inset: 0; z-index: 90;
   pointer-events: none;
-  background: radial-gradient(
-    circle at var(--spot-x, 50%) var(--spot-y, 50%),
+  background: color-mix(in srgb, var(--paper) 88%, transparent);
+  /* An ellipse hugging the target, not a circle around its centre: a
+     circle sized to cover a full-width element (the chat, the top bar)
+     ended up covering the entire window, so nothing looked highlighted.
+     The 28px inset is the soft edge of the hole. */
+  -webkit-mask-image: radial-gradient(
+    ellipse var(--spot-rx, 0px) var(--spot-ry, 0px) at var(--spot-x, 50%) var(--spot-y, 50%),
     transparent 0,
-    transparent var(--spot-r, 120px),
-    rgba(0, 0, 0, 0.7) 100%
+    transparent calc(100% - 28px),
+    #000 100%
   );
+  mask-image: radial-gradient(
+    ellipse var(--spot-rx, 0px) var(--spot-ry, 0px) at var(--spot-x, 50%) var(--spot-y, 50%),
+    transparent 0,
+    transparent calc(100% - 28px),
+    #000 100%
+  );
+  transition: --spot-rx .4s var(--ease), --spot-ry .4s var(--ease);
 }
 .welcome-spotlight[hidden] { display: none; }
+
+/* The tour opens the side panels so every spotlight lands on something
+   real, and it must measure them while they are at rest — a half-way
+   slide would aim the hole at empty space. Suppress the slide for the
+   duration of the tour; the user's own layout is put back at the end. */
+body.touring #sidebar,
+body.touring #stats { transition: none; }
+
+/* The toast normally rests just above the composer — precisely where
+   the bottom-anchored tour card now sits. During the tour it moves to
+   the top so the voice-download notice never lands on the buttons. */
+body.touring .toast { top: 16px; bottom: auto; }
+
+@media (prefers-reduced-motion: reduce) {
+  .welcome-spotlight { transition: none; }
+}
 
 /* ---- Stage 13 — settings controls ---- */
 

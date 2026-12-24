@@ -59,6 +59,18 @@ impl DownloadError {
     }
 }
 
+/// What a freshly downloaded file has to look like to be accepted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileCheck {
+    /// The first four bytes must be the GGUF magic. This is right for
+    /// model files and wrong for everything else: applying it to the
+    /// voice assets rejected `config.json` — the second file in the
+    /// list — every single time, so voice could never be downloaded.
+    Gguf,
+    /// Accept whatever arrives. For the non-model voice assets.
+    Any,
+}
+
 /// The temporary sibling of `dest` a download writes to.
 fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
@@ -81,6 +93,7 @@ pub async fn save_response_to(
     mut response: Response,
     dest: &Path,
     cancel: &AtomicBool,
+    check: FileCheck,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<u64, DownloadError> {
     let total = response.content_length().unwrap_or(0);
@@ -91,8 +104,8 @@ pub async fn save_response_to(
         Err(error) => return Err(DownloadError::Io(error.to_string())),
     };
 
-    // The four GGUF magic bytes can split across TCP chunks, so the first
-    // bytes are held back until there are enough to identify the file.
+    // For a GGUF check the first bytes are held back until there are
+    // enough to identify the file — the magic can split across chunks.
     let mut head: Vec<u8> = Vec::new();
     let mut identified = false;
     let mut received: u64 = 0;
@@ -111,11 +124,13 @@ pub async fn save_response_to(
 
         if !identified {
             head.extend_from_slice(&chunk);
-            if head.len() < 4 {
-                continue;
-            }
-            if &head[..4] != b"GGUF" {
-                return Err(cleanup(file, part, DownloadError::NotAModelFile).await);
+            if check == FileCheck::Gguf {
+                if head.len() < 4 {
+                    continue;
+                }
+                if &head[..4] != b"GGUF" {
+                    return Err(cleanup(file, part, DownloadError::NotAModelFile).await);
+                }
             }
             identified = true;
         }
@@ -230,7 +245,7 @@ mod tests {
         let mut last = (0u64, 0u64);
 
         let response = reqwest::get(&url).await.expect("response");
-        let received = save_response_to(response, &dest, &cancel, |received, total| {
+        let received = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |received, total| {
             ticks += 1;
             last = (received, total);
         })
@@ -253,11 +268,32 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let response = reqwest::get(&url).await.expect("response");
-        let error = save_response_to(response, &dest, &cancel, |_, _| {})
+        let error = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |_, _| {})
             .await
             .expect_err("must refuse");
         assert!(matches!(error, DownloadError::NotAModelFile));
         assert!(!dest.exists());
+        assert!(!part_path(&dest).exists());
+
+        let _ = std::fs::remove_dir_all(dest.parent().expect("parent"));
+    }
+
+    /// The voice assets are not models. When the caller says it is not
+    /// looking for a GGUF, a JSON body has to be saved as-is — the old
+    /// unconditional magic check rejected `config.json` every time.
+    #[tokio::test]
+    async fn accepts_a_non_model_file_when_no_gguf_is_expected() {
+        let body = br#"{"model_type": "gradium_phonon_tts"}"#.to_vec();
+        let url = serve_once(body.clone(), None);
+        let dest = temp_dest("config");
+        let cancel = AtomicBool::new(false);
+
+        let response = reqwest::get(&url).await.expect("response");
+        let received = save_response_to(response, &dest, &cancel, FileCheck::Any, |_, _| {})
+            .await
+            .expect("must accept a non-GGUF body");
+        assert_eq!(received, body.len() as u64);
+        assert_eq!(std::fs::read(&dest).expect("read back"), body);
         assert!(!part_path(&dest).exists());
 
         let _ = std::fs::remove_dir_all(dest.parent().expect("parent"));
@@ -270,7 +306,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let response = reqwest::get(&url).await.expect("response");
-        let error = save_response_to(response, &dest, &cancel, |_received, _total| {
+        let error = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |_received, _total| {
             // The first progress tick means the magic bytes landed — cancel now.
             cancel.store(true, Ordering::Relaxed);
         })
@@ -290,7 +326,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let response = reqwest::get(&url).await.expect("response");
-        let error = save_response_to(response, &dest, &cancel, |_, _| {})
+        let error = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |_, _| {})
             .await
             .expect_err("must not save a short file");
         assert!(matches!(error, DownloadError::Network));
