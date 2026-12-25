@@ -1220,6 +1220,8 @@ pub fn run() {
             search_web_cmd,
             voice::get_voice_assets_status,
             voice::synthesize_voice,
+            voice::speak_voice,
+            voice::stop_voice,
             voice::download_voice_assets,
             voice::cancel_voice_download,
         ])

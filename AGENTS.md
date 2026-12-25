@@ -289,18 +289,20 @@ curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
 
 ## Stage 11 — Voice Synthesis (manual native check)
 
-21. **Stage 11 — Phonon 31M Voice (complete):** Local TTS fully integrated:
+21. **Stage 11 — Phonon 31M Voice (complete; Dec 2026: playback moved native):** Local TTS fully integrated:
    - Rust engine: `src-tauri/src/voice.rs` using `ptts` crate (candle/xn, Apache-2.0)
    - Model: `gradium/phonon-31m-en` q8 GGUF (~64.5 MB), downloaded on first use
    - VoiceId: BuiltIn (default-voice.safetensors) + JerryV2 (bundled 252 KB .safetensors)
-   - Tauri commands: `get_voice_assets_status`, `synthesize_voice`, `download_voice_assets`, `cancel_voice_download`
-   - **Frontend playback:** `AudioContext` + `AudioBufferSourceNode`, play/pause/stop/seek, progress, volume
+   - Tauri commands: `get_voice_assets_status`, `synthesize_voice`, `speak_voice`, `stop_voice`, `download_voice_assets`, `cancel_voice_download`
+   - **Native playback (the path that actually ships sound):** WebKitGTK's `AudioContext` carried digital silence on real hardware (monitor capture: peak 0.0000 while a live 24 kHz stream sat connected), so playback moved into Rust. A dedicated thread (`jerry-voice-out`) owns the audio device via `rodio::DeviceSinkBuilder::open_default_sink()` (rodio 0.23 — `OutputStream`/`Sink` no longer exist; `Player::connect_new` per line), and `ptts`'s streaming API (`SynthApi::stream_with` → `SpeechStream` iterator of PCM chunks) queues `SamplesBuffer`s as they are generated — first audio starts before synthesis finishes. `speak_voice(text, voice, volume, on_event)` returns once queued; a `Channel<VoiceEvent>` reports `started` / `rms` (≈30/s, loudness for the ambient animation, kept flowing during playback from the audio at the playhead) / `finished{stopped, error}`. `finished` fires when the speaker actually falls silent, not when synthesis ends. System default output device (locked decision — the OS sound settings control routing; the Settings playback-device picker only affects the Web Audio fallback).
+   - **Web Audio fallback (kept):** if `speak_voice` errors (no audio device, older backend) or a line reports `finished{error}`, `synthesizeAndPlay` automatically falls back to `synthesize_voice` + `AudioContext`. Browser preview always uses the fallback (its mock returns a deliberately silent buffer — see Stage 14 note 4).
+   - **Frontend:** `speakNative()` in `app.js` wraps the native path; `stopVoice()` sends `stop_voice` and retires the session so late events can't resurrect a stopped state. Also fixed: `stopVoicePlayback` was called in two places but never defined (ReferenceError on Stop-during-speech).
    - **Message controls:** Speaker icon on assistant messages (hover-revealed), progress ring, stop button
    - **Auto-play:** Toggle in General settings, speaks on reply completion
-   - **Voice settings:** Enable, Auto-play, Default voice (BuiltIn/JerryV2), Volume slider
-   - **Ambient integration:** RMS envelope → `ambient:audio` events (~30fps), `speaking` state with coral particles, `app:state` transitions `speaking` → `completed` → `idle`
+   - **Voice settings:** Enable, Auto-play, Default voice (BuiltIn/JerryV2), Volume slider (passed to `speak_voice`)
+   - **Ambient integration:** backend RMS → `ambient:audio` events, `speaking` state with coral particles, `app:state` transitions `speaking` → `completed` → `idle`
    - **Mock:** Browser preview works with silent audio buffer
-   - **Tests:** 3 new Rust unit tests, Playwright 8/8 suites PASS
+   - **Tests:** `voice_events_serialize_to_the_wire_format` + `chunk_rms_measures_loudness` unit tests; opt-in `live_voice_plays_natively` (`cargo test live_voice_plays_natively -- --ignored`) runs the real worker on the real device and asserts finished-without-error plus real RMS — audible while it runs. `cargo test live_voice -- --ignored` still covers buffer synthesis (3.52 s @ 24 kHz, peak 0.396).
 
 ## Stage 12 — Unified State Machine (manual native check)
 

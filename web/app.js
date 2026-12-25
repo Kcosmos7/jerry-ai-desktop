@@ -799,6 +799,18 @@
 
   // Stop current voice playback
   function stopVoice() {
+    // Native playback: cut the line in the backend. The finished event
+    // arrives on the session channel, but this session is retired here
+    // so late messages cannot resurrect a state the user ended.
+    if (app.nativeVoice && app.nativeVoice.active) {
+      const session = app.nativeVoice;
+      session.active = false;
+      app.nativeVoice = null;
+      invoke("stop_voice").catch(() => { /* the backend stopping anyway */ });
+      if (session.options && session.options.onEnd) session.options.onEnd();
+      if (app.state === AppState.SPEAKING) setAppState(AppState.COMPLETED);
+      return;
+    }
     if (app.currentVoicePlayback) {
       const { source, progressInterval, onEnd } = app.currentVoicePlayback;
       if (progressInterval) clearInterval(progressInterval);
@@ -814,6 +826,13 @@
         setAppState(AppState.COMPLETED);
       }
     }
+  }
+
+  // One stop for every voice path. `cancelAllPending` (a new send) and the
+  // chat Stop button both land here; until now this name was called but
+  // never defined, which threw a ReferenceError mid-stop.
+  function stopVoicePlayback() {
+    stopVoice();
   }
 
   // Pause current voice playback
@@ -854,8 +873,70 @@
     };
   }
 
+  /* ---------------- native playback (rodio, in the backend) ----------------
+     WebKit's AudioContext carried digital silence on real hardware, so on
+     the desktop the backend synthesizes and plays through rodio itself and
+     reports progress over a Channel. The Web Audio path below stays as the
+     automatic fallback (audio device missing, synthesis failure, preview). */
+  async function speakNative(messageId, text, voiceId, options = {}) {
+    let channel;
+    try {
+      channel = new (window.__TAURI__.core.Channel)();
+    } catch {
+      return false;
+    }
+    const session = { messageId, channel, active: true, options };
+    app.nativeVoice = session;
+
+    return new Promise((resolve) => {
+      channel.onmessage = (msg) => {
+        if (!session.active) return; // a newer line took over
+        if (msg && msg.event === "rms") {
+          // The ambient animation follows the backend's loudness readings.
+          window.dispatchEvent(new CustomEvent("ambient:audio", { detail: msg.value }));
+          if (options.onProgress) options.onProgress(0, 0, 0);
+          return;
+        }
+        if (msg && msg.event === "finished") {
+          session.active = false;
+          if (app.nativeVoice === session) app.nativeVoice = null;
+          if (msg.error) {
+            console.warn("Native voice failed:", msg.error);
+            resolve(false); // fall back to Web Audio
+            return;
+          }
+          if (options.onEnd) options.onEnd();
+          if (app.state === AppState.SPEAKING) setAppState(AppState.COMPLETED);
+          resolve(true);
+        }
+      };
+      if (app.state === AppState.COMPLETED || app.state === AppState.IDLE) {
+        setAppState(AppState.SPEAKING, { messageId, voiceId });
+      }
+      invoke("speak_voice", { text, voice: voiceId, volume: app.voiceVolume, onEvent: channel })
+        .then(() => {
+          // Flip the speaker button to its stop state while audio plays.
+          if (options.onProgress) options.onProgress(0, 0, 0);
+        })
+        .catch((error) => {
+          // Device open failure or an older backend — Web Audio still works.
+          console.warn("Native voice unavailable:", error);
+          session.active = false;
+          if (app.nativeVoice === session) app.nativeVoice = null;
+          resolve(false);
+        });
+    });
+  }
+
   // Synthesize and play voice for a message
   async function synthesizeAndPlay(messageId, text, voiceId, options = {}) {
+    // Desktop first: the backend streams through rodio. Only if that
+    // reports failure does the Web Audio fallback below run.
+    if (hasTauri) {
+      const handled = await speakNative(messageId, text, voiceId, options);
+      if (handled) return;
+    }
+
     const cacheKey = `${messageId}|${voiceId}`;
     let audioBuffer = app.voiceCache.get(cacheKey);
 
