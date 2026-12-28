@@ -52,11 +52,13 @@ jobs:
 
       - name: CSS syntax check (basic)
         run: |
-          # Verify no raw hex colors in styles.css or dashboard.css
-          if grep -rnE '#[0-9a-fA-F]{3,6}' web/styles.css web/dashboard.css | grep -vE 'var\(|/\*|//'; then
-            echo "❌ Raw hex colors found in CSS — use tokens.css variables instead"
-            exit 1
-          fi
+          # Raw hex must live in tokens.css. The one exception is #000
+          # inside a mask-image gradient (black = "fully opaque", an
+          # alpha stop rather than a colour choice), so this uses the
+          # multiline-aware checker with a self-test instead of grep —
+          # a plain grep can't see a hex on the line after the property.
+          python3 tools/check_css.py --self-test
+          python3 tools/check_css.py web/styles.css web/dashboard.css
           # Verify no raw font-family lists
           if grep -rnE 'font-family:' web/styles.css web/dashboard.css | grep -vE 'var\(|/\*|//'; then
             echo "❌ Raw font-family found in CSS — use --font-ui/--font-mono tokens"
@@ -109,6 +111,11 @@ jobs:
       # retry to absorb flakiness) and on demand via workflow_dispatch,
       # never as part of a release: a tag is cut from a green main commit,
       # and a dropped download must not block publishing.
+      #
+      # A test whose *prerequisite* is missing on the runner — no sound
+      # card, an engine that answers a datacenter IP with nothing — prints
+      # why and passes. Where the prerequisite exists, its assertions are
+      # hard failures.
       - name: Cargo test (ignored/live tests)
         if: >-
           github.repository == 'Kcosmos7/jerry-ai-desktop' &&
@@ -116,9 +123,13 @@ jobs:
            github.event_name == 'workflow_dispatch')
         run: |
           cd src-tauri
+          # --test-threads=1: the search module keeps a global 2s
+          # spacing between requests, so parallel live tests trip their
+          # own rate limiter. Serialising them also keeps several
+          # simultaneous downloads from competing.
           for attempt in 1 2; do
             echo "::group::live tests (attempt ${attempt})"
-            if cargo test --locked -- --ignored; then
+            if cargo test --locked -- --ignored --test-threads=1; then
               echo "::endgroup::"
               exit 0
             fi
@@ -127,8 +138,9 @@ jobs:
           done
           exit 1
         env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          # Hosted runners share IPs, so unauthenticated api.github.com
+          # requests hit the rate limit (403) and fail the engine tests.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------- Tauri build (validation only, no publish) ----------
   tauri-build:

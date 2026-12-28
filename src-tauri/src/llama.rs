@@ -84,9 +84,22 @@ pub async fn ensure_llama_server(app_data_dir: &Path) -> Result<LlamaBinary, Str
         .build()
         .map_err(|err| format!("Couldn't reach the internet to fetch the model engine. ({err})"))?;
 
-    let response = client
+    // GitHub's unauthenticated API allows very few requests per hour per
+    // IP, and hosted runners share their IPs with every other project —
+    // the engine lookup was answered with 403 "rate limit exceeded" on
+    // the first CI run. Send a token when one is available (CI always has
+    // one); locally the variable is absent and the request stays
+    // unauthenticated, exactly as before.
+    let mut request = client
         .get(RELEASES_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        if !token.is_empty() {
+            request = request.bearer_auth(token);
+        }
+    }
+
+    let response = request
         .send()
         .await
         .map_err(|err| format!("Couldn't reach the internet to fetch the model engine. ({err})"))?

@@ -1020,12 +1020,24 @@ mod tests {
     /// Ignored by default so normal test runs stay offline and fast;
     /// run explicitly with `cargo test live_voice -- --ignored`.
     /// Assets are cached under /tmp/opencode so re-runs are quick.
+    /// Each live voice test needs its **own** data dir. They used to share
+    /// one hardcoded path and both started with `remove_dir_all`, so under
+    /// a parallel `cargo test -- --ignored` one test wiped the directory
+    /// the other was mid-download into — the loser died with
+    /// "couldn't save the model file (No such file or directory)". It only
+    /// ever surfaced when the whole ignored set ran at once (CI), because
+    /// the documented local invocations name a single test.
+    fn voice_test_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/opencode/jerry-test-voice-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("voice data dir");
+        dir
+    }
+
     #[tokio::test]
     #[ignore = "downloads the ~65 MB Phonon voice model, then synthesises real audio"]
     async fn live_voice_synthesises_a_real_line() {
-        let dir = PathBuf::from("/tmp/opencode/jerry-test-voice");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("voice data dir");
+        let dir = voice_test_dir("synth");
 
         let cancel = std::sync::atomic::AtomicBool::new(false);
         ensure_voice_assets(&dir, &cancel, None)
@@ -1077,9 +1089,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "plays a sentence through the real audio device (needs speakers)"]
     async fn live_voice_plays_natively() {
-        let dir = PathBuf::from("/tmp/opencode/jerry-test-voice");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("voice data dir");
+        // Open the speaker *before* downloading anything: a headless
+        // machine (a CI runner has no sound card) can't play, and the
+        // ~65 MB download would be wasted. When there is no device the
+        // test reports why and passes — but if a device does open, every
+        // assertion below is a hard failure, exactly as before.
+        let (tx, rx) = std::sync::mpsc::channel::<VoiceCmd>();
+        if let Err(reason) = spawn_voice_worker(rx) {
+            println!("skipping live_voice_plays_natively: no usable audio device ({reason})");
+            return;
+        }
+
+        let dir = voice_test_dir("play");
 
         let cancel = std::sync::atomic::AtomicBool::new(false);
         ensure_voice_assets(&dir, &cancel, None)
@@ -1099,9 +1120,6 @@ mod tests {
             collector.lock().unwrap().push(text);
             Ok(())
         });
-
-        let (tx, rx) = std::sync::mpsc::channel::<VoiceCmd>();
-        spawn_voice_worker(rx).expect("the audio device should open");
 
         tx.send(VoiceCmd::Speak {
             text: "Jerry speaks straight from the engine now.".into(),
