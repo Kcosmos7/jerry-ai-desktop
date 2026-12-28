@@ -43,27 +43,42 @@ Required for the update check endpoint (`version.json`).
 3. **Branch**: `gh-pages` / `/` (root)
 4. **Save**
 
-The `release.yml` workflow deploys `version.json` to `gh-pages` via `peaceiris/actions-gh-pages`.
+The `release.yml` workflow deploys `version.json` **and** the pacman
+repository directory (`repo/`) to `gh-pages` via
+`peaceiris/actions-gh-pages`, so one Pages site serves both the update
+check and installs:
+
+| Path on Pages | Purpose |
+|---------------|---------|
+| `version.json` | In-app update check (fetched by `check_update`) |
+| `repo/` | Pacman repository: `jerry-ai.db(.tar.zst[.sig])`, `jerry-ai.files(.tar.zst[.sig])`, and every `.pkg.tar.zst` + `.sig` |
 
 ### Verify
 
 After first successful release:
 ```
-https://Kcosmos7.github.io/jerry-ai-desktop/version.json
+https://kcosmos7.github.io/jerry-ai-desktop/version.json
+https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db
 ```
 
-Should return:
+`version.json` should return:
 ```json
 {
   "version": "1.2.3",
   "date": "2026-12-21T12:00:00Z",
   "notes_url": "https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v1.2.3",
   "assets": {
-    "arch": "https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v1.2.3/jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst",
-    "arch_sig": "https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v1.2.3/jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst.sig"
+    "arch": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst",
+    "arch_sig": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst.sig"
   }
 }
 ```
+
+The `repo/` URL is what users put in `/etc/pacman.conf` — it is
+**stable across releases** (no version segment), so `pacman -Syu`
+picks up every new release without editing the config again. See
+`docs/installation.md` for the exact block, including
+`SigLevel = Optional TrustAll`.
 
 ---
 
@@ -214,8 +229,9 @@ gh workflow run release.yml -f version=0.0.0-test
 After workflow completes:
 1. Check **Actions → Release** for green checkmarks
 2. Go to **Releases** — draft or published release exists
-3. Verify assets: `.tar.gz`, `.deb`, `.AppImage`, `.dmg`, `.msi`, `.pkg.tar.zst`, `.db.tar.zst`, `version.json`
-4. Check `gh-pages` branch has `version.json`
+3. Verify assets: `.tar.gz`, `.deb`, `.AppImage`, `.dmg`, `.msi`, `.pkg.tar.zst`, `.db.tar.zst`
+4. Check `gh-pages` branch has `version.json` **and** the `repo/` directory (`repo/jerry-ai.db`, `repo/*.pkg.tar.zst`)
+5. `curl -sI https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db` returns `200`
 
 ---
 
@@ -244,7 +260,8 @@ After workflow completes:
 - [ ] Version synced in `tauri.conf.json` and `Cargo.toml`
 - [ ] Test CI run passes (`git push origin main`)
 - [ ] Tag and push first release: `git tag v0.1.0 && git push --follow-tags`
-- [ ] Verify release artifacts and `version.json` endpoint
+- [ ] Verify release artifacts, `version.json` endpoint, and the stable pacman repo (`https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db`)
+- [ ] From a clean Arch machine/vm: add the repo to `pacman.conf` (see `docs/installation.md`), `pacman -Syu jerry-ai-desktop-bin` installs, `jerry` launches
 
 ---
 

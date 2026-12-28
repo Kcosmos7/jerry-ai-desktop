@@ -27,7 +27,8 @@ This guide covers all supported installation methods for Jerry AI Desktop.
 sudo tee -a /etc/pacman.conf <<'EOF'
 
 [jerry-ai]
-Server = https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v1.2.3/$repo
+Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
+SigLevel = Optional TrustAll
 EOF
 
 # 2. Import the signing key
@@ -36,14 +37,14 @@ sudo pacman-key --add jerry-ai-desktop.pub
 sudo pacman-key --lsign-key <KEY_ID>  # Replace with actual key ID from import output
 
 # 3. Install
-sudo pacman -Sy jerry-ai-desktop-bin
+sudo pacman -Syu jerry-ai-desktop-bin
 
 # 4. Launch
 jerry
 # or find "Jerry" in your application menu
 ```
 
-> **Note**: Replace `v1.2.3` with the current release version. The repository URL is versioned — update `/etc/pacman.conf` on major version changes, or use the latest release URL.
+> **Note**: The repository URL is **stable** — it never changes between releases, so this is a one-time setup. Every future release is picked up by the usual `pacman -Syu`. `SigLevel = Optional TrustAll` lets pacman accept the repository database signature without a keyring entry; the package itself is still verified against the imported `jerry-ai-desktop` key when present (drop the `SigLevel` line once the key is imported if you prefer strict checking).
 
 ### Method 2: Direct Package Download
 

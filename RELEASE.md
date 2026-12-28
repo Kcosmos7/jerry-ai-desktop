@@ -63,9 +63,9 @@ The `release.yml` workflow triggers on `v*` tag push:
 | 2 | `tauri-bundles` | Builds `.deb`, `.AppImage`, `.dmg`, `.msi`, `.tar.gz` for all platforms |
 | 3 | `arch-package` | Builds Arch `.pkg.tar.zst` in clean docker chroot |
 | 4 | `arch-validate-sign` | Validates package (`pacman -Qip`), signs if GPG secrets present |
-| 5 | `repo-db` | Generates signed `jerry-ai.db.tar.zst` + `jerry-ai.files.tar.zst` |
-| 6 | `version-json` | Creates `version.json` for update checks |
-| 7 | `publish-release` | Creates GitHub Release with all assets, deploys `version.json` to Pages |
+| 5 | `repo-db` | Generates `jerry-ai.db.tar.zst` + `jerry-ai.files.tar.zst` via `packaging/arch/make-repo.sh` (signed when GPG secrets present) |
+| 6 | `version-json` | Creates `version.json` for update checks (asset URLs point at the stable Pages repo) |
+| 7 | `publish-release` | Creates GitHub Release with all assets, deploys `version.json` **and** the `repo/` pacman directory to GitHub Pages |
 
 ### 4. Monitor the Release
 
@@ -117,7 +117,8 @@ Published to GitHub Release `v1.2.3`:
 | macOS x86_64 | `Jerry_1.2.3_x64.dmg` |
 | Windows | `Jerry_1.2.3_x64.msi`, `Jerry_1.2.3_x64.zip` |
 | Repo DB | `jerry-ai.db.tar.zst`, `jerry-ai.db.tar.zst.sig`, `jerry-ai.files.tar.zst`, `jerry-ai.files.tar.zst.sig` |
-| Update check | `version.json` (also on GitHub Pages) |
+| Update check | `version.json` (on GitHub Pages) |
+| Pacman repo | `repo/` on GitHub Pages — **stable install URL** `https://kcosmos7.github.io/jerry-ai-desktop/repo` (repo DB + packages; this is what `/etc/pacman.conf` points at) |
 
 ---
 
@@ -180,7 +181,8 @@ The repo DB is regenerated from all `.pkg.tar.zst` in the release assets on ever
 ## Post-Release Checklist
 
 - [ ] GitHub Release exists with all expected assets
-- [ ] `version.json` accessible at `https://Kcosmos7.github.io/jerry-ai-desktop/version.json`
+- [ ] `version.json` accessible at `https://kcosmos7.github.io/jerry-ai-desktop/version.json`
+- [ ] Pacman repo live: `https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db` downloads, and a machine with the repo configured runs `pacman -Syu` to the new version
 - [ ] `gpg --verify` passes for package and repo DB
 - [ ] `pacman -Qip` on package shows correct metadata
 - [ ] Update check in app shows new version (test manually)

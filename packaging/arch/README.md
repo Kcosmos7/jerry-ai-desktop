@@ -205,10 +205,11 @@ The pacman repository consists of:
 
 ```ini
 [jerry-ai]
-Server = https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/$repo
+Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
+SigLevel = Optional TrustAll
 ```
 
-> **Note**: This uses GitHub Releases as a pacman repository. The `$repo` variable expands to `jerry-ai`.
+> **Note**: The `Server` is the **stable GitHub Pages URL** — the release workflow republishes the repo database and packages there on every tag, so one entry serves all versions (`pacman -Syu` picks up each new release). `$repo`/version-specific GitHub Releases URLs do not work: Releases does not serve the bare `jerry-ai.db` file pacman fetches. `SigLevel = Optional TrustAll` accepts the repository database signature without a pacman keyring entry; import `jerry-ai-desktop.pub` for package-level verification (see below).
 
 ### Importing the Signing Key
 

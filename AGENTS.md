@@ -47,7 +47,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd src-tauri
 cargo build          # builds the desktop binary at target/debug/jerry
 cargo tauri dev      # runs the desktop app (needs a display) — VERIFIED
-cargo test           # 111 unit tests pass + 8 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip incl. advanced settings, model adoption + free space + .part sweep, GGUF architecture reader incl. synthetic-header shapes, frontend settings-payload wire shape), GGUF validation, llama asset matching, URL safety, download streaming (progress, cancel, truncation, non-model refusal, non-GGUF body accepted when no GGUF is expected), voice (bundled JerryV2 found from the build dir, missing custom voice falls back to built-in), inference (args incl. metrics/KV flags, per-model sampling, SSE parsing, engine-refresh detection, failure messages, stats parsers + fetch, context sizing: bytes-per-token vs. measured engine, Auto KV ladder, RAM scenarios incl. plain-language refusal, first-run 15% target), lib (stop-flag reset so one Stop never cancels the next reply), byte formatting, palette (WCAG AA contrast guard)
+cargo test           # 116 unit tests pass + 8 ignored live tests: crypto, store (incl. conversation deletion, config/model-path round trip incl. advanced settings, model adoption + free space + .part sweep, GGUF architecture reader incl. synthetic-header shapes, frontend settings-payload wire shape), GGUF validation, llama asset matching, URL safety, download streaming (progress, cancel, truncation, non-model refusal, non-GGUF body accepted when no GGUF is expected), voice (bundled JerryV2 found from the build dir, missing custom voice falls back to built-in), inference (args incl. metrics/KV flags, per-model sampling, SSE parsing, engine-refresh detection, failure messages, stats parsers + fetch, context sizing: bytes-per-token vs. measured engine, Auto KV ladder, RAM scenarios incl. plain-language refusal, first-run 15% target), lib (stop-flag reset so one Stop never cancels the next reply; pacman-install detection so AppImage/.deb users never see pacman advice; update check: live Pages response returned, Pages-down API fallback, both-down quiet no-update, older-published-version not an update), byte formatting, palette (WCAG AA contrast guard)
 cargo test live_download -- --ignored   # opt-in: really downloads llama-server from GitHub
 cargo test live_chat -- --ignored       # opt-in: engine + ~470 MB test model into /tmp/opencode, real streamed reply
 cargo test live_voice -- --ignored      # opt-in: ~65 MB Phonon voice into /tmp/opencode, real synthesised audio
@@ -104,13 +104,17 @@ Verified manually: native app boots and its WebView calls the Rust backend; brow
 
 ### Release Pipeline (automated on tag push `v*`)
 
-1. **CI validation** — re-runs full CI (tests, lint, builds)
-2. **Tauri bundles** — `.deb`, `.AppImage`, `.dmg`, `.msi`, `.tar.gz` (all platforms)
-3. **Arch package** — `.pkg.tar.zst` built in clean Docker chroot
-4. **Validate & sign** — `pacman -Qip`, GPG sign if secrets present
-5. **Repo database** — signed `jerry-ai.db.tar.zst` + `jerry-ai.files.tar.zst`
-6. **version.json** — update check endpoint for in-app notifications
-7. **Publish** — GitHub Release with all assets; `version.json` deployed to GitHub Pages
+1. **CI validation** — `release.yml` reuses `ci.yml` (needs `workflow_call` in `ci.yml`; without it the `uses:` reference is invalid and the workflow fails to parse). Live tests are **skipped** here — they run on pushes to `main` (with one retry) and on `workflow_dispatch`, so a tag cut from a green main never re-downloads a 470 MB model just to publish.
+2. **Tauri bundles** — `.deb`, `.AppImage`, `.dmg`, `.msi`, `.tar.gz` (all platforms), built **only** (no `tagName`/`releaseName`/`releaseId` on `tauri-action`, so the 4 matrix jobs don't race to create a release and don't need `contents: write`)
+3. **Arch package** — `.pkg.tar.zst` built in Docker (the runner ships Docker preinstalled; do **not** `apt install docker.io` — it breaks the bundled engine)
+4. **Validate & sign** — `pacman -Qip` inside an `archlinux/archlinux` container; GPG sign detached **binary** sigs (`.sig`, never `--armor` — armored sigs are named `.asc` and pacman/workflow globs expect `.sig`)
+5. **Repo database** — `packaging/arch/make-repo.sh` runs `repo-add`, signs with explicit `--pinentry-mode loopback --passphrase` (NOT `repo-add --sign`, which needs interactive pinentry), and replaces repo-add's **symlinks** with real `jerry-ai.db`/`jerry-ai.files` files — GitHub Pages cannot serve symlink targets
+6. **version.json** — update check endpoint; job declares `outputs.version` (else `tag_name: v${{...}}` expands to a bare `v`) and emits **stable** Pages asset URLs
+7. **Publish** — `actions/download-artifact ... merge-multiple: true` gathers every artifact (the old `find . -name` copy found nothing → empty releases), creates the GitHub Release, then deploys **`version.json` + `repo/`** to GitHub Pages with `keep_files: false` (no 1 GB Pages creep)
+
+**Verified (Dec 2026, this machine is Arch / pacman 7.1):** `make-repo.sh` tested locally (unsigned + passphrase-signed: Good signatures in a clean keyring, 0 symlinks, 0 `.asc`); full pacman chain proven with `unshare --map-root-user pacman --config ... --root ...` — db fetch → package download → integrity check → install; workflow's python/assembly steps simulated; `bash -n` clean. Workflows pass **actionlint + shellcheck** (downloaded to `/tmp/opencode/actionlint`, `/tmp/opencode/shellcheck-v0.10.0/`). `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` both clean — both run in `ci-validation`.
+
+**In-app update check:** `check_update` tries `version.json` on Pages first (no rate limits), falls back to the GitHub Releases API; `check_update_from` holds the URL logic so tests point both sources at a local one-shot HTTP server. Regression covered: a live Pages response is returned, not swallowed.
 
 ### Manual Release Dispatch
 
@@ -122,17 +126,18 @@ gh workflow run release.yml -f version=X.Y.Z
 ### User Installation (Arch Linux)
 
 ```sh
-# Add repository to /etc/pacman.conf
+# Add repository to /etc/pacman.conf — stable URL, set once, never edited again
 [jerry-ai]
-Server = https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/vX.Y.Z/$repo
+Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
+SigLevel = Optional TrustAll
 
 # Import signing key
 wget https://github.com/Kcosmos7/jerry-ai-desktop/raw/main/jerry-ai-desktop.pub
 sudo pacman-key --add jerry-ai-desktop.pub
 sudo pacman-key --lsign-key <KEY_ID>
 
-# Install
-sudo pacman -Sy jerry-ai-desktop-bin
+# Install (every future release arrives via the usual -Syu)
+sudo pacman -Syu jerry-ai-desktop-bin
 ```
 
 ### Version Bump (required in both files)
@@ -238,7 +243,10 @@ gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig
 gpg --verify jerry-ai.db.tar.zst.sig
 
 # Check version.json endpoint
-curl -s https://Kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
+curl -s https://kcosmos7.github.io/jerry-ai-desktop/version.json | jq .
+
+# Check the pacman repo database (what /etc/pacman.conf points at)
+curl -sI https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db
 ```
 
 
