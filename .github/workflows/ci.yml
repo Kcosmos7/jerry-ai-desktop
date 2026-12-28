@@ -21,6 +21,18 @@ on:
 permissions:
   contents: read
 
+# Branch/PR CI only: a newer push to the same ref supersedes an in-flight
+# run, so stale runs never burn runners or leave a red X on a commit that
+# is no longer current. Tag pushes never reach this workflow at all — the
+# push trigger below is branches-only and defines no `tags:` key, so
+# GitHub runs it for `main`/`release/**` pushes and for PRs, not for
+# `v*` tags (release.yml owns those). The group is keyed on the ref, so
+# this can never cancel a release run: a release is `refs/tags/v…` while
+# these runs are `refs/heads/…` or `refs/pull/…`.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # ---------- Frontend checks ----------
   frontend:
@@ -158,15 +170,23 @@ jobs:
           # payload the Arch packaging consumes.
           - platform: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
+            rust-targets: 'x86_64-unknown-linux-gnu'
             bundles: 'deb,appimage,pacman'
+          # One macOS job for both architectures. `universal-apple-darwin`
+          # compiles arm64 + Intel and merges them into a single .app/.dmg,
+          # so Apple Silicon and Intel Macs install the same file. Two
+          # separate mac entries used to compete for the same macos-latest
+          # pool: GitHub waited ~15 min for a runner, then cancelled one
+          # job with zero steps (capacity, not a build error).
+          # `universal-apple-darwin` is not a rustup target, so the
+          # toolchain step gets the two real triples instead.
           - platform: 'macos-latest'
-            target: 'aarch64-apple-darwin'
-            bundles: 'dmg'
-          - platform: 'macos-latest'
-            target: 'x86_64-apple-darwin'
+            target: 'universal-apple-darwin'
+            rust-targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             bundles: 'dmg'
           - platform: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
+            rust-targets: 'x86_64-pc-windows-msvc'
             bundles: 'nsis,msi'
     runs-on: ${{ matrix.platform }}
     permissions:
@@ -185,7 +205,10 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable branch
         with:
-          targets: ${{ matrix.target }}
+          # Not `matrix.target`: rustup has never heard of
+          # `universal-apple-darwin` (the Tauri CLI synthesises it from
+          # the two real triples), so passing it here fails the job.
+          targets: ${{ matrix.rust-targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -208,9 +231,9 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
-          # The target is part of the name: both macOS entries share the
-          # `macos-latest` runner label, and upload-artifact v4 rejects a
-          # second job using an artifact name that already exists.
+          # The target is part of the name so no two matrix jobs can
+          # collide: upload-artifact v4 rejects a second job using an
+          # artifact name that already exists.
           name: tauri-build-${{ matrix.target }}
           path: src-tauri/target/**/bundle/
           retention-days: 7

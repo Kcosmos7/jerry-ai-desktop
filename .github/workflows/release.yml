@@ -47,18 +47,24 @@ jobs:
           # below consumes.
           - platform: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
+            rust-targets: 'x86_64-unknown-linux-gnu'
             bundles: 'deb,appimage,pacman'
             artifact-name: linux-x86_64
+          # One macOS job for both architectures: `universal-apple-darwin`
+          # merges arm64 + Intel into a single .dmg. Two mac entries in
+          # one matrix queued against the same macos-latest pool and
+          # GitHub cancelled one after ~15 min with zero steps (capacity).
+          # Exactly one macOS job runs per release because of this.
+          # `universal-apple-darwin` is not a rustup target, so the
+          # toolchain step takes the two real triples instead.
           - platform: 'macos-latest'
-            target: 'aarch64-apple-darwin'
+            target: 'universal-apple-darwin'
+            rust-targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
             bundles: 'dmg'
-            artifact-name: macos-aarch64
-          - platform: 'macos-latest'
-            target: 'x86_64-apple-darwin'
-            bundles: 'dmg'
-            artifact-name: macos-x86_64
+            artifact-name: macos-universal
           - platform: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
+            rust-targets: 'x86_64-pc-windows-msvc'
             bundles: 'nsis,msi'
             artifact-name: windows-x86_64
     runs-on: ${{ matrix.platform }}
@@ -79,7 +85,10 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable branch
         with:
-          targets: ${{ matrix.target }}
+          # Not `matrix.target`: rustup has never heard of
+          # `universal-apple-darwin` (the Tauri CLI synthesises it from
+          # the two real triples), so passing it here fails the job.
+          targets: ${{ matrix.rust-targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
@@ -368,6 +377,34 @@ jobs:
       - name: List release assets
         run: find release-assets -type f | sort
 
+      # The release notes must never claim a signature that does not
+      # exist. v0.1.0 ships unsigned (no key has been created yet), so
+      # the note says so and scopes `SigLevel = Optional TrustAll` to
+      # unsigned releases, with the switch to `Required` spelled out.
+      # When the GPG secrets are configured the note flips to the
+      # verification command on its own — it cannot go stale.
+      - name: Compose signing note for the release body
+        id: signing
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          # The backticks in these notes are Markdown code spans in the
+          # release body, not shell command substitution — the disable
+          # directives below mark the literal assignments as intentional.
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            # shellcheck disable=SC2016
+            NOTE='**Signature status:** the Arch package and the repository database are GPG-signed — verify with `gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig`.'
+          else
+            # shellcheck disable=SC2016
+            NOTE='**Signature status: this release is unsigned.** No release key exists yet, so neither the package nor the repository database carries a `.sig`. The `SigLevel = Optional TrustAll` line above is what lets pacman accept this unsigned repository — it is scoped to unsigned releases like this one. Once a signing key is created and published, switch that line to `SigLevel = Required` and import the key for strict checking.'
+          fi
+          {
+            echo 'note<<JERRY_NOTE_EOF'
+            printf '%s\n' "$NOTE"
+            echo 'JERRY_NOTE_EOF'
+          } >> "$GITHUB_OUTPUT"
+          echo "Signing note: $NOTE"
+
       - name: Create/Update GitHub Release
         id: create-release
         uses: softprops/action-gh-release@23833f9b88143b5c03a806841fc0cf309b898ad3  # v3.x
@@ -393,15 +430,13 @@ jobs:
 
             **Other Linux:** Download the `.AppImage` or `.deb` from assets.
 
-            **macOS:** Download the `.dmg` from assets.
+            **macOS:** Download the `.dmg` from assets — one universal build that runs on both Apple Silicon and Intel Macs.
 
             **Windows:** Download the `.exe` (NSIS installer) or `.msi` from assets.
 
             ### Verification
-            The Arch package and repository database are GPG-signed when the release key is configured. Verify with:
-            ```bash
-            gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig
-            ```
+
+            ${{ steps.signing.outputs.note }}
           draft: false
           prerelease: false
           files: release-assets/**/*
