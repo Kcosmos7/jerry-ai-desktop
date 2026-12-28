@@ -67,14 +67,23 @@ fn parse(block: &str) -> std::collections::HashMap<String, String> {
         if !entry.starts_with("--") {
             continue;
         }
-        let Some(colon) = entry.find(':') else { continue };
-        out.insert(entry[..colon].trim().to_string(), entry[colon + 1..].trim().to_string());
+        let Some(colon) = entry.find(':') else {
+            continue;
+        };
+        out.insert(
+            entry[..colon].trim().to_string(),
+            entry[colon + 1..].trim().to_string(),
+        );
     }
     out
 }
 
 /// Follows `var(--x)` chains the way the browser does.
-fn resolve(map: &std::collections::HashMap<String, String>, name: &str, depth: u8) -> Option<String> {
+fn resolve(
+    map: &std::collections::HashMap<String, String>,
+    name: &str,
+    depth: u8,
+) -> Option<String> {
     let value = map.get(name)?;
     if depth > 8 {
         return None;
@@ -174,8 +183,16 @@ fn audit(theme: &Theme) {
     let accent_hover = theme.token("--accent-hover");
     let accent_soft = theme.token("--accent-soft");
     let surface2 = theme.token("--surface-2");
-    let (bg, sidebar, surface) = (theme.token("--bg"), theme.token("--sidebar"), theme.token("--surface"));
-    let (error, success, warning) = (theme.token("--error"), theme.token("--success"), theme.token("--warning"));
+    let (bg, sidebar, surface) = (
+        theme.token("--bg"),
+        theme.token("--sidebar"),
+        theme.token("--surface"),
+    );
+    let (error, success, warning) = (
+        theme.token("--error"),
+        theme.token("--success"),
+        theme.token("--warning"),
+    );
 
     // The three tiers against every flat surface they sit on.
     for (where_, s) in [("bg", bg), ("sidebar", sidebar), ("surface", surface)] {
@@ -191,16 +208,36 @@ fn audit(theme: &Theme) {
     // Component-specific backgrounds.
     theme.assert_min("text on surface-2", text, surface2, TEXT_MIN);
     theme.assert_min("accent on surface-2", accent, surface2, TEXT_MIN);
-    theme.assert_min("accent on accent-soft (selected segment)", accent, accent_soft, TEXT_MIN);
+    theme.assert_min(
+        "accent on accent-soft (selected segment)",
+        accent,
+        accent_soft,
+        TEXT_MIN,
+    );
     theme.assert_min("accent-hover on bg", accent_hover, bg, TEXT_MIN);
 
     // Composited backgrounds: --active is a wash of --text over the card,
     // and .dash-warning tints its panel with 10% of --warning.
     let active = mix(text, surface, 0.08);
-    theme.assert_min("text-2 on the --active wash (.seg)", text2, active, TEXT_MIN);
+    theme.assert_min(
+        "text-2 on the --active wash (.seg)",
+        text2,
+        active,
+        TEXT_MIN,
+    );
     let warning_tint = mix(warning, surface, 0.10);
-    theme.assert_min("text-2 on the warning tint (.dash-warning body)", text2, warning_tint, TEXT_MIN);
-    theme.assert_min("text on the warning tint (.dash-warning title)", text, warning_tint, TEXT_MIN);
+    theme.assert_min(
+        "text-2 on the warning tint (.dash-warning body)",
+        text2,
+        warning_tint,
+        TEXT_MIN,
+    );
+    theme.assert_min(
+        "text on the warning tint (.dash-warning title)",
+        text,
+        warning_tint,
+        TEXT_MIN,
+    );
 
     // Non-text: focus rings and status dots only need 3:1.
     theme.assert_min("focus ring on bg", accent, bg, INDICATOR_MIN);
@@ -231,7 +268,11 @@ mod tests {
     #[test]
     fn text_tiers_stay_visibly_distinct() {
         for theme in [Theme::new("light", false), Theme::new("dark", true)] {
-            let (a, b, c) = (theme.token("--text"), theme.token("--text-2"), theme.token("--text-muted"));
+            let (a, b, c) = (
+                theme.token("--text"),
+                theme.token("--text-2"),
+                theme.token("--text-muted"),
+            );
             let (step1, step2) = (contrast(a, b), contrast(b, c));
 
             assert!(
@@ -241,7 +282,11 @@ mod tests {
             );
 
             let (la, lb, lc) = (luminance(a), luminance(b), luminance(c));
-            let ordered = if theme.dark { la > lb && lb > lc } else { la < lb && lb < lc };
+            let ordered = if theme.dark {
+                la > lb && lb > lc
+            } else {
+                la < lb && lb < lc
+            };
             assert!(
                 ordered,
                 "{} theme: text tiers are out of order ({} / {} / {})",

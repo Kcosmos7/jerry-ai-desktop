@@ -2,12 +2,12 @@ mod crypto;
 mod download;
 mod inference;
 mod llama;
-mod search;
-mod voice;
 #[cfg(test)]
 mod palette;
+mod search;
 mod store;
 mod telemetry;
+mod voice;
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -746,9 +746,7 @@ fn save_advanced(
 ) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
     if !store::valid_kv_quant(&kv_quant) {
-        return Err(
-            "That memory setting isn't one Jerry knows — please pick another.".to_string(),
-        );
+        return Err("That memory setting isn't one Jerry knows — please pick another.".to_string());
     }
     if let Some(ctx) = target_ctx {
         if !(inference::MIN_CTX..=inference::MAX_CTX).contains(&ctx) {
@@ -923,17 +921,23 @@ async fn run_download(
 
     let cancel = &state.download_cancel;
     let mut last_sent: Option<std::time::Instant> = None;
-    let outcome = download::save_response_to(response, &dest, cancel, download::FileCheck::Gguf, |received, total| {
-        // Keep the webview responsive: at most one progress message per 120ms.
-        let now = std::time::Instant::now();
-        let due = last_sent
-            .map(|sent| now.duration_since(sent) >= std::time::Duration::from_millis(120))
-            .unwrap_or(true);
-        if due {
-            last_sent = Some(now);
-            let _ = channel.send(DownloadProgress { received, total });
-        }
-    })
+    let outcome = download::save_response_to(
+        response,
+        &dest,
+        cancel,
+        download::FileCheck::Gguf,
+        |received, total| {
+            // Keep the webview responsive: at most one progress message per 120ms.
+            let now = std::time::Instant::now();
+            let due = last_sent
+                .map(|sent| now.duration_since(sent) >= std::time::Duration::from_millis(120))
+                .unwrap_or(true);
+            if due {
+                last_sent = Some(now);
+                let _ = channel.send(DownloadProgress { received, total });
+            }
+        },
+    )
     .await;
 
     match outcome {
@@ -941,7 +945,9 @@ async fn run_download(
             // Catalog models become selectable the moment the file lands.
             if model != "gemma_mtp" {
                 let mut config = state.store.read_config()?;
-                config.models.set(&model, dest.to_string_lossy().to_string());
+                config
+                    .models
+                    .set(&model, dest.to_string_lossy().to_string());
                 state.store.save_config(&config)?;
             }
             Ok(DownloadOutcome::Completed {
@@ -1037,25 +1043,40 @@ async fn check_update() -> Result<UpdateInfo, String> {
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
-    // Try GitHub Pages first (no rate limits)
-    let update_info = try_fetch_version(&client, PAGES_URL, CURRENT_VERSION, true).await;
+    check_update_from(&client, PAGES_URL, API_URL, CURRENT_VERSION).await
+}
 
-    // Fallback to GitHub Releases API
-    if update_info.is_err() {
-        match try_fetch_version(&client, API_URL, CURRENT_VERSION, false).await {
-            Ok(info) => return Ok(info),
-            Err(_) => {}
-        }
+/// The URL-probing half of `check_update`, separated so tests can point
+/// both sources at a local server.
+///
+/// Try GitHub Pages first (no rate limits), then fall back to the GitHub
+/// Releases API. Both results must be returned as-is: an earlier version
+/// of this code only ever returned the fallback, so a *successful* Pages
+/// fetch fell through to "no update" and the banner never appeared while
+/// Pages was up.
+async fn check_update_from(
+    client: &reqwest::Client,
+    pages_url: &str,
+    api_url: &str,
+    current_version: &str,
+) -> Result<UpdateInfo, String> {
+    if let Ok(info) = try_fetch_version(client, pages_url, current_version, true).await {
+        return Ok(info);
+    }
+    if let Ok(info) = try_fetch_version(client, api_url, current_version, false).await {
+        return Ok(info);
     }
 
     // Both failed — return current version, no update
     Ok(UpdateInfo {
         update_available: false,
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version: CURRENT_VERSION.to_string(),
-        notes_url: format!("https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{CURRENT_VERSION}"),
+        current_version: current_version.to_string(),
+        latest_version: current_version.to_string(),
+        notes_url: format!(
+            "https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{current_version}"
+        ),
         download_url: None,
-        is_arch_package: cfg!(target_os = "linux"),
+        is_arch_package: running_is_pacman_install(),
     })
 }
 
@@ -1076,24 +1097,22 @@ async fn try_fetch_version(
         return Err(format!("HTTP {}", response.status()));
     }
 
+    // Only the fields this command actually uses are decoded; the rest of
+    // the published JSON is ignored (serde skips unknown fields).
     #[derive(Deserialize)]
     struct VersionJson {
         version: String,
-        date: String,
-        notes_url: String,
         assets: Assets,
     }
 
     #[derive(Deserialize)]
     struct Assets {
         arch: Option<String>,
-        arch_sig: Option<String>,
     }
 
     #[derive(Deserialize)]
     struct GitHubRelease {
         tag_name: String,
-        html_url: String,
         assets: Vec<GitHubAsset>,
     }
 
@@ -1110,12 +1129,12 @@ async fn try_fetch_version(
         .map_err(|e| format!("Body read error: {e}"))?;
 
     let (latest_version, arch_url) = if is_pages {
-        let vj: VersionJson = serde_json::from_str(&body)
-            .map_err(|e| format!("JSON parse error: {e}"))?;
+        let vj: VersionJson =
+            serde_json::from_str(&body).map_err(|e| format!("JSON parse error: {e}"))?;
         (vj.version, vj.assets.arch)
     } else {
-        let rel: GitHubRelease = serde_json::from_str(&body)
-            .map_err(|e| format!("JSON parse error: {e}"))?;
+        let rel: GitHubRelease =
+            serde_json::from_str(&body).map_err(|e| format!("JSON parse error: {e}"))?;
         let latest = rel.tag_name.trim_start_matches('v').to_string();
         let arch_url = rel
             .assets
@@ -1132,22 +1151,52 @@ async fn try_fetch_version(
         update_available,
         current_version: current_version.to_string(),
         latest_version: latest_version.clone(),
-        notes_url: format!("https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{latest_version}"),
+        notes_url: format!(
+            "https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v{latest_version}"
+        ),
         download_url: arch_url,
-        is_arch_package: cfg!(target_os = "linux"),
+        is_arch_package: running_is_pacman_install(),
     })
+}
+
+/// True when this copy of Jerry was installed by pacman (Arch/CachyOS),
+/// i.e. when telling the user to run `pacman -Syu jerry-ai-desktop-bin`
+/// is actually correct. `cfg!(target_os = "linux")` used to stand in for
+/// this, which sent AppImage and .deb users to pacman. The exe must live
+/// under /usr (an AppImage runs from a mount under /tmp) and pacman's
+/// local database must contain our package (a .deb can be in /usr too,
+/// but there is no pacman database on Debian/Ubuntu).
+fn is_pacman_install(exe: &std::path::Path, pacman_local: &std::path::Path) -> bool {
+    if !exe.starts_with("/usr") {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(pacman_local) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("jerry-ai-desktop-bin-")
+    })
+}
+
+/// The running process's answer to [`is_pacman_install`].
+fn running_is_pacman_install() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe().unwrap_or_default();
+        is_pacman_install(&exe, std::path::Path::new("/var/lib/pacman/local"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn compare_versions(current: &str, latest: &str) -> i8 {
     // Simple semver comparison: split by '.' and compare each component numerically
-    let current_parts: Vec<u64> = current
-        .split('.')
-        .map(|s| s.parse().unwrap_or(0))
-        .collect();
-    let latest_parts: Vec<u64> = latest
-        .split('.')
-        .map(|s| s.parse().unwrap_or(0))
-        .collect();
+    let current_parts: Vec<u64> = current.split('.').map(|s| s.parse().unwrap_or(0)).collect();
+    let latest_parts: Vec<u64> = latest.split('.').map(|s| s.parse().unwrap_or(0)).collect();
 
     let max_len = current_parts.len().max(latest_parts.len());
     for i in 0..max_len {
@@ -1255,6 +1304,142 @@ mod tests {
         assert_eq!(format_bytes(42), "42 bytes");
     }
 
+    /// The update banner may only say "update via `pacman -Syu`" when that
+    /// is true: an AppImage runs from a mount under /tmp, and a .deb in
+    /// /usr sits on a system with no pacman database at all.
+    #[test]
+    fn pacman_advice_only_for_a_real_pacman_install() {
+        let base = std::env::temp_dir().join(format!("jerry-pacman-test-{}", std::process::id()));
+        let local = base.join("local");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&local).unwrap();
+
+        let packaged = std::path::Path::new("/usr/bin/jerry");
+        let appimage = std::path::Path::new("/tmp/.mount_jerryXXXX/jerry");
+
+        // Database exists but not for our package (a .deb on Arch, say)
+        assert!(!is_pacman_install(packaged, &local));
+
+        // Our package is installed, but the running copy is an AppImage
+        std::fs::create_dir(local.join("jerry-ai-desktop-bin-0.1.0-1")).unwrap();
+        assert!(!is_pacman_install(appimage, &local));
+
+        // Both conditions hold: a genuine pacman install
+        assert!(is_pacman_install(packaged, &local));
+
+        // No pacman database on the machine at all
+        assert!(!is_pacman_install(packaged, &base.join("nope")));
+
+        // Some other package's entry, not ours
+        let other = base.join("other");
+        std::fs::create_dir_all(other.join("vim-9.1.0-1")).unwrap();
+        assert!(!is_pacman_install(packaged, &other));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A one-shot HTTP/1.1 server for a single canned response, so the
+    /// update check can be exercised without touching the network.
+    fn serve_once(body: &'static str, content_type: &'static str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}/version.json")
+    }
+
+    /// A URL on a port nothing listens on — the connection is refused
+    /// immediately, standing in for "GitHub Pages is down".
+    fn dead_url() -> String {
+        // Bind and drop to get a port that is very likely closed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}/version.json")
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    /// Regression: a *successful* Pages response must be returned as-is.
+    /// The old code only ever returned the API fallback, so the banner
+    /// never appeared while Pages was up.
+    #[tokio::test]
+    async fn a_live_pages_response_is_returned_not_swallowed() {
+        let pages = serve_once(
+            r#"{"version":"9.9.9","date":"2026-12-27","notes_url":"x","assets":{"arch":"https://example.com/j.pkg.tar.zst"}}"#,
+            "application/json",
+        );
+        let info = check_update_from(&client(), &pages, &dead_url(), "0.1.0")
+            .await
+            .unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "9.9.9");
+    }
+
+    /// Pages down → the Releases API is still tried, and its answer wins.
+    #[tokio::test]
+    async fn pages_down_falls_back_to_the_releases_api() {
+        let api = serve_once(
+            r#"{"tag_name":"v5.0.0","html_url":"x","assets":[{"name":"Jerry_5.0.0_amd64.AppImage","browser_download_url":"https://example.com/j.AppImage"},{"name":"jerry-5.0.0-1-x86_64.pkg.tar.zst","browser_download_url":"https://example.com/j.pkg.tar.zst"}]}"#,
+            "application/json",
+        );
+        let info = check_update_from(&client(), &dead_url(), &api, "0.1.0")
+            .await
+            .unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "5.0.0");
+        assert_eq!(
+            info.download_url.as_deref(),
+            Some("https://example.com/j.pkg.tar.zst")
+        );
+    }
+
+    /// Both sources down → no update claimed, current version reported,
+    /// never an error the UI would have to translate.
+    #[tokio::test]
+    async fn both_sources_down_reports_no_update_quietly() {
+        let info = check_update_from(&client(), &dead_url(), &dead_url(), "0.1.0")
+            .await
+            .unwrap();
+        assert!(!info.update_available);
+        assert_eq!(info.current_version, "0.1.0");
+        assert_eq!(info.latest_version, "0.1.0");
+    }
+
+    /// A Pages response that is *older* than the running build is not an
+    /// update (e.g. testing a pre-release build against the live site).
+    #[tokio::test]
+    async fn an_older_published_version_is_not_an_update() {
+        let pages = serve_once(
+            r#"{"version":"0.0.1","date":"2020-01-01","notes_url":"x","assets":{}}"#,
+            "application/json",
+        );
+        let info = check_update_from(&client(), &pages, &dead_url(), "0.1.0")
+            .await
+            .unwrap();
+        assert!(!info.update_available);
+        assert_eq!(info.latest_version, "0.0.1");
+    }
+
     #[test]
     fn a_stop_from_one_reply_does_not_cancel_the_next() {
         let cancel = AtomicBool::new(false);
@@ -1280,7 +1465,10 @@ mod tests {
         let on_disk = Conversation {
             id: "c1".to_string(),
             title: "New chat".to_string(),
-            messages: vec![message("user", "question"), message("assistant", "first answer")],
+            messages: vec![
+                message("user", "question"),
+                message("assistant", "first answer"),
+            ],
             updated: 7,
         };
         // What the model is shown: everything before the old answer.

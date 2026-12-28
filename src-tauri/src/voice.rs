@@ -9,17 +9,16 @@ use std::sync::Arc;
 use once_cell::sync::OnceCell;
 use ptts::{
     checkpoint::read_config,
-    preprocess::{Lang, Normalize},
-    synth::{Synth, SynthBuilder, SpeechOptions},
-    Error as PttsError,
+    preprocess::Lang,
+    synth::{SpeechOptions, Synth, SynthBuilder},
 };
 use serde::{Deserialize, Serialize};
-use tauri::{State};
 use tauri::ipc::Channel;
+use tauri::State;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::download::{DownloadProgress, FileCheck, save_response_to};
+use crate::download::{save_response_to, DownloadProgress, FileCheck};
 
 /// Global cache for the loaded Phonon Synth instance.
 static SYNTH_CACHE: OnceCell<Arc<Mutex<Option<Synth>>>> = OnceCell::new();
@@ -32,15 +31,6 @@ pub enum VoiceId {
     BuiltIn,
     /// The JerryV2 custom voice (assets/voice/JerryV2.safetensors).
     JerryV2,
-}
-
-impl VoiceId {
-    fn as_str(&self) -> &'static str {
-        match self {
-            VoiceId::BuiltIn => "builtin",
-            VoiceId::JerryV2 => "jerryv2",
-        }
-    }
 }
 
 /// Where voice assets live on disk.
@@ -75,13 +65,16 @@ fn tokenizer_path(data_dir: &Path) -> PathBuf {
 /// 2026: the local name is what `model_file_path()` has always handed to
 /// the synthesiser, so leaving it alone means anyone who already has the
 /// file keeps it instead of downloading 64 MB again.
-const MODEL_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf?download=true";
+const MODEL_URL: &str =
+    "https://huggingface.co/gradium/phonon-31m-en/resolve/main/model.q8.gguf?download=true";
 const MODEL_BYTES: u64 = 64_512_352; // q8 GGUF
 
-const CONFIG_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/config.json?download=true";
+const CONFIG_URL: &str =
+    "https://huggingface.co/gradium/phonon-31m-en/resolve/main/config.json?download=true";
 const CONFIG_BYTES: u64 = 4_634;
 
-const TOKENIZER_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/tokenizer.json?download=true";
+const TOKENIZER_URL: &str =
+    "https://huggingface.co/gradium/phonon-31m-en/resolve/main/tokenizer.json?download=true";
 const TOKENIZER_BYTES: u64 = 277_967;
 
 const BUILTIN_VOICE_URL: &str = "https://huggingface.co/gradium/phonon-31m-en/resolve/main/default-voice.safetensors?download=true";
@@ -100,16 +93,12 @@ pub enum VoiceAssetsStatus {
 /// Errors that can occur during voice operations.
 #[derive(Debug, Error)]
 pub enum VoiceError {
-    #[error("model not downloaded: {0}")]
-    NotDownloaded(String),
     #[error("download failed: {0}")]
     Download(String),
     #[error("initialization failed: {0}")]
     Init(String),
     #[error("synthesis failed: {0}")]
     Synthesis(String),
-    #[error("audio encoding failed: {0}")]
-    Encoding(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -117,11 +106,9 @@ pub enum VoiceError {
 impl VoiceError {
     fn user_message(&self) -> String {
         match self {
-            VoiceError::NotDownloaded(_) => "Voice model isn't downloaded yet. Enable voice in settings to download it.".to_string(),
             VoiceError::Download(msg) => format!("Couldn't download voice assets: {}", msg),
             VoiceError::Init(msg) => format!("Couldn't initialize voice engine: {}", msg),
             VoiceError::Synthesis(msg) => format!("Couldn't generate speech: {}", msg),
-            VoiceError::Encoding(msg) => format!("Couldn't encode audio: {}", msg),
             VoiceError::Io(err) => format!("File error: {}", err),
         }
     }
@@ -223,7 +210,11 @@ async fn download_voice_assets_internal(
         (MODEL_URL, model_file_path(data_dir), MODEL_BYTES),
         (CONFIG_URL, model_config_path(data_dir), CONFIG_BYTES),
         (TOKENIZER_URL, tokenizer_path(data_dir), TOKENIZER_BYTES),
-        (BUILTIN_VOICE_URL, builtin_voice_path(data_dir), BUILTIN_VOICE_BYTES),
+        (
+            BUILTIN_VOICE_URL,
+            builtin_voice_path(data_dir),
+            BUILTIN_VOICE_BYTES,
+        ),
     ];
 
     let total_bytes: u64 = files.iter().map(|(_, _, b)| *b).sum();
@@ -237,13 +228,19 @@ async fn download_voice_assets_internal(
         if dest.exists() {
             finished += std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             if let Some(tx) = &progress_tx {
-                let _ = tx.send(DownloadProgress { received: finished, total: total_bytes });
+                let _ = tx.send(DownloadProgress {
+                    received: finished,
+                    total: total_bytes,
+                });
             }
             continue;
         }
 
         if let Some(tx) = &progress_tx {
-            let _ = tx.send(DownloadProgress { received: finished, total: total_bytes });
+            let _ = tx.send(DownloadProgress {
+                received: finished,
+                total: total_bytes,
+            });
         }
 
         let progress_wrapper = |received: u64, _total: u64| {
@@ -271,7 +268,10 @@ async fn download_voice_assets_internal(
     // today, but a file that grows upstream would otherwise leave the
     // progress stuck just short of done forever.
     if let Some(tx) = &progress_tx {
-        let _ = tx.send(DownloadProgress { received: total_bytes, total: total_bytes });
+        let _ = tx.send(DownloadProgress {
+            received: total_bytes,
+            total: total_bytes,
+        });
     }
 
     // JerryV2 voice is bundled with the app - copy from assets if not present
@@ -337,8 +337,8 @@ async fn load_synth_into_cache(data_dir: &Path) -> Result<(), VoiceError> {
     let jerryv2_path = jerryv2_voice_path(data_dir);
 
     // Load config
-    let config = read_config(&config_path)
-        .map_err(|e| VoiceError::Init(format!("read config: {}", e)))?;
+    let config =
+        read_config(&config_path).map_err(|e| VoiceError::Init(format!("read config: {}", e)))?;
 
     // Build Synth
     let mut builder = SynthBuilder::new(config, &model_path, Lang::En)
@@ -349,7 +349,8 @@ async fn load_synth_into_cache(data_dir: &Path) -> Result<(), VoiceError> {
         builder = builder.add_voice("jerryv2", &jerryv2_path);
     }
 
-    let synth = builder.build()
+    let synth = builder
+        .build()
         .map_err(|e| VoiceError::Init(format!("build synth: {}", e)))?;
 
     let cache = get_synth_cache();
@@ -388,13 +389,16 @@ pub async fn synthesize(
 
     let cache = get_synth_cache();
     let guard = cache.lock().await;
-    let synth = guard.as_ref().ok_or_else(|| VoiceError::Init("synth not loaded".into()))?;
+    let synth = guard
+        .as_ref()
+        .ok_or_else(|| VoiceError::Init("synth not loaded".into()))?;
 
     let voice_name = voice_name_for(data_dir, voice_id);
 
     // Synthesize using ptts
     let opts = SpeechOptions::default().voice(voice_name);
-    let pcm = synth.say_with(text, &opts)
+    let pcm = synth
+        .say_with(text, &opts)
         .map_err(|e| VoiceError::Synthesis(e.to_string()))?;
 
     let sample_rate = synth.sample_rate();
@@ -414,7 +418,11 @@ pub fn voice_assets_status(data_dir: &Path) -> VoiceAssetsStatus {
     let tokenizer_path = tokenizer_path(data_dir);
     let builtin_voice_path = builtin_voice_path(data_dir);
 
-    if model_path.exists() && config_path.exists() && tokenizer_path.exists() && builtin_voice_path.exists() {
+    if model_path.exists()
+        && config_path.exists()
+        && tokenizer_path.exists()
+        && builtin_voice_path.exists()
+    {
         VoiceAssetsStatus::Ready
     } else {
         VoiceAssetsStatus::Missing
@@ -423,7 +431,9 @@ pub fn voice_assets_status(data_dir: &Path) -> VoiceAssetsStatus {
 
 /// Tauri command: get voice assets status.
 #[tauri::command]
-pub async fn get_voice_assets_status(state: State<'_, crate::AppState>) -> Result<VoiceAssetsStatus, String> {
+pub async fn get_voice_assets_status(
+    state: State<'_, crate::AppState>,
+) -> Result<VoiceAssetsStatus, String> {
     let _key = state.unlocked_key()?;
     let _config = state.store.read_config()?;
     let status = voice_assets_status(&state.store.data_dir);
@@ -438,7 +448,7 @@ pub async fn synthesize_voice(
     state: State<'_, crate::AppState>,
 ) -> Result<AudioBuffer, String> {
     state.unlocked_key()?;
-    
+
     let voice_id = match voice.as_str() {
         "builtin" => VoiceId::BuiltIn,
         "jerryv2" => VoiceId::JerryV2,
@@ -457,7 +467,7 @@ pub async fn download_voice_assets(
     state: State<'_, crate::AppState>,
 ) -> Result<VoiceAssetsStatus, String> {
     state.unlocked_key()?;
-    
+
     let cancel = std::sync::atomic::AtomicBool::new(false);
     ensure_voice_assets(&state.store.data_dir, &cancel, Some(channel))
         .await
@@ -469,21 +479,23 @@ pub async fn download_voice_assets(
 /// Tauri command: cancel voice assets download.
 #[tauri::command]
 pub fn cancel_voice_download(state: State<'_, crate::AppState>) {
-    state.download_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .download_cancel
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /* ============================================================
-   Native playback — Jerry owns the speakers (rodio → PipeWire).
+Native playback — Jerry owns the speakers (rodio → PipeWire).
 
-   WebKit's AudioContext carried nothing but digital silence on
-   real hardware (a live 24 kHz stream whose monitor capture read
-   peak 0.0000), so playback moved into Rust: a dedicated thread
-   owns the audio device, the Synth streams PCM chunks straight
-   into rodio's queue, and the frontend hears about progress
-   through a Channel. The old synthesize-then-play path stays as
-   the automatic fallback for machines where the audio device
-   cannot be opened.
-   ============================================================ */
+WebKit's AudioContext carried nothing but digital silence on
+real hardware (a live 24 kHz stream whose monitor capture read
+peak 0.0000), so playback moved into Rust: a dedicated thread
+owns the audio device, the Synth streams PCM chunks straight
+into rodio's queue, and the frontend hears about progress
+through a Channel. The old synthesize-then-play path stays as
+the automatic fallback for machines where the audio device
+cannot be opened.
+============================================================ */
 
 /// One instruction for the playback thread.
 enum VoiceCmd {
@@ -513,7 +525,10 @@ pub enum VoiceEvent {
     Rms { value: f32 },
     /// The line finished, was stopped, or failed. The last message
     /// for a Speak; `stopped` distinguishes the user cutting it off.
-    Finished { stopped: bool, error: Option<String> },
+    Finished {
+        stopped: bool,
+        error: Option<String>,
+    },
 }
 
 /// Sender to the playback thread, starting it on first use.
@@ -536,9 +551,7 @@ fn voice_worker_tx() -> Result<&'static std::sync::mpsc::Sender<VoiceCmd>, Strin
 }
 
 /// Open the audio device and run the playback loop forever.
-fn spawn_voice_worker(
-    rx: std::sync::mpsc::Receiver<VoiceCmd>,
-) -> Result<(), String> {
+fn spawn_voice_worker(rx: std::sync::mpsc::Receiver<VoiceCmd>) -> Result<(), String> {
     let device = rodio::DeviceSinkBuilder::open_default_sink()
         .map_err(|e| format!("couldn't open the audio device: {e}"))?;
 
@@ -562,7 +575,12 @@ fn spawn_voice_worker(
                             player.stop();
                         }
                     }
-                    VoiceCmd::Speak { text, voice, volume, events } => {
+                    VoiceCmd::Speak {
+                        text,
+                        voice,
+                        volume,
+                        events,
+                    } => {
                         // Cut whatever is playing before the new line.
                         if let Some(player) = &current {
                             player.stop();
@@ -646,7 +664,12 @@ fn speak_into_sink(
         loop {
             match rx.try_recv() {
                 Ok(VoiceCmd::Stop) => stopped = true,
-                Ok(VoiceCmd::Speak { text, voice, volume, events }) => {
+                Ok(VoiceCmd::Speak {
+                    text,
+                    voice,
+                    volume,
+                    events,
+                }) => {
                     deferred = Some((text, voice, volume, events));
                     stopped = true;
                 }
@@ -692,7 +715,10 @@ fn speak_into_sink(
     }
 
     if stopped {
-        let _ = events.send(VoiceEvent::Finished { stopped: true, error: None });
+        let _ = events.send(VoiceEvent::Finished {
+            stopped: true,
+            error: None,
+        });
         return deferred;
     }
 
@@ -708,16 +734,27 @@ fn speak_into_sink(
         match rx.try_recv() {
             Ok(VoiceCmd::Stop) => {
                 player.stop();
-                let _ = events.send(VoiceEvent::Finished { stopped: true, error: None });
+                let _ = events.send(VoiceEvent::Finished {
+                    stopped: true,
+                    error: None,
+                });
                 return deferred;
             }
-            Ok(VoiceCmd::Speak { text: next_text, voice: next_voice, volume: next_volume, events: next_events }) => {
+            Ok(VoiceCmd::Speak {
+                text: next_text,
+                voice: next_voice,
+                volume: next_volume,
+                events: next_events,
+            }) => {
                 deferred = Some((next_text, next_voice, next_volume, next_events));
                 // The new line takes over; report this line as cut off so
                 // its listener resets its UI. `events` is the current
                 // line's channel; the matched one now lives in `deferred`.
                 player.stop();
-                let _ = events.send(VoiceEvent::Finished { stopped: true, error: None });
+                let _ = events.send(VoiceEvent::Finished {
+                    stopped: true,
+                    error: None,
+                });
                 return deferred;
             }
             // Nothing waiting (or the command layer is gone): the queued
@@ -727,7 +764,8 @@ fn speak_into_sink(
                 if let Some(start) = playback_start {
                     let pos = (start.elapsed().as_secs_f64() * sample_rate as f64) as usize;
                     if pos < played.len() {
-                        let window = &played[pos..(pos + sample_rate as usize / 20).min(played.len())];
+                        let window =
+                            &played[pos..(pos + sample_rate as usize / 20).min(played.len())];
                         let _ = events.send(VoiceEvent::Rms {
                             value: chunk_rms(window) * volume.clamp(0.0, 1.0),
                         });
@@ -737,7 +775,10 @@ fn speak_into_sink(
             }
         }
     }
-    let _ = events.send(VoiceEvent::Finished { stopped: false, error: None });
+    let _ = events.send(VoiceEvent::Finished {
+        stopped: false,
+        error: None,
+    });
     deferred
 }
 
@@ -849,16 +890,16 @@ mod tests {
     fn voice_id_serialization() {
         let builtin = VoiceId::BuiltIn;
         let jerryv2 = VoiceId::JerryV2;
-        
+
         let builtin_json = serde_json::to_string(&builtin).unwrap();
         let jerryv2_json = serde_json::to_string(&jerryv2).unwrap();
-        
+
         assert_eq!(builtin_json, "\"builtin\"");
         assert_eq!(jerryv2_json, "\"jerryv2\"");
-        
+
         let parsed_builtin: VoiceId = serde_json::from_str(&builtin_json).unwrap();
         let parsed_jerryv2: VoiceId = serde_json::from_str(&jerryv2_json).unwrap();
-        
+
         assert_eq!(parsed_builtin, VoiceId::BuiltIn);
         assert_eq!(parsed_jerryv2, VoiceId::JerryV2);
     }
@@ -870,10 +911,10 @@ mod tests {
             sample_rate: 24000,
             channels: 1,
         };
-        
+
         let json = serde_json::to_string(&buffer).unwrap();
         let parsed: AudioBuffer = serde_json::from_str(&json).unwrap();
-        
+
         assert_eq!(parsed.samples, buffer.samples);
         assert_eq!(parsed.sample_rate, buffer.sample_rate);
         assert_eq!(parsed.channels, buffer.channels);
@@ -884,14 +925,18 @@ mod tests {
     #[test]
     fn chunk_rms_measures_loudness() {
         // A constant ±0.5 square wave has RMS exactly 0.5.
-        let loud: Vec<f32> = (0..480).map(|i| if i % 2 == 0 { 0.5 } else { -0.5 }).collect();
+        let loud: Vec<f32> = (0..480)
+            .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+            .collect();
         assert!((chunk_rms(&loud) - 0.5).abs() < 1e-6);
 
         assert_eq!(chunk_rms(&[]), 0.0);
         assert_eq!(chunk_rms(&[0.0; 480]), 0.0);
 
         // A quieter wave must read quieter — the animation dims with it.
-        let quiet: Vec<f32> = (0..480).map(|i| if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+        let quiet: Vec<f32> = (0..480)
+            .map(|i| if i % 2 == 0 { 0.1 } else { -0.1 })
+            .collect();
         assert!(chunk_rms(&quiet) < chunk_rms(&loud));
     }
 
@@ -905,7 +950,11 @@ mod tests {
         let rms = serde_json::to_string(&VoiceEvent::Rms { value: 0.42 }).unwrap();
         assert_eq!(rms, r#"{"event":"rms","value":0.42}"#);
 
-        let done = serde_json::to_string(&VoiceEvent::Finished { stopped: false, error: None }).unwrap();
+        let done = serde_json::to_string(&VoiceEvent::Finished {
+            stopped: false,
+            error: None,
+        })
+        .unwrap();
         assert_eq!(done, r#"{"event":"finished","stopped":false,"error":null}"#);
 
         let failed = serde_json::to_string(&VoiceEvent::Finished {
@@ -921,13 +970,15 @@ mod tests {
         let missing = VoiceAssetsStatus::Missing;
         let ready = VoiceAssetsStatus::Ready;
         let downloading = VoiceAssetsStatus::Downloading { progress: 0.5 };
-        let error = VoiceAssetsStatus::Error { message: "test".into() };
-        
+        let error = VoiceAssetsStatus::Error {
+            message: "test".into(),
+        };
+
         let missing_json = serde_json::to_string(&missing).unwrap();
         let ready_json = serde_json::to_string(&ready).unwrap();
         let downloading_json = serde_json::to_string(&downloading).unwrap();
         let error_json = serde_json::to_string(&error).unwrap();
-        
+
         assert!(missing_json.contains("missing"));
         assert!(ready_json.contains("ready"));
         assert!(downloading_json.contains("downloading"));
@@ -938,8 +989,7 @@ mod tests {
     /// app actually runs with (`src-tauri/`), not just the repository root.
     #[test]
     fn bundled_voice_is_findable_from_the_build() {
-        let path = bundled_jerryv2()
-            .expect("assets/voice/JerryV2.safetensors ships with the repo");
+        let path = bundled_jerryv2().expect("assets/voice/JerryV2.safetensors ships with the repo");
         assert!(path.exists(), "{path:?} does not exist");
         assert!(path.ends_with("assets/voice/JerryV2.safetensors"));
     }
@@ -1011,7 +1061,10 @@ mod tests {
         // It must not be digital silence.
         let peak = buffer.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.01, "audio is silent (peak {peak})");
-        println!("live_voice: {seconds:.2}s at {} Hz, peak {peak:.3}", buffer.sample_rate);
+        println!(
+            "live_voice: {seconds:.2}s at {} Hz, peak {peak:.3}",
+            buffer.sample_rate
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1069,8 +1122,7 @@ mod tests {
             );
             if finished {
                 assert!(
-                    !got
-                        .iter()
+                    !got.iter()
                         .any(|e| e.contains("\"finished\"") && !e.contains("\"error\":null")),
                     "playback should not error: {got:?}"
                 );

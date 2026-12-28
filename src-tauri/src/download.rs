@@ -245,10 +245,16 @@ mod tests {
         let mut last = (0u64, 0u64);
 
         let response = reqwest::get(&url).await.expect("response");
-        let received = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |received, total| {
-            ticks += 1;
-            last = (received, total);
-        })
+        let received = save_response_to(
+            response,
+            &dest,
+            &cancel,
+            FileCheck::Gguf,
+            |received, total| {
+                ticks += 1;
+                last = (received, total);
+            },
+        )
         .await
         .expect("download");
 
@@ -306,10 +312,16 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         let response = reqwest::get(&url).await.expect("response");
-        let error = save_response_to(response, &dest, &cancel, FileCheck::Gguf, |_received, _total| {
-            // The first progress tick means the magic bytes landed — cancel now.
-            cancel.store(true, Ordering::Relaxed);
-        })
+        let error = save_response_to(
+            response,
+            &dest,
+            &cancel,
+            FileCheck::Gguf,
+            |_received, _total| {
+                // The first progress tick means the magic bytes landed — cancel now.
+                cancel.store(true, Ordering::Relaxed);
+            },
+        )
         .await
         .expect_err("must cancel");
         assert!(matches!(error, DownloadError::Canceled));
@@ -330,7 +342,10 @@ mod tests {
             .await
             .expect_err("must not save a short file");
         assert!(matches!(error, DownloadError::Network));
-        assert!(!dest.exists(), "a partial model must never become the model");
+        assert!(
+            !dest.exists(),
+            "a partial model must never become the model"
+        );
         assert!(!part_path(&dest).exists());
 
         let _ = std::fs::remove_dir_all(dest.parent().expect("parent"));

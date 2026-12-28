@@ -166,7 +166,9 @@ pub fn chat_request(model_key: &str, messages: &[Message]) -> Value {
         "stream": true,
         "messages": history,
     });
-    if let (Some(object), Some(sampling)) = (body.as_object_mut(), sampling_for(model_key).as_object()) {
+    if let (Some(object), Some(sampling)) =
+        (body.as_object_mut(), sampling_for(model_key).as_object())
+    {
         for (key, value) in sampling {
             object.insert(key.clone(), value.clone());
         }
@@ -205,8 +207,7 @@ impl SseParser {
 
     /// Feed raw bytes; returns the text deltas that completed in this chunk.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buffer
-            .push_str(&String::from_utf8_lossy(bytes));
+        self.buffer.push_str(&String::from_utf8_lossy(bytes));
 
         let mut deltas = Vec::new();
         while let Some(newline) = self.buffer.find('\n') {
@@ -276,7 +277,9 @@ fn extract_token_counts(data: &str) -> Option<TokenCounts> {
 /// broken, that second attempt fails again and `explain_failure` gives the
 /// honest "damaged file" answer instead.
 pub fn needs_engine_refresh(log_tail: &str) -> bool {
-    log_tail.to_lowercase().contains("unknown model architecture")
+    log_tail
+        .to_lowercase()
+        .contains("unknown model architecture")
 }
 
 /// Turn the engine's log tail into the right plain-language explanation.
@@ -475,9 +478,7 @@ pub async fn stream_chat(
         .map_err(|err| format!("Jerry couldn't reach the model engine. ({err})"))?;
 
     if !response.status().is_success() {
-        return Err(
-            "The model engine couldn't handle that request. Please try again.".to_string(),
-        );
+        return Err("The model engine couldn't handle that request. Please try again.".to_string());
     }
 
     let mut parser = SseParser::new();
@@ -661,7 +662,9 @@ pub fn free_ram() -> u64 {
 #[cfg(target_os = "linux")]
 fn read_mem_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|line| line.starts_with("MemAvailable:"))?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     (kb > 0).then_some(kb * 1024)
 }
@@ -679,7 +682,8 @@ pub fn first_run_target_ctx(free_ram: u64, model_bytes: u64, arch: &GgufArch) ->
     let budget = usable_budget(free_ram, model_bytes);
     let bpt = bytes_per_token(arch, "f16").max(1);
     // u128: budget × percent can overflow u64 on very large machines.
-    let mut tokens = (u128::from(budget) * FIRST_RUN_PERCENT as u128 / 100 / u128::from(bpt)) as u64;
+    let mut tokens =
+        (u128::from(budget) * FIRST_RUN_PERCENT as u128 / 100 / u128::from(bpt)) as u64;
     if tokens < u64::from(PREFERRED_MIN_CTX)
         && budget >= u64::from(PREFERRED_MIN_CTX).saturating_mul(bpt)
     {
@@ -807,7 +811,11 @@ pub async fn fetch_stats(port: u16) -> Option<EngineStats> {
 
     // Rates are a bonus: a missing or slow /metrics must never break the
     // sidebar, so this leg is best-effort.
-    if let Ok(response) = client.get(format!("http://127.0.0.1:{port}/metrics")).send().await {
+    if let Ok(response) = client
+        .get(format!("http://127.0.0.1:{port}/metrics"))
+        .send()
+        .await
+    {
         if response.status().is_success() {
             if let Ok(body) = response.text().await {
                 apply_metrics(&mut stats, &body);
@@ -866,10 +874,8 @@ fn apply_metrics(stats: &mut EngineStats, body: &str) {
         match name {
             "llamacpp:predicted_tokens_seconds" => stats.gen_tps = Some(value),
             "llamacpp:prompt_tokens_seconds" => stats.prompt_tps = Some(value),
-            "llamacpp:requests_processing" => {
-                if value > 0.0 {
-                    stats.processing = true;
-                }
+            "llamacpp:requests_processing" if value > 0.0 => {
+                stats.processing = true;
             }
             _ => {}
         }
@@ -915,9 +921,15 @@ mod tests {
         let args = build_server_args("/models/m.gguf", 9001, &cfg);
         assert_eq!(args[6], "--ctx-size");
         assert_eq!(args[7], "8192");
-        let k = args.iter().position(|arg| arg == "--cache-type-k").expect("k flag");
+        let k = args
+            .iter()
+            .position(|arg| arg == "--cache-type-k")
+            .expect("k flag");
         assert_eq!(args[k + 1], "q8_0");
-        let v = args.iter().position(|arg| arg == "--cache-type-v").expect("v flag");
+        let v = args
+            .iter()
+            .position(|arg| arg == "--cache-type-v")
+            .expect("v flag");
         assert_eq!(args[v + 1], "q8_0");
     }
 
@@ -978,7 +990,10 @@ mod tests {
         assert_eq!(bytes_per_token(&arch, "q4_0"), 3_456);
         assert_eq!(bytes_per_token(&arch, "f32"), 24_576);
         // Unknown qualities price as f16 — the safest ladder step.
-        assert_eq!(bytes_per_token(&arch, "banana"), bytes_per_token(&arch, "f16"));
+        assert_eq!(
+            bytes_per_token(&arch, "banana"),
+            bytes_per_token(&arch, "f16")
+        );
     }
 
     #[test]
@@ -1014,14 +1029,8 @@ mod tests {
         // 700 MB of budget: f16 (1.007 GB at target) doesn't fit, q8_0
         // (534 MB) does — and the ceiling still clears the target.
         let budget = 700_000_000;
-        let plan = plan_context(
-            81_920,
-            free_for(budget),
-            LFM3_FILE,
-            &lfm3_arch(),
-            None,
-        )
-        .expect("plans");
+        let plan =
+            plan_context(81_920, free_for(budget), LFM3_FILE, &lfm3_arch(), None).expect("plans");
         assert_eq!(plan.kv_quant, "q8_0");
         assert_eq!(plan.ctx_size, 81_920);
         assert!(!plan.backed_off);
@@ -1031,14 +1040,8 @@ mod tests {
     fn tight_ram_backs_off_to_the_twenty_k_preference() {
         // Budget buys exactly the ~20k preference at the coarsest quality.
         let budget = u64::from(PREFERRED_MIN_CTX) * bytes_per_token(&lfm3_arch(), "q4_0");
-        let plan = plan_context(
-            81_920,
-            free_for(budget),
-            LFM3_FILE,
-            &lfm3_arch(),
-            None,
-        )
-        .expect("plans");
+        let plan =
+            plan_context(81_920, free_for(budget), LFM3_FILE, &lfm3_arch(), None).expect("plans");
         assert_eq!(plan.kv_quant, "q4_0");
         assert_eq!(plan.ctx_size, PREFERRED_MIN_CTX);
         assert!(plan.backed_off, "the sidebar must be able to say so");
@@ -1064,25 +1067,13 @@ mod tests {
 
     #[test]
     fn a_cache_override_beats_the_ladder() {
-        let plan = plan_context(
-            81_920,
-            32 * GIB,
-            LFM3_FILE,
-            &lfm3_arch(),
-            Some("q8_0"),
-        )
-        .expect("plans");
+        let plan =
+            plan_context(81_920, 32 * GIB, LFM3_FILE, &lfm3_arch(), Some("q8_0")).expect("plans");
         assert_eq!(plan.kv_quant, "q8_0");
         // An unusable stored value falls back to Auto rather than reaching
         // the engine's command line.
-        let plan = plan_context(
-            81_920,
-            32 * GIB,
-            LFM3_FILE,
-            &lfm3_arch(),
-            Some("banana"),
-        )
-        .expect("plans");
+        let plan =
+            plan_context(81_920, 32 * GIB, LFM3_FILE, &lfm3_arch(), Some("banana")).expect("plans");
         assert_eq!(plan.kv_quant, "f16");
     }
 
@@ -1290,7 +1281,9 @@ llamacpp:prompt_tokens_total 16
     fn unknown_architecture_log_asks_for_an_engine_refresh() {
         assert!(needs_engine_refresh("unknown model architecture: 'lfm3'"));
         assert!(needs_engine_refresh("Unknown Model Architecture: 'LFM3'"));
-        assert!(!needs_engine_refresh("llama_model_loader: failed to allocate memory"));
+        assert!(!needs_engine_refresh(
+            "llama_model_loader: failed to allocate memory"
+        ));
         assert!(!needs_engine_refresh(""));
     }
 
@@ -1372,9 +1365,7 @@ llamacpp:prompt_tokens_total 16
                     return;
                 }
                 request.extend_from_slice(&buf[..read]);
-                let Some(header_end) = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
                 else {
                     continue;
                 };
@@ -1489,8 +1480,14 @@ llamacpp:prompt_tokens_total 16
         assert!(generic.contains("stopped before it was ready"));
         // No developer jargon anywhere.
         for message in [out_of_memory, corrupt, missing, generic] {
-            assert!(!message.contains("llama"), "raw engine names leak: {message}");
-            assert!(!message.contains("GGUF"), "raw format names leak: {message}");
+            assert!(
+                !message.contains("llama"),
+                "raw engine names leak: {message}"
+            );
+            assert!(
+                !message.contains("GGUF"),
+                "raw format names leak: {message}"
+            );
         }
     }
 
@@ -1505,8 +1502,16 @@ llamacpp:prompt_tokens_total 16
     async fn stop_terminates_a_spawned_process() {
         // A process that never exits on its own: sleep.
         let binary = LlamaBinary {
-            path: PathBuf::from(if cfg!(windows) { "C:\\Windows\\System32\\timeout.exe" } else { "/bin/sleep" }),
-            bin_dir: PathBuf::from(if cfg!(windows) { "C:\\Windows\\System32" } else { "/bin" }),
+            path: PathBuf::from(if cfg!(windows) {
+                "C:\\Windows\\System32\\timeout.exe"
+            } else {
+                "/bin/sleep"
+            }),
+            bin_dir: PathBuf::from(if cfg!(windows) {
+                "C:\\Windows\\System32"
+            } else {
+                "/bin"
+            }),
         };
         let mut command = tokio::process::Command::new(&binary.path);
         if cfg!(unix) {

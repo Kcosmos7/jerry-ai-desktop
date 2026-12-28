@@ -13,12 +13,15 @@ use urlencoding::encode;
 static HTTP_CLIENT: Lazy<Client> = Lazy::new(|| {
     ClientBuilder::new()
         .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (compatible; JerryAI/1.0; +https://github.com/Kcosmos7/jerry-ai-desktop)")
+        .user_agent(
+            "Mozilla/5.0 (compatible; JerryAI/1.0; +https://github.com/Kcosmos7/jerry-ai-desktop)",
+        )
         .build()
         .expect("failed to build reqwest client")
 });
 
-static RATE_LIMITER: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+static RATE_LIMITER: Lazy<Mutex<Instant>> =
+    Lazy::new(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
 
 #[derive(Debug, Error)]
 pub enum SearchError {
@@ -28,8 +31,6 @@ pub enum SearchError {
     Parse(String),
     #[error("rate limited: try again in {0}s")]
     RateLimited(u64),
-    #[error("no results found")]
-    NoResults,
     #[error("all search engines failed: {0}")]
     AllFailed(String),
 }
@@ -135,7 +136,12 @@ fn enforce_rate_limit() -> Result<(), SearchError> {
 }
 
 fn extract_text(element: &scraper::ElementRef) -> String {
-    element.text().collect::<Vec<_>>().join(" ").trim().to_string()
+    element
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string()
 }
 
 fn clean_snippet(s: &str) -> String {
@@ -266,7 +272,7 @@ mod tests {
         assert!(res.is_ok());
         let results = res.unwrap();
         assert!(!results.is_empty());
-        assert!(results[0].title.len() > 0);
+        assert!(!results[0].title.is_empty());
         assert!(results[0].url.starts_with("http"));
     }
 

@@ -172,7 +172,10 @@ mod tests {
         // Quiet path: no channel to time, no engine `timings` to read.
         let record = timer.finished_ok(None, None, 24);
         assert!(record.ok);
-        assert_eq!(record.ttft_ms, None, "quiet requests have no first token to time");
+        assert_eq!(
+            record.ttft_ms, None,
+            "quiet requests have no first token to time"
+        );
         assert_eq!(record.prompt_tokens, None);
         assert_eq!(record.generated_tokens, None);
         assert_eq!(record.reply_chars, 24, "the reply itself is still real");
@@ -182,7 +185,8 @@ mod tests {
     #[test]
     fn a_failed_request_keeps_the_plain_language_error() {
         let timer = RequestTimer::start();
-        let record = timer.finished_err("The model engine stopped before it was ready. Please try again.");
+        let record =
+            timer.finished_err("The model engine stopped before it was ready. Please try again.");
 
         assert!(!record.ok);
         assert_eq!(

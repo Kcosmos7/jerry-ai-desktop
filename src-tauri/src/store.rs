@@ -10,13 +10,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::crypto::{
-    self, CryptoError, MasterKey, decrypt_conversation,
-    encrypt_conversation, setup_passcode, verify_passcode,
+    decrypt_conversation, encrypt_conversation, setup_passcode, verify_passcode, CryptoError,
+    MasterKey,
 };
 
 const CONFIG_FILE: &str = "config.json";
@@ -103,7 +102,6 @@ pub struct Config {
     // settings screens existed keep parsing — that default IS the
     // migration: old installs come up with these defaults and the next
     // save writes them out.
-
     /// Web search button offered in the composer.
     #[serde(default = "default_web_search_enabled")]
     pub web_search_enabled: bool,
@@ -269,7 +267,10 @@ impl UserSettings {
     /// through untouched.
     pub fn sanitized(mut self) -> UserSettings {
         self.search_max_results = self.search_max_results.clamp(1, 8);
-        if !matches!(self.ambient_intensity.as_str(), "subtle" | "normal" | "expressive") {
+        if !matches!(
+            self.ambient_intensity.as_str(),
+            "subtle" | "normal" | "expressive"
+        ) {
             self.ambient_intensity = "normal".to_string();
         }
         if !matches!(self.voice_default.as_str(), "builtin" | "jerryv2") {
@@ -372,12 +373,6 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn random_hex(byte_count: usize) -> String {
-    let mut bytes = vec![0u8; byte_count];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
-}
-
 #[cfg(unix)]
 fn restrict(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
@@ -472,7 +467,9 @@ impl Store {
         let master = verify_passcode(&self.data_dir, passcode).map_err(|e| match e {
             CryptoError::WrongPasscode => "That passcode didn't work. Try again.".to_string(),
             CryptoError::SentinelNotFound => "Jerry isn't set up on this computer yet.".to_string(),
-            CryptoError::LegacyFormat => "Jerry's settings file is damaged and can't be read.".to_string(),
+            CryptoError::LegacyFormat => {
+                "Jerry's settings file is damaged and can't be read.".to_string()
+            }
             _ => format!("Couldn't verify passcode: {e}"),
         })?;
 
@@ -517,17 +514,12 @@ impl Store {
         self.conversations_dir().join(format!("{id}.jr"))
     }
 
-    pub fn load_conversation(
-        &self,
-        master: &[u8; 32],
-        id: &str,
-    ) -> Result<Conversation, String> {
+    pub fn load_conversation(&self, master: &[u8; 32], id: &str) -> Result<Conversation, String> {
         let path = self.conversation_path(id);
-        let ciphertext = fs::read(&path)
-            .map_err(|_| "That conversation couldn't be found.".to_string())?;
+        let ciphertext =
+            fs::read(&path).map_err(|_| "That conversation couldn't be found.".to_string())?;
 
-        let uuid = Uuid::parse_str(id)
-            .map_err(|_| "Invalid conversation UUID".to_string())?;
+        let uuid = Uuid::parse_str(id).map_err(|_| "Invalid conversation UUID".to_string())?;
         let master_key = MasterKey::new(*master);
 
         let plaintext = decrypt_conversation(&master_key, &uuid, &ciphertext)
@@ -581,7 +573,7 @@ impl Store {
                 });
             }
         }
-        summaries.sort_by(|a, b| b.updated.cmp(&a.updated));
+        summaries.sort_by_key(|a| std::cmp::Reverse(a.updated));
         summaries
     }
 
@@ -640,7 +632,9 @@ impl Store {
     fn valid_conversation_id(id: &str) -> bool {
         !id.is_empty()
             && id.len() <= 64
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     }
 
     pub fn delete_conversation(&self, id: &str) -> Result<(), String> {
@@ -703,9 +697,15 @@ impl Store {
     /// Best-effort cleanup of `.part` files a crash or kill left behind.
     pub fn sweep_partial_downloads(&self) {
         let Ok(dir) = self.models_dir() else { return };
-        let Ok(entries) = fs::read_dir(&dir) else { return };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(PARTIAL_SUFFIX)
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -842,7 +842,8 @@ pub fn read_gguf_arch(path: &Path) -> Result<GgufArch, String> {
     use std::collections::HashMap;
     use std::io::BufReader;
 
-    let file = fs::File::open(path).map_err(|_| "That model file couldn't be opened.".to_string())?;
+    let file =
+        fs::File::open(path).map_err(|_| "That model file couldn't be opened.".to_string())?;
     let mut reader = BufReader::new(file);
 
     let mut magic = [0u8; 4];
@@ -885,7 +886,10 @@ pub fn read_gguf_arch(path: &Path) -> Result<GgufArch, String> {
     for _ in 0..entry_count {
         let key = read_string(&mut reader)?;
         let value_type = read_u32(&mut reader)?;
-        if WANTED.iter().any(|suffix| key == *suffix || key.ends_with(suffix)) {
+        if WANTED
+            .iter()
+            .any(|suffix| key == *suffix || key.ends_with(suffix))
+        {
             let value = match value_type {
                 8 => Found::Str(read_string(&mut reader)?),
                 other => Found::Ints(read_ints(&mut reader, other)?),
@@ -922,7 +926,9 @@ pub fn read_gguf_arch(path: &Path) -> Result<GgufArch, String> {
             .iter()
             .map(|&v| u32::try_from(v).unwrap_or(u32::MAX))
             .collect(),
-        Some(Found::Ints(_)) => return Err("That model file's KV-head list looks wrong.".to_string()),
+        Some(Found::Ints(_)) => {
+            return Err("That model file's KV-head list looks wrong.".to_string())
+        }
         _ => {
             let heads = one_int(".attention.head_count")?;
             vec![heads.min(4096) as u32; n_layer as usize]
@@ -1004,10 +1010,10 @@ fn read_string(reader: &mut impl Read) -> Result<String, String> {
 /// Byte width of a fixed-size GGUF value type (see `gguf_metadata_value_type`).
 fn fixed_value_size(value_type: u32) -> Option<usize> {
     match value_type {
-        0 | 1 | 7 => Some(1),   // u8, i8, bool
-        2 | 3 => Some(2),       // u16, i16
-        4 | 5 | 6 => Some(4),   // u32, i32, f32
-        10 | 11 | 12 => Some(8), // u64, i64, f64
+        0 | 1 | 7 => Some(1), // u8, i8, bool
+        2 | 3 => Some(2),     // u16, i16
+        4..=6 => Some(4),     // u32, i32, f32
+        10..=12 => Some(8),   // u64, i64, f64
         _ => None,
     }
 }
@@ -1117,6 +1123,7 @@ fn read_int_value(reader: &mut impl Read, value_type: u32) -> Result<u64, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::RngCore;
 
     fn temp_store(tag: &str) -> Store {
         let dir = std::env::temp_dir().join(format!("jerry-test-{tag}-{}", now_ms()));
@@ -1162,7 +1169,8 @@ mod tests {
     fn advanced_settings_default_when_missing_and_values_are_validated() {
         // A config written before the Advanced panel existed still parses,
         // with both settings falling back to "not chosen".
-        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
+        let legacy =
+            r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
         let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
         assert!(parsed.kv_quant.is_none());
         assert!(parsed.target_ctx.is_none());
@@ -1324,7 +1332,10 @@ mod tests {
 
         let adopted = store.adopt_model_file(&src, "lfm3vl").expect("adopt");
         assert!(adopted.notice.is_none());
-        assert_eq!(adopted.path, store.data_dir.join("models").join("lfm3vl.gguf"));
+        assert_eq!(
+            adopted.path,
+            store.data_dir.join("models").join("lfm3vl.gguf")
+        );
         assert!(adopted.path.exists());
         assert!(!src.exists(), "the original must be gone from its old home");
 
@@ -1339,8 +1350,13 @@ mod tests {
         let src = src_dir.join("notes.txt");
         fs::write(&src, b"definitely not a model").expect("write");
 
-        let error = store.adopt_model_file(&src, "gemma").expect_err("must reject");
-        assert!(error.contains("model"), "plain-language error, got: {error}");
+        let error = store
+            .adopt_model_file(&src, "gemma")
+            .expect_err("must reject");
+        assert!(
+            error.contains("model"),
+            "plain-language error, got: {error}"
+        );
         assert!(src.exists(), "nothing may be touched before validation");
         assert!(!store.data_dir.join("models").join("gemma.gguf").exists());
 
@@ -1469,8 +1485,15 @@ mod tests {
 
         let raw = fs::read(store.conversation_path(&conversation.id)).expect("raw");
         // File should start with JKST magic and not contain plaintext.
-        assert_eq!(&raw[..4], b"JKST", "conversation must use Keystone v1 format");
-        assert!(!raw.windows(11).any(|w| w == b"hello world"), "conversation must be encrypted on disk");
+        assert_eq!(
+            &raw[..4],
+            b"JKST",
+            "conversation must use Keystone v1 format"
+        );
+        assert!(
+            !raw.windows(11).any(|w| w == b"hello world"),
+            "conversation must be encrypted on disk"
+        );
 
         let _ = fs::remove_dir_all(&store.data_dir);
     }
@@ -1490,7 +1513,11 @@ mod tests {
         let updated = store
             .replace_message(&master, &conversation.id, 1, "second answer")
             .expect("replace");
-        assert_eq!(updated.messages.len(), 2, "replace must not add or drop messages");
+        assert_eq!(
+            updated.messages.len(),
+            2,
+            "replace must not add or drop messages"
+        );
         assert_eq!(updated.messages[0].content, "question");
         assert_eq!(updated.messages[1].content, "second answer");
 
@@ -1500,8 +1527,12 @@ mod tests {
         assert_eq!(loaded.messages[1].content, "second answer");
 
         // Out-of-range targets fail without touching the file.
-        assert!(store.replace_message(&master, &conversation.id, 7, "nope").is_err());
-        assert!(store.replace_message(&master, &conversation.id, 2, "nope").is_err());
+        assert!(store
+            .replace_message(&master, &conversation.id, 7, "nope")
+            .is_err());
+        assert!(store
+            .replace_message(&master, &conversation.id, 2, "nope")
+            .is_err());
         let unchanged = store
             .load_conversation(&master, &conversation.id)
             .expect("reload");
@@ -1733,10 +1764,7 @@ mod tests {
         assert!(read_gguf_arch(&truncated).is_err());
 
         // A header without an architecture name can't be sized.
-        let no_arch = write_gguf(
-            "noarch",
-            &[("llama.block_count".into(), 4, scalar_int(4))],
-        );
+        let no_arch = write_gguf("noarch", &[("llama.block_count".into(), 4, scalar_int(4))]);
         assert!(read_gguf_arch(&no_arch).is_err());
         let _ = fs::remove_dir_all(no_arch.parent().expect("dir"));
 
@@ -1749,17 +1777,13 @@ mod tests {
         // the sizing keys — the walk must skip them without desyncing.
         let mut entries = vec![
             ("general.architecture".into(), 8, "llama".into()),
-            (
-                "tokenizer.ggml.tokens".into(),
-                9,
-                {
-                    let mut buf = 8u32.to_le_bytes().to_vec(); // elem type: string
-                    buf.extend_from_slice(&2u64.to_le_bytes());
-                    push_string(&mut buf, "hello");
-                    push_string(&mut buf, "world");
-                    buf
-                },
-            ),
+            ("tokenizer.ggml.tokens".into(), 9, {
+                let mut buf = 8u32.to_le_bytes().to_vec(); // elem type: string
+                buf.extend_from_slice(&2u64.to_le_bytes());
+                push_string(&mut buf, "hello");
+                push_string(&mut buf, "world");
+                buf
+            }),
             ("llama.block_count".into(), 4, scalar_int(2)),
             ("llama.attention.head_count".into(), 4, scalar_int(4)),
             ("llama.attention.head_count_kv".into(), 4, scalar_int(2)),
@@ -1772,18 +1796,14 @@ mod tests {
             6,
             1.0f32.to_le_bytes().to_vec(),
         ));
-        entries.push((
-            "llama.expert_used_ids".into(),
-            9,
-            {
-                let mut buf = 4u32.to_le_bytes().to_vec();
-                buf.extend_from_slice(&3u64.to_le_bytes());
-                for expert in [1u32, 2, 3] {
-                    buf.extend_from_slice(&expert.to_le_bytes());
-                }
-                buf
-            },
-        ));
+        entries.push(("llama.expert_used_ids".into(), 9, {
+            let mut buf = 4u32.to_le_bytes().to_vec();
+            buf.extend_from_slice(&3u64.to_le_bytes());
+            for expert in [1u32, 2, 3] {
+                buf.extend_from_slice(&expert.to_le_bytes());
+            }
+            buf
+        }));
         let path = write_gguf("skip", &entries);
         let arch = read_gguf_arch(&path).expect("reads past the junk");
         assert_eq!(arch.n_layer, 2);
@@ -1797,7 +1817,8 @@ mod tests {
     fn welcome_tour_defaults_when_missing_from_legacy_config() {
         // A config written before Stage 14 (no welcome fields) must parse,
         // and every welcome field must come back at its default.
-        let legacy = r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
+        let legacy =
+            r#"{"version":1,"salt":"abc","setup_complete":false,"models":{},"canary":"c"}"#;
         let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
         assert!(!parsed.welcome_tour_completed);
         assert_eq!(parsed.welcome_tour_version, 0);
