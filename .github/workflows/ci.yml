@@ -8,6 +8,14 @@ on:
     branches: ['main', 'release/**']
   pull_request:
     branches: ['main']
+  # release.yml reuses this workflow as its first job (ci-validation).
+  # Without this trigger that `uses:` reference is invalid and the whole
+  # release workflow fails to parse.
+  workflow_call:
+  # Manual runs: the only way to exercise the ignored live tests on
+  # demand (they also run on pushes to main), e.g. right before cutting
+  # a release tag.
+  workflow_dispatch:
 
 # Workflow-level permissions: minimal. Jobs declare their own.
 permissions:
@@ -93,10 +101,29 @@ jobs:
       - name: Cargo test (unit tests)
         run: cd src-tauri && cargo test --locked
 
-      # Live tests require secrets (GPG, etc.) — only run on tagged releases from this repo (not forks)
+      # Live tests download a ~470 MB model, run llama-server and
+      # synthesise voice — real end-to-end proof, but slow and exposed to
+      # transient download failures. They run on pushes to main (with one
+      # retry to absorb flakiness) and on demand via workflow_dispatch,
+      # never as part of a release: a tag is cut from a green main commit,
+      # and a dropped download must not block publishing.
       - name: Cargo test (ignored/live tests)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'Kcosmos7/jerry-ai-desktop'
-        run: cd src-tauri && cargo test --locked -- --ignored
+        if: >-
+          github.repository == 'Kcosmos7/jerry-ai-desktop' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           github.event_name == 'workflow_dispatch')
+        run: |
+          cd src-tauri
+          for attempt in 1 2; do
+            echo "::group::live tests (attempt ${attempt})"
+            if cargo test --locked -- --ignored; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::live tests failed on attempt ${attempt}"
+          done
+          exit 1
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}

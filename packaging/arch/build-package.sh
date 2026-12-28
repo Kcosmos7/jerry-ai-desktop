@@ -100,7 +100,10 @@ if [ -n "${GPG_PRIVATE_KEY:-}" ] && [ -n "${GPG_PASSPHRASE:-}" ]; then
   echo "$GPG_PRIVATE_KEY" | gpg --import --batch --yes
   gpg --batch --yes --pinentry-mode loopback \
     --passphrase "$GPG_PASSPHRASE" \
-    --detach-sign --armor "./$FINAL_PKG"
+    --detach-sign "./$FINAL_PKG"
+  # No --armor: an armored detached signature lands next to the package
+  # as `<name>.asc`, but pacman (and the `*.pkg.tar.zst.sig` globs in
+  # the release workflow) expect `<name>.sig`.
   echo "✅ Signed: ${FINAL_PKG}.sig"
 fi
 
