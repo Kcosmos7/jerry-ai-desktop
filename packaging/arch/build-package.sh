@@ -75,17 +75,22 @@ fi
 echo "🏗️  Building package in clean chroot..."
 cd "$WORKDIR"
 
-# Use archlinux/archlinux:base-devel with makepkg
+# The archive builds without a single system write: the base-devel image
+# already carries makepkg, and this package has no makedepends (the
+# package() function just copies a prebuilt tarball). Run makepkg as the
+# same UID/GIDs as the caller so files created inside the container come
+# out with our ownership and cleanup succeeds. No separate builder user,
+# no chown, no --syncdeps/--rmdeps -- the previous setup made makepkg try
+# to install the package's *runtime* dependencies as root via sudo, which
+# is impossible in a password-less container (and, via chown to a uid
+# that doesn't exist here, broke the outer cleanup trap with
+# "rm: cannot remove ...").
 docker run --rm \
+  --user "$(id -u):$(id -g)" \
   -v "$WORKDIR:/build" \
   -w /build \
   archlinux/archlinux:base-devel \
-  bash -c "
-    pacman -Sy --noconfirm base-devel git 2>/dev/null
-    useradd -m builder 2>/dev/null || true
-    chown -R builder:builder /build
-    sudo -u builder makepkg --syncdeps --rmdeps --cleanbuild --noconfirm
-  "
+  makepkg --cleanbuild --noconfirm
 
 # Find the built package
 BUILT_PKG=$(find "$WORKDIR" -name '*.pkg.tar.zst' -type f | head -1)
