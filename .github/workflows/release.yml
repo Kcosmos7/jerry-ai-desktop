@@ -40,26 +40,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `--bundles` takes only this platform's package types.
+          # `tar.gz`/`zip` are rejected by the CLI (exit 2) before the
+          # build starts; Linux's `pacman` target is the one that emits
+          # bundle/pacman/<app>_<ver>_x86_64.tar.gz, which arch-package
+          # below consumes.
           - platform: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
-            bundles: 'deb,appimage,tar.gz'
+            bundles: 'deb,appimage,pacman'
             artifact-name: linux-x86_64
           - platform: 'macos-latest'
             target: 'aarch64-apple-darwin'
-            bundles: 'dmg,tar.gz'
+            bundles: 'dmg'
             artifact-name: macos-aarch64
           - platform: 'macos-latest'
             target: 'x86_64-apple-darwin'
-            bundles: 'dmg,tar.gz'
+            bundles: 'dmg'
             artifact-name: macos-x86_64
           - platform: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
-            bundles: 'nsis,msi,zip'
+            bundles: 'nsis,msi'
             artifact-name: windows-x86_64
     runs-on: ${{ matrix.platform }}
     permissions:
+      # Build only — no release is created here, so read access suffices.
       contents: read
-      # GITHUB_TOKEN needed for tauri-action to create draft release
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -124,13 +129,28 @@ jobs:
       - name: Locate .tar.gz bundle
         id: find-tarball
         run: |
-          TARBALL=$(find linux-bundles -name '*.tar.gz' -type f | head -1)
-          if [ -z "$TARBALL" ]; then
-            echo "❌ No .tar.gz bundle found in linux-bundles"
+          # Find by *content*, not by name or path: an AppImage also
+          # ships a .tar.gz (and upload-artifact's root depends on the
+          # matched glob), so a bare `find -name '*.tar.gz' | head -1`
+          # could hand build-package.sh a payload with no data/usr/bin.
+          # The pacman bundle is the only one rooted at data/.
+          FOUND=""
+          while IFS= read -r candidate; do
+            # grep reads to completion (not -q) so tar never takes a
+            # SIGPIPE, which `set -o pipefail` would turn into a miss.
+            if tar -tzf "$candidate" | grep '^data/usr/bin/' > /dev/null; then
+              FOUND="$candidate"
+              break
+            fi
+          done < <(find linux-bundles -name '*.tar.gz' -type f)
+
+          if [ -z "$FOUND" ]; then
+            echo "❌ No tarball with a data/usr/bin payload found in linux-bundles"
             find linux-bundles -type f
             exit 1
           fi
-          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "Using $FOUND"
+          echo "tarball=$FOUND" >> "$GITHUB_OUTPUT"
 
       - name: Setup Arch build environment
         run: |
@@ -375,7 +395,7 @@ jobs:
 
             **macOS:** Download the `.dmg` from assets.
 
-            **Windows:** Download the `.msi` or `.zip` from assets.
+            **Windows:** Download the `.exe` (NSIS installer) or `.msi` from assets.
 
             ### Verification
             The Arch package and repository database are GPG-signed when the release key is configured. Verify with:
@@ -399,6 +419,22 @@ jobs:
           cp release-assets/jerry-ai.db* deploy/repo/
           cp release-assets/jerry-ai.files* deploy/repo/
           cp release-assets/*.pkg.tar.zst* deploy/repo/
+          # keep_files: false wipes whatever was on gh-pages (including
+          # the placeholder index), so ship one with the deploy or the
+          # site root would answer 404.
+          cat > deploy/index.html <<'HTMLEOF'
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8">
+          <title>Jerry release files</title>
+          <style>body{font:16px/1.6 system-ui,sans-serif;background:#14141a;color:#e8e8f0;display:grid;place-items:center;height:100vh;margin:0;text-align:center}code{background:#22222c;padding:.15em .4em;border-radius:4px}</style>
+          </head><body><div>
+          <h1>Jerry release files</h1>
+          <p>This site hosts the files the app and <code>pacman</code> read:<br>
+          <code>version.json</code> and the <code>repo/</code> database.</p>
+          <p>They appear here each time a release is published.<br>
+          <a href="https://github.com/Kcosmos7/jerry-ai-desktop/releases" style="color:#8fa8ff">See releases on GitHub</a></p>
+          </div></body></html>
+          HTMLEOF
           echo "Pages contents:"
           find deploy -type f | sort
 

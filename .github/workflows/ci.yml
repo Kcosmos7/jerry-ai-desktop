@@ -151,23 +151,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `--bundles` accepts only this platform's own package types —
+          # `tar.gz` and `zip` are not among them, so the CLI exits 2
+          # before building anything. On Linux the `pacman` target is
+          # what emits bundle/pacman/<app>_<ver>_x86_64.tar.gz, the
+          # payload the Arch packaging consumes.
           - platform: 'ubuntu-22.04'
             target: 'x86_64-unknown-linux-gnu'
-            bundles: 'deb,appimage,tar.gz'
+            bundles: 'deb,appimage,pacman'
           - platform: 'macos-latest'
             target: 'aarch64-apple-darwin'
-            bundles: 'dmg,tar.gz'
+            bundles: 'dmg'
           - platform: 'macos-latest'
             target: 'x86_64-apple-darwin'
-            bundles: 'dmg,tar.gz'
+            bundles: 'dmg'
           - platform: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
-            bundles: 'nsis,msi,zip'
+            bundles: 'nsis,msi'
     runs-on: ${{ matrix.platform }}
     permissions:
       contents: read
-      # tauri-action needs to create a draft release artifact
-      # but we only upload as artifact, not publish
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -192,19 +195,23 @@ jobs:
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f  # v1.0.0
         env:
+          # Build only: with no tagName/releaseName/releaseId,
+          # tauri-action skips release creation (documented mode). A
+          # draft here would need `contents: write` — this job is
+          # read-only — and would leave a junk "CI Build" draft behind
+          # on every push to main.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ci-v__VERSION__
-          releaseName: 'CI Build'
-          releaseBody: 'Automated CI build — not a release.'
-          releaseDraft: true
-          prerelease: true
+          uploadUpdaterJson: false
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
-          name: tauri-build-${{ matrix.platform }}
+          # The target is part of the name: both macOS entries share the
+          # `macos-latest` runner label, and upload-artifact v4 rejects a
+          # second job using an artifact name that already exists.
+          name: tauri-build-${{ matrix.target }}
           path: src-tauri/target/**/bundle/
           retention-days: 7
 
