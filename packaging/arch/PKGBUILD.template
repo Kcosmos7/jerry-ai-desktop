@@ -31,7 +31,13 @@ provides=('jerry-ai-desktop')
 conflicts=('jerry-ai-desktop' 'jerry-ai-desktop-git')
 install=jerry.install
 # The tar.gz extracts to a 'data/' directory at root. Use cp -a to preserve structure.
-source=("Jerry_${pkgver}_x86_64.tar.gz::https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v${pkgver}/Jerry_${pkgver}_x86_64.tar.gz")
+# A bare filename, not a download URL: this package is built by the
+# release pipeline *before* the release it belongs to is published
+# (publish-release runs afterwards), so a GitHub URL here would 404.
+# build-package.sh drops the tarball next to this file and makepkg uses
+# it in place — no network, checksum still verified. Pointing this at
+# an upload URL is only for publishing to the AUR, which we do not do.
+source=("Jerry_${pkgver}_x86_64.tar.gz")
 sha512sums=('__SHA512SUM__')
 validpgpkeys=('__GPG_KEY_ID__')
 # Prevent stripping binaries and debug splitting — they're pre-built

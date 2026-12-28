@@ -43,6 +43,14 @@ if [ ! -d "$WORKDIR/data/usr/bin" ]; then
 fi
 echo "📁 Verified data/ structure in tarball"
 
+# Hand makepkg the source file instead of letting it look one up. The
+# PKGBUILD lists `Jerry_${pkgver}_x86_64.tar.gz` as a bare filename and
+# this package is built before the release that would host it exists, so
+# there is nothing to download — with the file present and its sha512
+# matching, makepkg verifies it in place and never touches the network.
+cp "$TARBALL" "$WORKDIR/Jerry_${VERSION}_x86_64.tar.gz"
+echo "📎 Placed source tarball for makepkg: Jerry_${VERSION}_x86_64.tar.gz"
+
 # Copy packaging files
 cp "$SCRIPT_DIR/PKGBUILD.template" "$WORKDIR/PKGBUILD"
 cp "$SCRIPT_DIR/jerry.install" "$WORKDIR/jerry.install"
