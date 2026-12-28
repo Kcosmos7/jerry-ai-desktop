@@ -50,3 +50,36 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # back to `debug = 2` only for the duration of an lldb/gdb session.
 [profile.dev]
 debug = "line-tables-only"
+
+# The TTS engine (ptts → xn tensor ops, tokenizers, resamplers) must run
+# at full speed even in a dev build: unoptimized, the first token of a
+# greeting took long enough to look like a freeze, and every line after
+# it lagged. Our own crate stays at opt-level 0 for fast iteration and
+# readable stepping — only the inference stack is optimized. Release
+# builds were never affected.
+[profile.dev.package.ptts]
+opt-level = 3
+[profile.dev.package.xn]
+opt-level = 3
+[profile.dev.package.xn-gemm]
+opt-level = 3
+[profile.dev.package.xn-gemm-c32]
+opt-level = 3
+[profile.dev.package.xn-gemm-c64]
+opt-level = 3
+[profile.dev.package.xn-gemm-common]
+opt-level = 3
+[profile.dev.package.xn-gemm-f16]
+opt-level = 3
+[profile.dev.package.xn-gemm-f32]
+opt-level = 3
+[profile.dev.package.xn-gemm-f64]
+opt-level = 3
+[profile.dev.package.tokenizers]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.safetensors]
+opt-level = 3

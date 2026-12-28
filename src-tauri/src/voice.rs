@@ -545,6 +545,7 @@ fn spawn_voice_worker(
     std::thread::Builder::new()
         .name("jerry-voice-out".into())
         .spawn(move || {
+            eprintln!("voice: audio thread running on the system default output");
             // Kept alive for the thread's lifetime: dropping it closes
             // the device.
             let device = device;
@@ -768,7 +769,36 @@ pub async fn speak_voice(
         _ => return Err("Unknown voice. Use 'builtin' or 'jerryv2'.".into()),
     };
 
-    let tx = voice_worker_tx()?;
+    // The first line of a session pays the model load. Doing it here
+    // (awaited) keeps the native path self-sufficient: without this an
+    // empty cache made the worker report "not loaded", the frontend
+    // fell back to Web Audio, and the user waited out a full-line
+    // synthesis before hearing a word.
+    {
+        let cache = get_synth_cache();
+        let missing = cache.lock().await.is_none();
+        if missing {
+            load_synth_into_cache(&state.store.data_dir)
+                .await
+                .map_err(|e| e.user_message())?;
+        }
+    }
+
+    let tx = match voice_worker_tx() {
+        Ok(tx) => tx,
+        Err(e) => {
+            // The one failure the user can act on — say it in plain words
+            // and leave a trace for diagnosis.
+            eprintln!("voice: native playback unavailable: {e}");
+            return Err(e);
+        }
+    };
+    eprintln!(
+        "voice: speak_voice queued ({} chars, voice {}, volume {:.2})",
+        text.len(),
+        voice_name,
+        volume
+    );
     tx.send(VoiceCmd::Speak {
         text,
         voice: voice_name.to_string(),
@@ -785,6 +815,22 @@ pub fn stop_voice(state: State<'_, crate::AppState>) {
     if let Some(Ok(tx)) = VOICE_TX.get() {
         let _ = tx.send(VoiceCmd::Stop);
     }
+}
+
+/// Tauri command: load the voice model into memory ahead of the first
+/// line. The welcome tour calls this the moment it opens so the greeting
+/// never stalls on loading; a no-op once warm.
+#[tauri::command]
+pub async fn warm_voice(state: State<'_, crate::AppState>) -> Result<(), String> {
+    state.unlocked_key()?;
+    let cache = get_synth_cache();
+    let missing = cache.lock().await.is_none();
+    if missing {
+        load_synth_into_cache(&state.store.data_dir)
+            .await
+            .map_err(|e| e.user_message())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -216,6 +216,13 @@ fn default_welcome_tour_enabled() -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UserSettings {
     pub web_search_enabled: bool,
+    /// Wire name is `search_max`, not the `Config` field's name: that is
+    /// the key `web/app.js` (and its browser mock) has always sent and
+    /// read, and serde rejects a payload missing `search_max_results` —
+    /// which made every native `save_settings` fail silently while the
+    /// frontend fell back to localStorage. The alias keeps a hand-written
+    /// `search_max_results` accepted too.
+    #[serde(rename = "search_max", alias = "search_max_results")]
     pub search_max_results: u8,
     pub stats_default: bool,
     pub ambient_enabled: bool,
@@ -1801,6 +1808,45 @@ mod tests {
         assert!(!settings.welcome_tour_completed);
         assert_eq!(settings.welcome_tour_version, 0);
         assert!(settings.welcome_tour_enabled);
+    }
+
+    /// The exact JSON `web/app.js` sends to `save_settings` (its
+    /// `currentSettings()` / `sanitizeSettings()` shape). Deserializing it
+    /// must succeed — it once didn't: the frontend's key is `search_max`
+    /// while the struct field was `search_max_results` with no alias, so
+    /// every native save failed and settings only lived in localStorage
+    /// until the next launch overwrote them with stale backend values.
+    #[test]
+    fn user_settings_accepts_the_frontend_payload_shape() {
+        let from_frontend = r#"{
+            "web_search_enabled": true,
+            "search_max": 5,
+            "stats_default": false,
+            "ambient_enabled": false,
+            "ambient_intensity": "subtle",
+            "voice_enabled": true,
+            "voice_auto_play": false,
+            "voice_default": "jerryv2",
+            "voice_volume": 0.5,
+            "voice_sink_id": "sink-1",
+            "welcome_tour_completed": true,
+            "welcome_tour_version": 1,
+            "welcome_tour_enabled": false
+        }"#;
+        let parsed: UserSettings =
+            serde_json::from_str(from_frontend).expect("frontend payload must deserialize");
+        assert_eq!(parsed.search_max_results, 5);
+        assert!(parsed.welcome_tour_completed);
+
+        // And what `get_settings` returns must be readable by the same
+        // frontend key, so the round trip survives a restart.
+        let out = serde_json::to_string(&parsed).expect("serialize");
+        assert!(out.contains("\"search_max\":5"), "wire key changed: {out}");
+
+        // The legacy spelling still parses (hand-edited configs, old clients).
+        let legacy = from_frontend.replace("\"search_max\":", "\"search_max_results\":");
+        let parsed: UserSettings = serde_json::from_str(&legacy).expect("alias must parse");
+        assert_eq!(parsed.search_max_results, 5);
     }
 
     #[test]

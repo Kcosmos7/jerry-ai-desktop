@@ -492,11 +492,17 @@
   // Prevent multiple simultaneous sends
   let isSending = false;
 
-  async function sendMessage() {
+  async function sendMessage(event) {
+    // Cancel the form's default submit FIRST, synchronously: without it the
+    // browser navigates to the same URL, reloading the page — which throws
+    // away the typed message and drops the user back on the lock screen.
+    // (This regressed when the isSending guard was wrapped around handleSend
+    // and stopped forwarding the event.)
+    if (event) event.preventDefault();
     if (isSending) return;
     isSending = true;
     try {
-      await handleSend();
+      await handleSend(event);
     } finally {
       isSending = false;
     }
@@ -808,6 +814,15 @@
       app.nativeVoice = null;
       invoke("stop_voice").catch(() => { /* the backend stopping anyway */ });
       if (session.options && session.options.onEnd) session.options.onEnd();
+      // Retiring the session means the backend's later "finished" event is
+      // ignored by the guard above — so nothing else would ever settle
+      // speakNative's promise. Every awaiter would hang forever: the welcome
+      // tour awaits each line and froze mid-step (Skip/Escape dead too)
+      // whenever Next was pressed while a line was still speaking. Resolve
+      // here with `true` ("handled natively") so the line is simply over —
+      // `false` would fall through to Web Audio and synthesise the stopped
+      // line all over again.
+      if (session.settle) session.settle(true);
       if (app.state === AppState.SPEAKING) setAppState(AppState.COMPLETED);
       return;
     }
@@ -889,6 +904,10 @@
     app.nativeVoice = session;
 
     return new Promise((resolve) => {
+      // stopVoice() must be able to settle this promise: it retires the
+      // session, after which the "finished" event below is ignored and
+      // nobody would resolve. See stopVoice for the failure this caused.
+      session.settle = resolve;
       channel.onmessage = (msg) => {
         if (!session.active) return; // a newer line took over
         if (msg && msg.event === "rms") {
@@ -998,7 +1017,19 @@
       }
     };
 
-    if (await isReady()) return { ready: true };
+    if (await isReady()) {
+      // The files being on disk is not the same as the model being in
+      // memory. Warm it now (the tour's greeting awaits this promise),
+      // so the first line starts speaking instead of waiting out a load.
+      if (hasTauri) {
+        try {
+          await invoke("warm_voice");
+        } catch (error) {
+          console.warn("Voice warm:", error);
+        }
+      }
+      return { ready: true };
+    }
 
     // The browser preview has no backend to download through.
     if (!hasTauri) return { ready: false, reason: "preview" };

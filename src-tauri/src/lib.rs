@@ -1222,6 +1222,7 @@ pub fn run() {
             voice::synthesize_voice,
             voice::speak_voice,
             voice::stop_voice,
+            voice::warm_voice,
             voice::download_voice_assets,
             voice::cancel_voice_download,
         ])
