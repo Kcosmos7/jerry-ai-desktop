@@ -1,0 +1,171 @@
+# Auto-retry for platform cancellations.
+#
+# GitHub-hosted macOS runners are capacity-constrained: a job can queue
+# for ~15 minutes and then be cancelled with `runner_name: ""`, an empty
+# `steps` array and the annotation "The job was not acquired by Runner of
+# type hosted even after multiple attempts". Nothing in the workflow
+# failed — GitHub gave up waiting. Left alone that turns main red (or a
+# release dead) for a reason nobody can fix, so this watches CI and
+# Release runs and reruns the failed jobs once.
+#
+# Every gate exists so a *real* failure is never papered over:
+#
+#   * first attempt only          — a rerun of a rerun would loop
+#   * run ended failure/cancelled — success needs no help
+#   * event is a push             — not pull_request, not workflow_dispatch
+#   * a CI run from main, or any Release run (its only push trigger is a
+#     `v*` tag)                  — not release/** branch pushes
+#   * every failed/cancelled job ran ZERO steps — if any job started and
+#     then failed, that is our bug and a rerun would only hide it
+#   * no newer run on the same branch — it already supersedes this one
+#   * not cancelled within ~10 min — that is a person or a concurrency
+#     group, not the platform
+#
+# NOTE on `ref`: GitHub reports `ref: null` for these runs (verified
+# against a real push run's API record), so the branch comes from
+# `head_branch`, with `ref` used only when it is present.
+#
+# It never checks out the triggering code and holds only `actions: write`
+# (plus `contents: read` to query the API): it can rerun, nothing else.
+name: Auto rerun
+
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  rerun:
+    name: Rerun platform-cancelled jobs
+    runs-on: ubuntu-latest
+    # Coarse gates only — GitHub's `ref` is null on real runs, so the
+    # branch/tag check happens in the script below where it can fall
+    # back to `head_branch` and log what it saw. Everything skipped here
+    # is logged by the script as a notice.
+    if: >-
+      github.repository == 'Kcosmos7/jerry-ai-desktop' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.event == 'push'
+    steps:
+      - name: Decide and rerun
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          REF: ${{ github.event.workflow_run.ref }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          CREATED_AT: ${{ github.event.workflow_run.created_at }}
+          STARTED_AT: ${{ github.event.workflow_run.run_started_at }}
+          COMPLETED_AT: ${{ github.event.workflow_run.updated_at }}
+        run: |
+          set -euo pipefail
+
+          # Every decision is written to the log and, for skips, as a
+          # notice annotation so it is visible without opening the log.
+          skip() { echo "::notice::Auto rerun skipped: $*"; exit 0; }
+          step() { echo "auto-rerun: $*"; }
+
+          step "run $RUN_ID ($RUN_URL) workflow=$WORKFLOW event=$EVENT conclusion=$CONCLUSION attempt=1"
+          step "ref='${REF:-<null>}' head_branch='${HEAD_BRANCH:-<null>}' head_sha=${HEAD_SHA:0:7}"
+
+          # --- Gate 1: is this a run we may retry at all? ----------------
+          # Release only reaches here on a push, and its only push
+          # trigger is a `v*` tag (the other is workflow_dispatch, which
+          # the event gate already excluded). CI must be a push to main:
+          # PR runs are event=pull_request and release/** pushes are a
+          # different branch.
+          if [ "$WORKFLOW" = "Release" ]; then
+            step "Release run — its only push trigger is a v* tag"
+          elif [ "$WORKFLOW" = "CI" ]; then
+            if [ -n "${REF:-}" ]; then
+              [ "$REF" = "refs/heads/main" ] || skip "CI run on $REF — only pushes to main are retried"
+            elif [ "${HEAD_BRANCH:-}" = "main" ]; then
+              step "CI run on main (ref is null, read head_branch)"
+            else
+              skip "CI run on head_branch='${HEAD_BRANCH:-<null>}' — only pushes to main are retried"
+            fi
+          else
+            skip "workflow '$WORKFLOW' is not one this job retries"
+          fi
+
+          # --- Gate 2: did anything actually run and fail? ---------------
+          # A job GitHub never acquired has steps: [] (verified on a real
+          # capacity cancel: runner_name empty, steps empty). A job that
+          # started and failed has step entries with conclusion failure.
+          jobs_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100")
+          echo "$jobs_json" | jq -r '.jobs[] | "  job: \(.conclusion // "null") steps=\(.steps|length)  \(.name)"'
+
+          ran_and_failed=$(echo "$jobs_json" | jq \
+            '[.jobs[] | select((.conclusion == "failure" or .conclusion == "cancelled" or
+                                .conclusion == "timed_out" or .conclusion == "startup_failure") and
+                               (.steps | length) > 0)] | length')
+          never_started=$(echo "$jobs_json" | jq \
+            '[.jobs[] | select((.conclusion == "failure" or .conclusion == "cancelled") and
+                               (.steps | length) == 0)] | length')
+
+          if [ "$ran_and_failed" -gt 0 ]; then
+            skip "$ran_and_failed job(s) ran and then failed — a real failure, not a platform cancel"
+          fi
+          if [ "$never_started" -eq 0 ]; then
+            skip "no job was cancelled without running — nothing to retry"
+          fi
+          step "$never_started job(s) never got a runner"
+
+          # --- Gate 3: does a newer run already supersede this one? ------
+          # `ref` is null in the API, so the branch key is head_branch,
+          # falling back to head_sha for tag runs (a newer run for the
+          # same commit is the one that supersedes; a different tag has a
+          # different commit and does not).
+          key="${HEAD_BRANCH:-${HEAD_SHA:-}}"
+          newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=30" \
+            | jq --arg key "$key" --argjson id "$RUN_ID" --arg created "$CREATED_AT" \
+              '[.workflow_runs[] | select((.head_branch // .head_sha) == $key and
+                                         .id != $id and .created_at > $created)] | length')
+          if [ "$newer" -gt 0 ]; then
+            skip "$newer newer run(s) already exist on '$key' — this one is superseded"
+          fi
+
+          # --- Gate 4: cancelled by a human or a concurrency group? ------
+          # The platform gives up after ~15 minutes; anything cancelled
+          # much faster than that was deliberate.
+          if [ "$CONCLUSION" = "cancelled" ]; then
+            started_s=$(date -d "$STARTED_AT" +%s)
+            done_s=$(date -d "$COMPLETED_AT" +%s)
+            elapsed=$((done_s - started_s))
+            if [ "$elapsed" -lt 600 ]; then
+              skip "cancelled after $((elapsed / 60)) min — a person or concurrency group, not the platform"
+            fi
+            step "cancelled after $((elapsed / 60)) min — long enough to be a capacity give-up"
+          fi
+
+          # --- Act -------------------------------------------------------
+          # --failed reruns only the failed/cancelled jobs and whatever
+          # depends on them, so already-green jobs keep their results.
+          step "rerunning failed jobs of $RUN_ID"
+          if gh run rerun "$RUN_ID" --failed 2>&1 | tee rerun-attempt.log; then
+            step "rerun started for $RUN_URL"
+          else
+            # `gh run rerun --failed` refuses when GitHub's own state is
+            # inconsistent (a job stranded in `queued` with a null
+            # conclusion answers 403). Everything non-green here ran zero
+            # steps, so a full rerun repeats nothing that already passed
+            # a real check — and publish-release cannot double-upload: it
+            # never ran (its `needs` were not all green) and softprops
+            # replaces same-name assets on re-upload anyway.
+            echo "::warning::'gh run rerun --failed' refused; falling back to a full rerun"
+            if gh run rerun "$RUN_ID" 2>&1 | tee rerun-full.log; then
+              step "full rerun started for $RUN_URL"
+            else
+              echo "::error::could not rerun $RUN_URL — rerun it by hand"
+            fi
+          fi
