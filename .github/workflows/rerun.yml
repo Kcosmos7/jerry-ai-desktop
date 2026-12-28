@@ -126,10 +126,17 @@ jobs:
           # falling back to head_sha for tag runs (a newer run for the
           # same commit is the one that supersedes; a different tag has a
           # different commit and does not).
+          #
+          # Only runs of the SAME workflow count: `/actions/runs` lists
+          # every workflow in the repo, and without this filter the
+          # Auto rerun run itself (branch main, created seconds ago)
+          # looked like a "newer run" and blocked every rerun — verified
+          # happening on run 52378159466.
           key="${HEAD_BRANCH:-${HEAD_SHA:-}}"
           newer=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?per_page=30" \
-            | jq --arg key "$key" --argjson id "$RUN_ID" --arg created "$CREATED_AT" \
-              '[.workflow_runs[] | select((.head_branch // .head_sha) == $key and
+            | jq --arg key "$key" --arg wf "$WORKFLOW" --argjson id "$RUN_ID" --arg created "$CREATED_AT" \
+              '[.workflow_runs[] | select(.name == $wf and
+                                         (.head_branch // .head_sha) == $key and
                                          .id != $id and .created_at > $created)] | length')
           if [ "$newer" -gt 0 ]; then
             skip "$newer newer run(s) already exist on '$key' — this one is superseded"
