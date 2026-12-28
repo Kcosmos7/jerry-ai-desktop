@@ -142,7 +142,10 @@ Common warnings (acceptable):
 - `dependency webkit2gtk-4.1 detected and not included` — false positive, it's in `depends`
 - `binary references libwebkit2gtk-4.1.so` — expected
 
-### 3. Signature Verification
+### 3. Signature Verification (only when signing is configured)
+
+> No signing key exists yet, so v0.1.0 ships without `.sig` files — skip this step until
+> `GPG_PRIVATE_KEY`/`GPG_PASSPHRASE` are configured.
 
 ```bash
 # Verify package signature

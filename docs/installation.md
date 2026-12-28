@@ -256,8 +256,8 @@ sudo apt install ./Jerry_NEW_VERSION_amd64.deb
 ### macOS
 
 ```bash
-# Download new .dmg, install over existing (preserves data)
-hdiutil attach Jerry_NEW_VERSION.dmg
+# Download the new universal .dmg, install over existing (preserves data)
+hdiutil attach Jerry_NEW_VERSION_universal.dmg
 cp -r /Volumes/Jerry/Jerry.app /Applications/
 hdiutil detach /Volumes/Jerry
 ```

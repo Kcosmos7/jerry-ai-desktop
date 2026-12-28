@@ -92,7 +92,10 @@ The `release.yml` workflow triggers on `v*` tag push:
 | Secrets missing | ⚠️ Warning, unsigned | ⚠️ Warning, unsigned |
 | Fork PR | ❌ Skipped | ❌ Skipped |
 
-### Verify Locally
+### Verify Locally (only when signing is configured)
+
+> No key exists yet, so v0.1.0 produces no `.sig` files and these commands have nothing to
+> check. They start working the moment `GPG_PRIVATE_KEY`/`GPG_PASSPHRASE` are set.
 
 ```bash
 # Verify package
@@ -187,7 +190,7 @@ The repo DB is regenerated from all `.pkg.tar.zst` in the release assets on ever
 - [ ] GitHub Release exists with all expected assets
 - [ ] `version.json` accessible at `https://kcosmos7.github.io/jerry-ai-desktop/version.json`
 - [ ] Pacman repo live: `https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai.db` downloads, and a machine with the repo configured runs `pacman -Syu` to the new version
-- [ ] `gpg --verify` passes for package and repo DB
+- [ ] `gpg --verify` passes for package and repo DB — **only when signing is configured**; v0.1.0 has no key, so there are no `.sig` files to verify
 - [ ] `pacman -Qip` on package shows correct metadata
 - [ ] Update check in app shows new version (test manually)
 - [ ] Changelog updated (if `CHANGELOG.md` exists)
