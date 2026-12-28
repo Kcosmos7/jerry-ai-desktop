@@ -56,6 +56,11 @@ jobs:
       - name: Decide and rerun
         env:
           GH_TOKEN: ${{ github.token }}
+          # No checkout is done by design (the workflow must never touch
+          # the triggering code), so gh cannot discover the repo from a
+          # local .git — pass it explicitly or 'gh run rerun' dies with
+          # "failed to determine base repo: failed to run git".
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           WORKFLOW: ${{ github.event.workflow_run.name }}
@@ -159,7 +164,7 @@ jobs:
           # --failed reruns only the failed/cancelled jobs and whatever
           # depends on them, so already-green jobs keep their results.
           step "rerunning failed jobs of $RUN_ID"
-          if gh run rerun "$RUN_ID" --failed 2>&1 | tee rerun-attempt.log; then
+          if gh run rerun "$RUN_ID" --failed --repo "$GITHUB_REPOSITORY" 2>&1 | tee rerun-attempt.log; then
             step "rerun started for $RUN_URL"
           else
             # `gh run rerun --failed` refuses when GitHub's own state is
@@ -170,7 +175,7 @@ jobs:
             # never ran (its `needs` were not all green) and softprops
             # replaces same-name assets on re-upload anyway.
             echo "::warning::'gh run rerun --failed' refused; falling back to a full rerun"
-            if gh run rerun "$RUN_ID" 2>&1 | tee rerun-full.log; then
+            if gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" 2>&1 | tee rerun-full.log; then
               step "full rerun started for $RUN_URL"
             else
               echo "::error::could not rerun $RUN_URL — rerun it by hand"
