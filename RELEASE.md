@@ -111,14 +111,18 @@ Published to GitHub Release `v1.2.3`:
 
 | Platform | Artifacts |
 |----------|-----------|
-| Linux x86_64 | `Jerry_1.2.3_x86_64.tar.gz`, `jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst`, `.sig` |
-| Linux | `Jerry_1.2.3_amd64.deb`, `Jerry_1.2.3.AppImage` |
-| macOS ARM64 | `Jerry_1.2.3_aarch64.dmg` |
-| macOS x86_64 | `Jerry_1.2.3_x64.dmg` |
-| Windows | `Jerry_1.2.3_x64.msi`, `Jerry_1.2.3_x64.zip` |
-| Repo DB | `jerry-ai.db.tar.zst`, `jerry-ai.db.tar.zst.sig`, `jerry-ai.files.tar.zst`, `jerry-ai.files.tar.zst.sig` |
+| Linux x86_64 | `Jerry_1.2.3_x86_64.tar.gz`, `jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst` (+ `.sig` when signed) |
+| Linux | `Jerry_1.2.3_amd64.deb`, `Jerry_1.2.3_amd64.AppImage` |
+| macOS (Apple Silicon + Intel) | `Jerry_1.2.3_universal.dmg` — one build for both |
+| Windows | `Jerry_1.2.3_x64-setup.exe` (NSIS), `Jerry_1.2.3_x64.msi` |
+| Repo DB | `jerry-ai.db.tar.zst`, `jerry-ai.files.tar.zst` (+ `.sig` when signed) |
 | Update check | `version.json` (on GitHub Pages) |
 | Pacman repo | `repo/` on GitHub Pages — **stable install URL** `https://kcosmos7.github.io/jerry-ai-desktop/repo` (repo DB + packages; this is what `/etc/pacman.conf` points at) |
+
+> **Signature status (v0.1.0):** no signing key exists yet, so the `.sig` files above are not
+> produced and `SigLevel = Optional TrustAll` is what makes the repository installable. Both
+> flip automatically once `GPG_PRIVATE_KEY`/`GPG_PASSPHRASE` are configured — then the release
+> notes tell users to verify, and `SigLevel = Required` becomes the right setting.
 
 ---
 

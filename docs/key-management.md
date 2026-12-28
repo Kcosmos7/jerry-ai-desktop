@@ -1,5 +1,10 @@
 # GPG Signing Key Management
 
+> **Status (v0.1.0):** no signing key exists yet, so nothing below has been run. This is the
+> procedure to follow when you create one — generate the key, back it up, put the private half
+> in the `GPG_PRIVATE_KEY` / `GPG_PASSPHRASE` secrets and commit the public half as
+> `jerry-ai-desktop.pub`. Until then releases ship unsigned and the release notes say so.
+
 This document describes how to generate, store, rotate, and recover the GPG signing key used for Jerry AI Desktop's Arch packages and pacman repository database.
 
 ---

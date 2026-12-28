@@ -131,14 +131,14 @@ gh workflow run release.yml -f version=X.Y.Z
 Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
 SigLevel = Optional TrustAll
 
-# Import signing key
-wget https://github.com/Kcosmos7/jerry-ai-desktop/raw/main/jerry-ai-desktop.pub
-sudo pacman-key --add jerry-ai-desktop.pub
-sudo pacman-key --lsign-key <KEY_ID>
-
 # Install (every future release arrives via the usual -Syu)
 sudo pacman -Syu jerry-ai-desktop-bin
 ```
+
+No key import: releases through **v0.1.0 are unsigned** (no signing key exists yet), which is
+exactly what `SigLevel = Optional TrustAll` permits. When a key is created, commit its public
+half as `jerry-ai-desktop.pub`, switch that line to `SigLevel = Required`, and tell users to
+import the key — the release notes for each version state which applies.
 
 ### Version Bump (required in both files)
 

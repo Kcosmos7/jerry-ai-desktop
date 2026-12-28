@@ -1,5 +1,11 @@
 # Repository Setup — Maintainer Guide
 
+> **Status (v0.1.0):** the signing steps in this document (GPG key, `GPG_PRIVATE_KEY` /
+> `GPG_PASSPHRASE` secrets, `jerry-ai-desktop.pub` in the repo) have **not** been done — no
+> key exists yet. Releases are therefore unsigned, install docs tell users so, and
+> `SigLevel = Optional TrustAll` is what makes the repository installable. When you create
+> and back up a key, walk this document end to end: it is the procedure for exactly that.
+
 This document describes the GitHub repository configuration required for the Jerry AI Desktop release pipeline.
 
 ---

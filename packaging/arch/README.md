@@ -195,11 +195,16 @@ The pacman repository consists of:
 
 | File | Description |
 |------|-------------|
-| `jerry-ai.db.tar.zst` | Package database (signed) |
-| `jerry-ai.db.tar.zst.sig` | Database signature |
-| `jerry-ai.files.tar.zst` | File list database (signed) |
-| `jerry-ai.files.tar.zst.sig` | File list signature |
+| `jerry-ai.db.tar.zst` | Package database |
+| `jerry-ai.db.tar.zst.sig` | Database signature — **only when a release key is configured** |
+| `jerry-ai.files.tar.zst` | File list database |
+| `jerry-ai.files.tar.zst.sig` | File list signature — **only when a release key is configured** |
 | `jerry-ai-desktop-bin-*.pkg.tar.zst` | Package files |
+| `jerry-ai-desktop-bin-*.pkg.tar.zst.sig` | Package signature — **only when a release key is configured** |
+
+> **Signature status (v0.1.0):** no signing key exists yet, so releases ship without any
+> `.sig` files. The tables above name them because the pipeline produces them automatically
+> the moment `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE` are configured.
 
 ### Adding to pacman.conf
 
@@ -209,12 +214,18 @@ Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
 SigLevel = Optional TrustAll
 ```
 
-> **Note**: The `Server` is the **stable GitHub Pages URL** — the release workflow republishes the repo database and packages there on every tag, so one entry serves all versions (`pacman -Syu` picks up each new release). `$repo`/version-specific GitHub Releases URLs do not work: Releases does not serve the bare `jerry-ai.db` file pacman fetches. `SigLevel = Optional TrustAll` accepts the repository database signature without a pacman keyring entry; import `jerry-ai-desktop.pub` for package-level verification (see below).
+> **Note**: The `Server` is the **stable GitHub Pages URL** — the release workflow republishes the repo database and packages there on every tag, so one entry serves all versions (`pacman -Syu` picks up each new release). `$repo`/version-specific GitHub Releases URLs do not work: Releases does not serve the bare `jerry-ai.db` file pacman fetches.
+>
+> **`SigLevel = Optional TrustAll` is scoped to unsigned releases** — it is what lets pacman accept a repository that has no signature to check, which is the case through v0.1.0 (no key exists yet). Once a signing key is created and published, replace it with `SigLevel = Required` and import the key for strict checking; each release's notes say which state applies.
 
-### Importing the Signing Key
+### Importing the Signing Key (once a key exists)
+
+> **Not needed yet:** there is no `jerry-ai-desktop.pub` in the repository because no signing
+> key has been created. These steps start working the day one is — the public half is
+> committed to the repo root and published with each release.
 
 ```bash
-# Download public key
+# Download public key (available once a key has been created)
 wget https://github.com/Kcosmos7/jerry-ai-desktop/raw/main/jerry-ai-desktop.pub
 
 # Import to pacman keyring

@@ -10,9 +10,13 @@ This guide covers all supported installation methods for Jerry AI Desktop.
 |----------|--------|--------|
 | Arch Linux | ✅ Primary | Pacman repository (recommended), AUR, manual package |
 | Other Linux (Debian/Ubuntu/Fedora) | ✅ Supported | `.deb`, `.AppImage`, manual tarball |
-| macOS (Apple Silicon) | ✅ Supported | `.dmg` |
-| macOS (Intel) | ✅ Supported | `.dmg` |
-| Windows 10/11 | ✅ Supported | `.msi`, `.zip` |
+| macOS (Apple Silicon and Intel) | ✅ Supported | `.dmg` — one universal build for both |
+| Windows 10/11 | ✅ Supported | `.exe` (NSIS installer), `.msi` |
+
+> **Signature status (v0.1.0):** this release is **unsigned** — no signing key exists yet, so
+> packages and the repository database carry no `.sig` files. The install steps below do not
+> ask you to import a key, because there is nothing to import. Each release's notes state
+> whether that release is signed.
 
 ---
 
@@ -31,31 +35,33 @@ Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
 SigLevel = Optional TrustAll
 EOF
 
-# 2. Import the signing key
-wget https://github.com/Kcosmos7/jerry-ai-desktop/raw/main/jerry-ai-desktop.pub
-sudo pacman-key --add jerry-ai-desktop.pub
-sudo pacman-key --lsign-key <KEY_ID>  # Replace with actual key ID from import output
-
-# 3. Install
+# 2. Install
 sudo pacman -Syu jerry-ai-desktop-bin
 
-# 4. Launch
+# 3. Launch
 jerry
 # or find "Jerry" in your application menu
 ```
 
-> **Note**: The repository URL is **stable** — it never changes between releases, so this is a one-time setup. Every future release is picked up by the usual `pacman -Syu`. `SigLevel = Optional TrustAll` lets pacman accept the repository database signature without a keyring entry; the package itself is still verified against the imported `jerry-ai-desktop` key when present (drop the `SigLevel` line once the key is imported if you prefer strict checking).
+> **Why `SigLevel = Optional TrustAll`?** Releases through v0.1.0 are **unsigned** — no signing
+> key exists yet — and that line is what lets pacman accept a repository with no signature to
+> check. It applies to unsigned releases like this one. Once a signing key is created and
+> published, switch the line to `SigLevel = Required` and import the key; each release's notes
+> say which state applies.
+>
+> **Note**: The repository URL is **stable** — it never changes between releases, so this is a one-time setup. Every future release is picked up by the usual `pacman -Syu`.
 
 ### Method 2: Direct Package Download
 
 ```bash
-# Download the package and signature
+# Download the package
 VERSION=1.2.3
 wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst
-wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst.sig
 
-# Verify signature (optional but recommended)
-gpg --verify jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst.sig
+# v0.1.0 ships unsigned, so there is no .sig file to fetch. Once a
+# signing key exists, download it too and check before installing:
+#   wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst.sig
+#   gpg --verify jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst.sig
 
 # Install
 sudo pacman -U jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst
@@ -100,16 +106,16 @@ jerry
 ### Fedora / RHEL / CentOS
 
 ```bash
-# Download .AppImage (universal)
+# Download .AppImage (x86_64)
 VERSION=1.2.3
-wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}.AppImage
+wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_amd64.AppImage
 
 # Make executable and run
-chmod +x Jerry_${VERSION}.AppImage
-./Jerry_${VERSION}.AppImage
+chmod +x Jerry_${VERSION}_amd64.AppImage
+./Jerry_${VERSION}_amd64.AppImage
 
 # Or install via AppImage integration
-sudo mv Jerry_${VERSION}.AppImage /usr/local/bin/jerry
+sudo mv Jerry_${VERSION}_amd64.AppImage /usr/local/bin/jerry
 ```
 
 ### Generic Linux (Tarball)
@@ -133,28 +139,17 @@ sudo update-desktop-database /usr/share/applications
 
 ## macOS
 
-### Apple Silicon (M1/M2/M3)
+### Apple Silicon and Intel (one universal build)
+
+The `.dmg` is a universal binary — the same file runs on both kinds of Mac.
 
 ```bash
-# Download .dmg
+# Download the universal .dmg
 VERSION=1.2.3
-wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_aarch64.dmg
+wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_universal.dmg
 
 # Install
-hdiutil attach Jerry_${VERSION}_aarch64.dmg
-cp -r /Volumes/Jerry/Jerry.app /Applications/
-hdiutil detach /Volumes/Jerry
-```
-
-### Intel Macs
-
-```bash
-# Download .dmg
-VERSION=1.2.3
-wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_x64.dmg
-
-# Install (same as above)
-hdiutil attach Jerry_${VERSION}_x64.dmg
+hdiutil attach Jerry_${VERSION}_universal.dmg
 cp -r /Volumes/Jerry/Jerry.app /Applications/
 hdiutil detach /Volumes/Jerry
 ```
@@ -183,16 +178,15 @@ msiexec /i Jerry.msi /qn
 # Launch from Start Menu
 ```
 
-### Portable ZIP
+### NSIS Installer (Alternative)
 
 ```powershell
 # Download
 $VERSION = "1.2.3"
-Invoke-WebRequest "https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_x64.zip" -OutFile "Jerry.zip"
+Invoke-WebRequest "https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/Jerry_${VERSION}_x64-setup.exe" -OutFile "Jerry-setup.exe"
 
-# Extract and run
-Expand-Archive Jerry.zip -DestinationPath Jerry
-.\Jerry\jerry.exe
+# Install by double-clicking, or silently:
+.\Jerry-setup.exe /S
 ```
 
 ---
@@ -247,8 +241,8 @@ sudo pacman -U jerry-ai-desktop-bin-NEW_VERSION-1-x86_64.pkg.tar.zst
 
 ```bash
 # Replace the AppImage file
-wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/vNEW_VERSION/Jerry_NEW_VERSION.AppImage
-chmod +x Jerry_NEW_VERSION.AppImage
+wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/vNEW_VERSION/Jerry_NEW_VERSION_amd64.AppImage
+chmod +x Jerry_NEW_VERSION_amd64.AppImage
 # Replace your existing AppImage
 ```
 
@@ -274,7 +268,7 @@ hdiutil detach /Volumes/Jerry
 # MSI: re-run installer (upgrades in place)
 msiexec /i Jerry_NEW_VERSION.msi /qn
 
-# ZIP: extract new version, replace folder
+# NSIS: run the new -setup.exe; it upgrades the existing install
 ```
 
 ### In-App Update Notification
@@ -330,8 +324,7 @@ rm -rf ~/Library/Application\ Support/com.jerryai.jerry
 # MSI: uninstall via Settings or
 msiexec /x Jerry.msi /qn
 
-# ZIP: delete folder
-Remove-Item -Recurse -Force Jerry
+# NSIS: uninstall via Settings → Apps → Jerry
 ```
 
 ### Data Directory Locations
