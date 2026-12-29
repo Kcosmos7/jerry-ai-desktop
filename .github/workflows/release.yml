@@ -429,8 +429,8 @@ jobs:
 
       # The release notes must never claim a signature that does not
       # exist. v0.1.0 ships unsigned (no key has been created yet), so
-      # the note says so and scopes `SigLevel = Optional TrustAll` to
-      # unsigned releases, with the switch to `Required` spelled out.
+      # the note says so and scopes `SigLevel = Optional` to unsigned
+      # releases, with the switch to `Required` spelled out.
       # When the GPG secrets are configured the note flips to the
       # verification command on its own — it cannot go stale.
       - name: Compose signing note for the release body
@@ -446,7 +446,7 @@ jobs:
             NOTE='**Signature status:** the Arch package and the repository database are GPG-signed — verify with `gpg --verify jerry-ai-desktop-bin-*.pkg.tar.zst.sig`.'
           else
             # shellcheck disable=SC2016
-            NOTE='**Signature status: this release is unsigned.** No release key exists yet, so neither the package nor the repository database carries a `.sig`. The `SigLevel = Optional TrustAll` line above is what lets pacman accept this unsigned repository — it is scoped to unsigned releases like this one. Once a signing key is created and published, switch that line to `SigLevel = Required` and import the key for strict checking.'
+            NOTE='**Signature status: this release is unsigned.** No release key exists yet, so neither the package nor the repository database carries a `.sig`. The `SigLevel = Optional` line above is what lets pacman accept this unsigned repository — it is scoped to unsigned releases like this one. Once a signing key is created and published, switch that line to `SigLevel = Required` and import the key for strict checking.'
           fi
           {
             echo 'note<<JERRY_NOTE_EOF'
@@ -467,14 +467,21 @@ jobs:
             ### Installation
 
             **Arch Linux / CachyOS (pacman repository — set up once, updates arrive with `pacman -Syu`):**
+
+            One-line installer (recommended):
+            ```bash
+            curl -fsSL https://kcosmos7.github.io/jerry-ai-desktop/install.sh | bash
+            ```
+
+            Or set it up manually:
             ```bash
             # /etc/pacman.conf:
             [jerry-ai]
-            SigLevel = Optional TrustAll
+            SigLevel = Optional
             Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
 
             # then:
-            pacman -Sy jerry-ai-desktop-bin
+            sudo pacman -Syu jerry-ai-desktop-bin
             ```
             *Or download the `.pkg.tar.zst` directly from the assets below.*
 
@@ -489,7 +496,27 @@ jobs:
             ${{ steps.signing.outputs.note }}
           draft: false
           prerelease: false
-          files: release-assets/**/*
+          # Only the final user-facing artifacts. The merged bundle trees
+          # under release-assets ALSO hold build staging — linuxdeploy
+          # tooling, the extracted app payload (WebKitWebProcess, typelibs,
+          # gschema XMLs, .so input modules, 98x copyright), .deb internals
+          # (control.tar.gz/data.tar.gz), and duplicate icons — so a
+          # catch-all glob uploads hundreds of junk files (with duplicate
+          # names) until GitHub 404s one. Match the real installers + repo
+          # db + version.json by name instead. `Jerry_*.AppImage` also
+          # excludes the linuxdeploy-*.AppImage build tools.
+          files: |
+            release-assets/**/Jerry_*.deb
+            release-assets/**/Jerry_*.AppImage
+            release-assets/**/Jerry_*.dmg
+            release-assets/**/Jerry_*.msi
+            release-assets/**/Jerry_*-setup.exe
+            release-assets/**/Jerry_*_x86_64.tar.gz
+            release-assets/**/jerry-ai-desktop-bin-*.pkg.tar.zst
+            release-assets/**/jerry-ai-desktop-bin-*.pkg.tar.zst.sig
+            release-assets/**/jerry-ai.db*
+            release-assets/**/jerry-ai.files*
+            release-assets/**/version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
