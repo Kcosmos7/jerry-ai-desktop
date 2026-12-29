@@ -124,7 +124,8 @@ pub struct Config {
     /// Speak each finished reply without being asked.
     #[serde(default = "default_voice_auto_play")]
     pub voice_auto_play: bool,
-    /// Which voice to use: `"builtin"` or `"jerryv2"`.
+    /// Which voice to use: `"builtin"` or `"jerryv2"`. Defaults to
+    /// Jerry's own voice; a saved config keeps whatever was chosen.
     #[serde(default = "default_voice_default")]
     pub voice_default: String,
     /// Playback volume, 0.0..=1.0.
@@ -180,7 +181,10 @@ fn default_voice_auto_play() -> bool {
 }
 
 fn default_voice_default() -> String {
-    "builtin".to_string()
+    // Jerry's own voice is the default. Synthesis still falls back to
+    // builtin when JerryV2.safetensors is missing (voice_name_for), so
+    // this can never produce silence.
+    "jerryv2".to_string()
 }
 
 fn default_voice_volume() -> f32 {
@@ -274,7 +278,7 @@ impl UserSettings {
             self.ambient_intensity = "normal".to_string();
         }
         if !matches!(self.voice_default.as_str(), "builtin" | "jerryv2") {
-            self.voice_default = "builtin".to_string();
+            self.voice_default = "jerryv2".to_string();
         }
         self.voice_volume = if self.voice_volume.is_nan() {
             1.0
@@ -1207,7 +1211,7 @@ mod tests {
             ambient_intensity: "normal".to_string(),
             voice_enabled: false,
             voice_auto_play: false,
-            voice_default: "builtin".to_string(),
+            voice_default: "jerryv2".to_string(),
             voice_volume: 1.0,
             voice_sink_id: String::new(),
             // Welcome tour (Stage 14)
@@ -1272,7 +1276,7 @@ mod tests {
         assert_eq!(clean.ambient_intensity, "normal");
         assert_eq!(clean.voice_volume, 1.0);
         assert_eq!(clean.search_max_results, 8);
-        assert_eq!(clean.voice_default, "builtin");
+        assert_eq!(clean.voice_default, "jerryv2");
         assert_eq!(clean.voice_sink_id.chars().count(), 256);
 
         // The low end clamps too, and a missing volume becomes full.

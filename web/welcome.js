@@ -21,14 +21,14 @@
   // ============================================================
   const SCRIPTS = {
     formal: [
-      "Good evening, sir. Welcome. I am Jerry, your personal assistant.",
-      "Allow me to give you the briefest of tours.",
-      "To your left — your conversations. Utterly private, encrypted with your passcode.",
-      "In the center — our dialogue. I shall speak when spoken to, and think when you ask.",
-      "To your right — my vitals. Speed, memory, the machinery of thought.",
-      "Above — the tools. Search the web. Adjust my mind. Summon me with a keystroke.",
-      "And should you tire of my voice, simply silence me in Settings. I shan't take offence.",
-      "Now then, sir. How may I be of service?"
+      "Good evening. Welcome. I am Jerry.",
+      "Allow me to give you a quick tour.",
+      "In the left sidebar lie your conversations. Which are encrypted in real time with your password.",
+      "This is the center console, where you may interact with me.",
+      "In the right sidebar you may glimpse the AI engine stats. It is unlikely for the everyday user to need this though.",
+      "Up here is the settings and stats toolbar for advanced customization.",
+      "If my voice bothers you, you may silence me in settings.",
+      "Welcome to Jerry AI 0.1, you're cleared to proceed."
     ],
     warm: [
       "Good evening! Welcome — I'm Jerry, your personal assistant.",
@@ -59,14 +59,14 @@
   // left → center → right → top → Settings → sign-off), so this single
   // table serves all three.
   const SPOTLIGHT_TARGETS = [
-    { selector: null },                                        // 0  greeting
-    { selector: null },                                        // 1  "the briefest of tours"
-    { selector: "#sidebar", label: "Your conversations" },     // 2  "to your left"
-    { selector: "#chatScroller", label: "Our chat" },          // 3  "in the center"
-    { selector: "#stats", label: "How I am doing" },           // 4  "to your right"
-    { selector: ".topbar", label: "Your tools" },              // 5  "above"
-    { selector: "#advBtn", label: "Settings" },                // 6  "silence me in Settings"
-    { selector: null }                                         // 7  sign-off
+    { selector: null },                                            // 0  "Good evening. Welcome. I am Jerry."
+    { selector: null },                                            // 1  "Allow me to give you a quick tour."
+    { selector: "#sidebar", label: "Your conversations" },         // 2  "In the left sidebar..."
+    { selector: "#chatScroller", label: "Our chat" },              // 3  "the center console"
+    { selector: "#stats", label: "AI engine stats" },              // 4  "In the right sidebar..."
+    { selector: ".topbar", label: "Settings and stats toolbar" },  // 5  "Up here is the settings and stats toolbar"
+    { selector: "#advBtn", label: "Settings" },                    // 6  "silence me in settings"
+    { selector: null }                                             // 7  "Welcome to Jerry AI 0.1..."
   ];
 
   const prefersReducedMotion = () =>

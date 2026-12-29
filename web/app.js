@@ -529,7 +529,7 @@
     // Voice playback state
     voiceEnabled: false,
     voiceAutoPlay: false,
-    voiceDefaultVoice: "builtin",
+    voiceDefaultVoice: "jerryv2",
     voiceVolume: 1.0,
     voiceSink: "",
     audioContext: null,
@@ -2000,7 +2000,9 @@
     ambient_intensity: "normal",
     voice_enabled: false,
     voice_auto_play: false,
-    voice_default: "builtin",
+    // Jerry's own voice is the default. A saved config keeps whatever
+    // the user picked — "builtin" included — this only seeds fresh ones.
+    voice_default: "jerryv2",
     voice_volume: 1.0,
     voice_sink_id: "",
     // Welcome tour (Stage 14)
@@ -2363,41 +2365,6 @@
     }
   }
 
-  // Build citation system message from search results
-  function buildSearchCitationMessage() {
-    if (!app.searchResults || !app.searchResults.results?.length) return null;
-    const results = app.searchResults.results;
-    let message = `Web search results for "${app.searchQuery}":\n`;
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i];
-      message += `[${i + 1}] ${r.title} - ${r.url}\n`;
-    }
-    return message;
-  }
-
-  // Inject search citations as a system message before sending user message
-  async function injectSearchCitations() {
-    const citationMessage = buildSearchCitationMessage();
-    if (!citationMessage || !app.current) return;
-
-    try {
-      const updated = await invoke("append_message", {
-        id: app.current.id,
-        role: "system",
-        content: citationMessage,
-      });
-      app.current = updated;
-      upsertSummary(updated);
-      renderConversation(updated);
-      // Clear search results after injection so they're not re-injected
-      app.searchResults = null;
-      app.searchQuery = null;
-      hideSearchPanel();
-    } catch (error) {
-      console.warn("Failed to inject search citations:", error);
-    }
-  }
-
   async function openConversation(id) {
     try {
       const conversation = await invoke("load_conversation", { id });
@@ -2468,8 +2435,12 @@
         upsertSummary(conversation);
       }
 
-      // Inject search citations as a system message BEFORE the user message
-      await injectSearchCitations();
+      // Search results are for the browser only — they never reach the
+      // model (the old citation system-message injection is gone). Close
+      // the panel and drop the state now that the message is on its way.
+      hideSearchPanel();
+      app.searchResults = null;
+      app.searchQuery = null;
 
       const updated = await invoke("append_message", {
         id: app.current.id,
@@ -4617,6 +4588,12 @@
               engine_used: "DuckDuckGo",
               timestamp: Date.now()
             };
+          }
+          case "open_external_link": {
+            // Preview: open in a real browser tab. The native app hands
+            // the URL to the OS, which uses the default browser.
+            window.open(args.url, "_blank", "noopener,noreferrer");
+            return null;
           }
           case "get_voice_assets_status": {
             // Preview: pretend voice assets are ready
