@@ -1,6 +1,6 @@
 [package]
 name = "jerry"
-version = "0.1.0"
+version = "0.1.1"
 description = "Jerry — a private, local AI companion"
 edition = "2021"
 
