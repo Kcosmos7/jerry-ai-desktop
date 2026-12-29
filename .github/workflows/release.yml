@@ -501,6 +501,10 @@ jobs:
           cp release-assets/jerry-ai.db* deploy/repo/
           cp release-assets/jerry-ai.files* deploy/repo/
           cp release-assets/*.pkg.tar.zst* deploy/repo/
+          # One-line installer for Arch/CachyOS users, served alongside the
+          # repo so `curl ... | bash` works. Shipped from the checkout (not
+          # an artifact); does not touch the repo DB or version.json.
+          cp scripts/install.sh deploy/install.sh
           # keep_files: false wipes whatever was on gh-pages (including
           # the placeholder index), so ship one with the deploy or the
           # site root would answer 404.

@@ -22,36 +22,71 @@ This guide covers all supported installation methods for Jerry AI Desktop.
 
 ## Arch Linux (Recommended)
 
-### Method 1: Official Pacman Repository (Recommended)
+Jerry's pacman repository works on **Arch Linux and all its derivatives — CachyOS, EndeavourOS
+and Manjaro included** — so CachyOS users are supported out of the box. Set it up once and every
+future release arrives with the usual `pacman -Syu`.
 
-**Prerequisites**: Arch Linux with `pacman` 6.0+
+### Fast path: one-line installer
 
 ```bash
-# 1. Add the Jerry repository to /etc/pacman.conf
-sudo tee -a /etc/pacman.conf <<'EOF'
+curl -fsSL https://kcosmos7.github.io/jerry-ai-desktop/install.sh | bash
+```
 
+The installer checks that the repository is reachable, backs up `/etc/pacman.conf` (once, to
+`/etc/pacman.conf.bak.jerry`), adds the `[jerry-ai]` block, and runs a full system upgrade to
+install Jerry. It is idempotent — safe to re-run.
+
+Prefer to read it before running? Download and inspect it first:
+
+```bash
+curl -fsSLO https://kcosmos7.github.io/jerry-ai-desktop/install.sh
+less install.sh
+bash install.sh
+```
+
+Useful flags: `--yes` skips the confirmation prompt; `--launch` starts Jerry right after install.
+
+### Manual setup (pacman repository)
+
+**Prerequisites**: Arch-based system with `pacman` 6.0+
+
+```bash
+# 1. Back up your current pacman configuration
+sudo cp /etc/pacman.conf /etc/pacman.conf.bak
+
+# 2. Add the Jerry repository
+sudo tee -a /etc/pacman.conf <<'EOF'
+# Jerry AI Desktop
 [jerry-ai]
 Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
-SigLevel = Optional TrustAll
+SigLevel = Optional
 EOF
 
-# 2. Install
+# 3. Install (a FULL system upgrade — see the warning below)
 sudo pacman -Syu jerry-ai-desktop-bin
 
-# 3. Launch
+# 4. Launch
 jerry
 # or find "Jerry" in your application menu
 ```
 
-> **Why `SigLevel = Optional TrustAll`?** Releases through v0.1.0 are **unsigned** — no signing
-> key exists yet — and that line is what lets pacman accept a repository with no signature to
-> check. It applies to unsigned releases like this one. Once a signing key is created and
-> published, switch the line to `SigLevel = Required` and import the key; each release's notes
-> say which state applies.
->
-> **Note**: The repository URL is **stable** — it never changes between releases, so this is a one-time setup. Every future release is picked up by the usual `pacman -Syu`.
+> **⚠️ Never run `pacman -Sy jerry-ai-desktop-bin`.** `-Sy` on its own refreshes the package
+> databases but installs Jerry against your *outdated* system libraries — a partial upgrade,
+> which is a well-supported way to break Arch. Always use `-Syu` (full upgrade), as shown above.
 
-### Method 2: Direct Package Download
+> **Unsigned caveat (v0.1.0):** no signing key exists yet, so the package and the repository
+> database carry no `.sig` files. The `SigLevel = Optional` line above is what lets pacman accept
+> a repository with no signature to check — there is no key to import. Once a signing key is
+> published, switch that line to `SigLevel = Required` and import the key; each release's notes
+> state which applies.
+>
+> **Note**: The repository URL is **stable** — it never changes between releases, so this is a
+> one-time setup. Every future release is picked up by the usual `pacman -Syu`.
+
+After installing, **Jerry appears in your desktop launcher automatically** — the package ships
+the `.desktop` file and icons, so there is nothing else to do.
+
+### Direct package download
 
 ```bash
 # Download the package
@@ -67,7 +102,7 @@ wget https://github.com/Kcosmos7/jerry-ai-desktop/releases/download/v$VERSION/je
 sudo pacman -U jerry-ai-desktop-bin-$VERSION-1-x86_64.pkg.tar.zst
 ```
 
-### Method 3: AUR (Not Yet Published)
+### AUR (Not Yet Published)
 
 > **Status**: The AUR package `jerry-ai-desktop-bin` is **not yet published**. The name is reserved but requires an AUR account and manual push.
 
@@ -286,8 +321,13 @@ Jerry checks for updates on startup. If a new version is available:
 ### Arch Linux
 
 ```bash
-# Remove package
-sudo pacman -R jerry-ai-desktop-bin
+# Remove the package and any dependencies it pulled in
+sudo pacman -Rns jerry-ai-desktop-bin
+
+# Remove the [jerry-ai] repository block you added
+sudo editor /etc/pacman.conf        # delete the "# Jerry AI Desktop" / "[jerry-ai]" lines
+# ...or, if you used install.sh, restore the backup:
+# sudo cp /etc/pacman.conf.bak.jerry /etc/pacman.conf
 
 # Remove configuration and data (optional)
 rm -rf ~/.local/share/com.jerryai.jerry
