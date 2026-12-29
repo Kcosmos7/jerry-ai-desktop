@@ -79,18 +79,20 @@ cd "$WORKDIR"
 # already carries makepkg, and this package has no makedepends (the
 # package() function just copies a prebuilt tarball). Run makepkg as the
 # same UID/GIDs as the caller so files created inside the container come
-# out with our ownership and cleanup succeeds. No separate builder user,
-# no chown, no --syncdeps/--rmdeps -- the previous setup made makepkg try
-# to install the package's *runtime* dependencies as root via sudo, which
-# is impossible in a password-less container (and, via chown to a uid
-# that doesn't exist here, broke the outer cleanup trap with
-# "rm: cannot remove ...").
+# out with our ownership and cleanup succeeds. --nodeps skips dependency
+# resolution entirely: runtime deps (webkit2gtk etc.) are install-time
+# metadata, not build inputs, and the container has no database to
+# resolve them against. No --syncdeps/--rmdeps, no builder user, no
+# chown -- the previous setup made makepkg try to install the package's
+# runtime dependencies via sudo, which is impossible in a password-less
+# container (and, via chown to a uid that doesn't exist here, broke the
+# outer cleanup trap with "rm: cannot remove ...").
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   -v "$WORKDIR:/build" \
   -w /build \
   archlinux/archlinux:base-devel \
-  makepkg --cleanbuild --noconfirm
+  makepkg --nodeps --cleanbuild --noconfirm
 
 # Find the built package
 BUILT_PKG=$(find "$WORKDIR" -name '*.pkg.tar.zst' -type f | head -1)
