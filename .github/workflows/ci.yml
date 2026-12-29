@@ -12,6 +12,21 @@ on:
   # Without this trigger that `uses:` reference is invalid and the whole
   # release workflow fails to parse.
   workflow_call:
+    inputs:
+      # release.yml builds the real bundles in its own tauri-bundles /
+      # tauri-bundle-macos jobs, so it sets this to skip the build matrix
+      # here — otherwise ci-validation would queue a macos-latest runner
+      # that GitHub can capacity-cancel, stalling the whole release.
+      # NB: `github.event_name` is NOT usable for this — inside a called
+      # reusable workflow it reports the *caller's* event (push), never
+      # 'workflow_call' (actions/runner#3146), so an explicit input is the
+      # only reliable signal. Defaults to false: a plain push/PR/dispatch
+      # run still builds all platforms.
+      skip_tauri_build:
+        description: 'Skip the Tauri build matrix (set by release.yml)'
+        required: false
+        type: boolean
+        default: false
   # Manual runs: the only way to exercise the ignored live tests on
   # demand (they also run on pushes to main), e.g. right before cutting
   # a release tag.
@@ -158,13 +173,15 @@ jobs:
   tauri-build:
     name: Tauri build (${{ matrix.platform }})
     needs: [frontend, rust-test]
-    # Skipped entirely when release.yml invokes this workflow via
-    # workflow_call: the release pipeline builds the real bundles in its
-    # own `tauri-bundles` job (and its best-effort `tauri-bundle-macos`
-    # job), so re-building all three platforms inside ci-validation would
-    # only make a release wait on a mac runner for nothing. On push/PR
-    # this still runs normally, macOS included.
-    if: github.event_name != 'workflow_call' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    # Skipped when release.yml calls this workflow with skip_tauri_build:
+    # the release pipeline builds the real bundles in its own
+    # `tauri-bundles` / `tauri-bundle-macos` jobs, so re-building all three
+    # platforms inside ci-validation would only make a release wait on a
+    # mac runner for nothing. `github.event_name` cannot detect the call
+    # (it reports the caller's event, not 'workflow_call'), so the caller
+    # passes this input explicitly. On push/PR/dispatch the input is
+    # unset/false and this still runs normally, macOS included.
+    if: inputs.skip_tauri_build != true && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     strategy:
       fail-fast: false
       matrix:

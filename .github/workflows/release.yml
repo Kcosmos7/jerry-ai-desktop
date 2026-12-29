@@ -27,9 +27,12 @@ jobs:
   ci-validation:
     name: CI validation
     uses: ./.github/workflows/ci.yml
-    # No `with:` here: ci.yml declares no workflow_call inputs. An empty
-    # mapping was invalid; `secrets: inherit` passes the GPG secrets to
-    # the reusable workflow.
+    with:
+      # ci.yml's Tauri build matrix is redundant here (tauri-bundles /
+      # tauri-bundle-macos below build the real artifacts) and its macos
+      # leg can be capacity-cancelled, stalling the release. Skip it.
+      skip_tauri_build: true
+    # `secrets: inherit` passes the GPG secrets to the reusable workflow.
     secrets: inherit
 
   # ---------- Build Tauri bundles for all platforms ----------
