@@ -59,13 +59,21 @@ The `release.yml` workflow triggers on `v*` tag push:
 
 | Stage | Job | Description |
 |-------|-----|-------------|
-| 1 | `ci-validation` | Re-runs full CI (tests, lint, builds) |
-| 2 | `tauri-bundles` | Builds `.deb`, `.AppImage`, `.dmg`, `.msi`, `.tar.gz` for all platforms |
+| 1 | `ci-validation` | Re-runs CI validation (tests, lint, version check — the Tauri build jobs are skipped here; the bundles are built in stage 2) |
+| 2 | `tauri-bundles` | Builds `.deb`, `.AppImage`, `.pacman tar.gz`, `.msi`, `.exe` for Linux + Windows (required) |
+| 2b | `tauri-bundle-macos` | Builds the universal `.dmg` — **best effort**, `continue-on-error`, never gates anything |
 | 3 | `arch-package` | Builds Arch `.pkg.tar.zst` in clean docker chroot |
 | 4 | `arch-validate-sign` | Validates package (`pacman -Qip`), signs if GPG secrets present |
 | 5 | `repo-db` | Generates `jerry-ai.db.tar.zst` + `jerry-ai.files.tar.zst` via `packaging/arch/make-repo.sh` (signed when GPG secrets present) |
 | 6 | `version-json` | Creates `version.json` for update checks (asset URLs point at the stable Pages repo) |
-| 7 | `publish-release` | Creates GitHub Release with all assets, deploys `version.json` **and** the `repo/` pacman directory to GitHub Pages |
+| 7 | `publish-release` | Creates GitHub Release with all required assets, deploys `version.json` **and** the `repo/` pacman directory to GitHub Pages |
+| 8 | `attach-macos-dmg` | After publish: attaches the universal `.dmg` if the mac build produced one — best effort, never gates publish |
+
+> **macOS is best effort for v0.1.0.** The `macos-latest` runner pool is
+> capacity-constrained and can cancel a job with zero steps after ~15 min.
+> The DMG is attached when the macOS runner is available; its absence does
+> not affect Linux/Arch installs or updates (`pacman -Syu` keeps working).
+> Linux, Windows and the Arch package are required and gate the publish.
 
 ### 4. Monitor the Release
 
@@ -116,7 +124,7 @@ Published to GitHub Release `v1.2.3`:
 |----------|-----------|
 | Linux x86_64 | `Jerry_1.2.3_x86_64.tar.gz`, `jerry-ai-desktop-bin-1.2.3-1-x86_64.pkg.tar.zst` (+ `.sig` when signed) |
 | Linux | `Jerry_1.2.3_amd64.deb`, `Jerry_1.2.3_amd64.AppImage` |
-| macOS (Apple Silicon + Intel) | `Jerry_1.2.3_universal.dmg` — one build for both |
+| macOS (Apple Silicon + Intel) | `Jerry_1.2.3_universal.dmg` — one build for both. **Best effort:** DMG attached when the macOS runner is available; absence does not affect Linux/Arch installs or updates |
 | Windows | `Jerry_1.2.3_x64-setup.exe` (NSIS), `Jerry_1.2.3_x64.msi` |
 | Repo DB | `jerry-ai.db.tar.zst`, `jerry-ai.files.tar.zst` (+ `.sig` when signed) |
 | Update check | `version.json` (on GitHub Pages) |

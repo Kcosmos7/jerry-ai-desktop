@@ -158,7 +158,13 @@ jobs:
   tauri-build:
     name: Tauri build (${{ matrix.platform }})
     needs: [frontend, rust-test]
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Skipped entirely when release.yml invokes this workflow via
+    # workflow_call: the release pipeline builds the real bundles in its
+    # own `tauri-bundles` job (and its best-effort `tauri-bundle-macos`
+    # job), so re-building all three platforms inside ci-validation would
+    # only make a release wait on a mac runner for nothing. On push/PR
+    # this still runs normally, macOS included.
+    if: github.event_name != 'workflow_call' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     strategy:
       fail-fast: false
       matrix:

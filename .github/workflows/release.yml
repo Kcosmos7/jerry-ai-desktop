@@ -50,18 +50,11 @@ jobs:
             rust-targets: 'x86_64-unknown-linux-gnu'
             bundles: 'deb,appimage,pacman'
             artifact-name: linux-x86_64
-          # One macOS job for both architectures: `universal-apple-darwin`
-          # merges arm64 + Intel into a single .dmg. Two mac entries in
-          # one matrix queued against the same macos-latest pool and
-          # GitHub cancelled one after ~15 min with zero steps (capacity).
-          # Exactly one macOS job runs per release because of this.
-          # `universal-apple-darwin` is not a rustup target, so the
-          # toolchain step takes the two real triples instead.
-          - platform: 'macos-latest'
-            target: 'universal-apple-darwin'
-            rust-targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
-            bundles: 'dmg'
-            artifact-name: macos-universal
+          # macOS is NOT in this matrix: the macos-latest pool is
+          # capacity-constrained and a mac leg can be cancelled with zero
+          # steps after ~15 min, which would gate the whole publish. The
+          # universal .dmg is built by the best-effort `tauri-bundle-macos`
+          # job below instead — nothing in the publish path needs it.
           - platform: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
             rust-targets: 'x86_64-pc-windows-msvc'
@@ -99,7 +92,7 @@ jobs:
         id: tauri-build
         # Build only: omitting tagName/releaseName/releaseId makes
         # tauri-action skip release creation entirely (documented mode),
-        # so the four matrix jobs can't race each other (or need
+        # so the build jobs can't race each other (or need
         # contents: write) to create the same release. publish-release
         # below is the single place a release is created.
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f  # v1.0.0
@@ -114,6 +107,57 @@ jobs:
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
         with:
           name: ${{ matrix.artifact-name }}
+          path: src-tauri/target/**/bundle/
+          retention-days: 30
+
+  # ---------- macOS universal build (best effort, never gates publish) ----------
+  # Separate from tauri-bundles and absent from every downstream `needs`:
+  # a macos-latest capacity cancel (zero steps after ~15 min) or a build
+  # failure must never keep Arch/CachyOS users from getting the package.
+  # continue-on-error keeps a real build failure from reddening the run;
+  # attach-macos-dmg below uploads the DMG only when this job produced one.
+  tauri-bundle-macos:
+    name: Tauri bundle (macOS universal)
+    needs: ci-validation
+    continue-on-error: true
+    runs-on: macos-latest
+    permissions:
+      # Build + artifact upload only; the release upload happens in
+      # attach-macos-dmg after publish-release has created the release.
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca  # stable branch
+        with:
+          # `universal-apple-darwin` is not a rustup target — the Tauri
+          # CLI synthesises it from these two — so rustup gets the real
+          # triples instead.
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Build Tauri app
+        # Build only (no tagName/releaseName/releaseId): publish-release
+        # is the single place a release is created, so this job needs no
+        # contents: write and cannot race it.
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f  # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          uploadUpdaterJson: false
+          args: --target universal-apple-darwin --bundles dmg
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b  # v4.5.0
+        with:
+          name: macos-universal
           path: src-tauri/target/**/bundle/
           retention-days: 30
 
@@ -353,7 +397,10 @@ jobs:
   # ---------- Publish GitHub Release ----------
   publish-release:
     name: Publish GitHub Release
-    needs: [tauri-bundles, arch-validate-sign, repo-db, version-json]
+    # Deliberately does NOT need tauri-bundle-macos: the macOS DMG is
+    # best effort and is attached by attach-macos-dmg afterwards. A mac
+    # capacity cancel can never skip repo-db, version-json or this job.
+    needs: [ci-validation, tauri-bundles, arch-package, arch-validate-sign, repo-db, version-json]
     runs-on: ubuntu-22.04
     # This job needs write access to create the release and deploy to Pages
     permissions:
@@ -430,7 +477,7 @@ jobs:
 
             **Other Linux:** Download the `.AppImage` or `.deb` from assets.
 
-            **macOS:** Download the `.dmg` from assets — one universal build that runs on both Apple Silicon and Intel Macs.
+            **macOS:** Download the `.dmg` from assets — one universal build that runs on both Apple Silicon and Intel Macs. The DMG is best effort for v0.1.0: it is attached when the macOS runner is available, and its absence does not affect Linux/Arch installs or updates.
 
             **Windows:** Download the `.exe` (NSIS installer) or `.msi` from assets.
 
@@ -490,3 +537,49 @@ jobs:
           enable_jekyll: false
           cname: ''
           full_commit_message: "Deploy version.json + pacman repo for Jerry v${{ needs.version-json.outputs.version }}"
+
+  # ---------- Attach the macOS DMG to the published release ----------
+  # Runs AFTER publish-release so the release exists before we upload to
+  # it (tauri-bundle-macos alone cannot upload — the release is created
+  # here, later). Best effort by design: it needs publish-release, so it
+  # can never gate it, and the mac build itself is already decoupled from
+  # every publish-path job. If the mac runner was capacity-cancelled this
+  # job is skipped (a cancelled `needs` skips downstream); if the mac job
+  # ran but produced no DMG, the steps below warn and exit cleanly. Either
+  # way the Linux/Arch release is already published and unaffected.
+  attach-macos-dmg:
+    name: Attach macOS DMG to release (best effort)
+    needs: [publish-release, tauri-bundle-macos, version-json]
+    # Never let a DMG problem redden an already-published release.
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    permissions:
+      # gh release upload needs write access to the release.
+      contents: write
+    steps:
+      - name: Download macOS DMG artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: macos-universal
+          path: macos-dmg
+        # A missing artifact (mac job failed / was cancelled) must not
+        # fail this job — the next step detects the empty result.
+        continue-on-error: true
+
+      - name: Upload DMG to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.version-json.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG=""
+          if [ -d macos-dmg ]; then
+            DMG=$(find macos-dmg -name '*.dmg' -type f | head -1 || true)
+          fi
+          if [ -z "$DMG" ]; then
+            echo "::warning::No macOS DMG available (runner capacity or build failure) — skipping. The release is already published; Linux/Arch installs and updates are unaffected."
+            exit 0
+          fi
+          echo "Uploading $DMG to release $TAG"
+          gh release upload "$TAG" "$DMG" --clobber
+          echo "✅ macOS DMG attached to $TAG"
