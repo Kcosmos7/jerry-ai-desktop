@@ -1,9 +1,9 @@
 {
-  "version": "0.1.0",
-  "date": "2026-12-29T06:24:26.513390Z",
-  "notes_url": "https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v0.1.0",
+  "version": "0.1.1",
+  "date": "2026-12-29T19:02:02.518496Z",
+  "notes_url": "https://github.com/Kcosmos7/jerry-ai-desktop/releases/tag/v0.1.1",
   "assets": {
-    "arch": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst",
-    "arch_sig": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-0.1.0-1-x86_64.pkg.tar.zst.sig"
+    "arch": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-0.1.1-1-x86_64.pkg.tar.zst",
+    "arch_sig": "https://kcosmos7.github.io/jerry-ai-desktop/repo/jerry-ai-desktop-bin-0.1.1-1-x86_64.pkg.tar.zst.sig"
   }
 }
