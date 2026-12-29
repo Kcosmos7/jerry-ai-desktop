@@ -1727,10 +1727,36 @@
     }
 
     if (message.role === "system") {
-      const bubble = document.createElement("div");
-      bubble.className = "bubble system-bubble";
-      bubble.textContent = message.content;
-      row.appendChild(bubble);
+      // Page context handed to Jerry for a search pick: a compact
+      // reference card — never the full page text, which rides along to
+      // the model instead of the reading column.
+      const card = document.createElement("div");
+      card.className = "ref-card";
+
+      const label = document.createElement("span");
+      label.className = "ref-card-label";
+      label.textContent = message.content.split("\n", 1)[0] || "Page context";
+
+      const titleMatch = /^Title: (.*)$/m.exec(message.content);
+      const name = document.createElement("span");
+      name.className = "ref-card-title";
+      name.textContent = titleMatch ? titleMatch[1] : "";
+      name.hidden = !titleMatch;
+
+      card.append(label, name);
+
+      const addrMatch = /^Address: (.*)$/m.exec(message.content);
+      if (addrMatch) {
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "ref-card-open";
+        open.textContent = "Open page";
+        open.setAttribute("aria-label", `Open ${addrMatch[1]} in your browser`);
+        open.addEventListener("click", () => openExternal(addrMatch[1]));
+        card.appendChild(open);
+      }
+
+      row.appendChild(card);
       return row;
     }
 
@@ -2230,7 +2256,7 @@
     title.textContent = `Web search results for "${escapeHtml(results.query)}" (${results.engine_used})`;
 
     list.innerHTML = results.results.map((r, i) => `
-      <li class="search-result" data-index="${i}" tabindex="0" role="button" aria-label="Open result ${i + 1}: ${escapeHtml(r.title)}">
+      <li class="search-result" data-index="${i}" tabindex="0" role="button" aria-label="Send result ${i + 1} to Jerry: ${escapeHtml(r.title)}">
         <div class="search-result-title">${escapeHtml(r.title)}</div>
         ${r.snippet ? `<div class="search-result-snippet">${escapeHtml(r.snippet)}</div>` : ""}
         <div class="search-result-meta">
@@ -2240,7 +2266,7 @@
       </li>
     `).join("");
 
-    // Wire click handlers for result URLs
+    // Only the small URL text under a result opens the browser.
     for (const link of list.querySelectorAll(".search-result-url")) {
       link.addEventListener("click", (event) => {
         event.preventDefault();
@@ -2249,19 +2275,128 @@
       });
     }
 
-    // Wire click/keyboard handlers for result items (open URL)
+    // Clicking anywhere else on the row sends the result to Jerry: the
+    // query and result go out together and the reply streams back.
     for (const item of list.querySelectorAll(".search-result")) {
-      const url = item.querySelector(".search-result-url")?.getAttribute("data-url");
-      if (!url) continue;
-      const open = () => openExternal(url);
-      item.addEventListener("click", open);
+      const result = results.results[Number(item.dataset.index)];
+      if (!result) continue;
+      const send = () => sendSearchPickToJerry(result);
+      item.addEventListener("click", send);
       item.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          open();
+          send();
         }
       });
     }
+  }
+
+  // Clicking a result sends it to Jerry right away: one message carries the
+  // query and the picked result, the page's full text is fetched and stored
+  // as context, and the reply streams. Only the URL link opens the browser.
+  let searchPickBusy = false;
+
+  async function sendSearchPickToJerry(result) {
+    if (searchPickBusy) return;
+    // The query that produced this result — captured when the search ran
+    // (the composer may have moved on since).
+    const query = (app.searchQuery || $("input")?.value || "").trim();
+    const message =
+      "I picked this search result" +
+      (query ? ` for my search "${query}"` : "") +
+      `:\n\nTitle: ${result.title}\nAddress: ${result.url}\n` +
+      "Read the page and tell me the key points.";
+
+    // Must start from IDLE — same gate as the composer. If a reply is
+    // already in flight, say so instead of silently doing nothing.
+    if (!setAppState(AppState.RECEIVING, { userMessage: message })) {
+      if (app.state !== AppState.IDLE && app.state !== AppState.COMPLETED && app.state !== AppState.ERROR) {
+        toast("Jerry is still working on a reply — try again in a moment.");
+      }
+      return;
+    }
+    searchPickBusy = true;
+
+    // A page can take a while to answer; after a moment say what's happening.
+    const slowFetch = setTimeout(() => toast("Opening that page for Jerry…"), 1500);
+
+    try {
+      if (!app.current) {
+        const conversation = await invoke("new_conversation");
+        app.current = conversation;
+        upsertSummary(conversation);
+      }
+
+      hideSearchPanel();
+      app.searchResults = null;
+      app.searchQuery = null;
+
+      const withPick = await invoke("append_message", {
+        id: app.current.id,
+        role: "user",
+        content: message,
+      });
+      app.current = withPick;
+      upsertSummary(withPick);
+      renderConversation(withPick);
+      renderSidebar();
+
+      // The page's full text is what the model actually reads. If the page
+      // can't be opened, a short note goes in instead so the reply says so
+      // plainly rather than guessing at contents it never saw.
+      let context;
+      try {
+        const page = await invoke("fetch_page_text", { url: result.url });
+        context = buildPageContext(page, result);
+      } catch (error) {
+        console.warn("page fetch failed:", error);
+        context = buildPageContextFailure(result, error);
+      }
+      clearTimeout(slowFetch);
+
+      const withContext = await invoke("append_message", {
+        id: app.current.id,
+        role: "system",
+        content: context,
+      });
+      app.current = withContext;
+      renderConversation(withContext);
+
+      if (hasTauri) await streamReply();
+      else await simulateReply();
+    } catch (error) {
+      setAppState(AppState.ERROR, { error: String(error) });
+      toast(typeof error === "string" ? error : "Jerry couldn't send that message.");
+    } finally {
+      clearTimeout(slowFetch);
+      searchPickBusy = false;
+    }
+  }
+
+  // Context note stored with the conversation. The `Title:` / `Address:`
+  // lines come first — buildMessageRow reads them for the reference card —
+  // then the page text the model needs (Rust appends its own marker when
+  // the page ran past the limit).
+  function buildPageContext(page, result) {
+    const title = String(page.title || result.title || "Web page").slice(0, 200);
+    return (
+      "Page Jerry read\n" +
+      `Title: ${title}\n` +
+      `Address: ${page.url || result.url}\n\n` +
+      page.text
+    );
+  }
+
+  function buildPageContextFailure(result, error) {
+    const reason =
+      typeof error === "string" && error.trim() ? error.trim() : "the page could not be fetched.";
+    return (
+      "Page Jerry could not open\n" +
+      `Title: ${String(result.title || "Web page").slice(0, 200)}\n` +
+      `Address: ${result.url}\n\n` +
+      `Jerry tried to open this page and could not: ${reason} ` +
+      "Tell the user you couldn't read the page — do not guess at its contents."
+    );
   }
 
   // Show/hide search panel
@@ -2410,6 +2545,12 @@
 
   async function handleSend(event) {
     event.preventDefault();
+    // A search pick is mid-flight (its page is still loading) — one
+    // conversation, one reply at a time.
+    if (searchPickBusy) {
+      toast("Jerry is still opening that page.");
+      return;
+    }
     const input = $("input");
     const content = input.value.trim();
     if (!content) return;
@@ -4594,6 +4735,20 @@
             // the URL to the OS, which uses the default browser.
             window.open(args.url, "_blank", "noopener,noreferrer");
             return null;
+          }
+          case "fetch_page_text": {
+            // Preview: a stand-in page so the pick-a-result flow can be
+            // seen end to end without a backend.
+            return {
+              url: args.url,
+              title: "Sample page (browser preview)",
+              text:
+                "This is sample page text standing in for the real page.\n\n" +
+                "In the shipped app Jerry opens the address you picked, reads " +
+                "the whole page, and answers from what it actually says — the " +
+                "title and snippet alone never reach the model.",
+              truncated: false,
+            };
           }
           case "get_voice_assets_status": {
             // Preview: pretend voice assets are ready

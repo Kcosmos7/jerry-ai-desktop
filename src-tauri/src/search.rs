@@ -317,6 +317,263 @@ pub async fn search_web(
     Err(SearchError::AllFailed(last_error))
 }
 
+/// How much page text Jerry takes in as context for one search pick.
+/// ~40k characters is roughly 10k tokens: the whole page for almost every
+/// article, and small enough to leave room in a 20k-token context window.
+const PAGE_TEXT_LIMIT: usize = 40_000;
+/// Hard cap on the response body we're willing to buffer.
+const PAGE_BYTES_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// A web page reduced to the text Jerry can read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageText {
+    /// The address that was fetched.
+    pub url: String,
+    /// The page's `<title>` (or `og:title`); empty when the page has none.
+    pub title: String,
+    /// Readable page text — whitespace-normalized, scripts/styles/nav dropped.
+    pub text: String,
+    /// True when the page ran past `PAGE_TEXT_LIMIT`.
+    pub truncated: bool,
+}
+
+/// Fetch a page and return its readable text, so a picked search result
+/// reaches the model as real content instead of a title and a snippet.
+///
+/// Errors are plain language on purpose: the frontend shows them as-is.
+pub async fn fetch_page_text(raw_url: &str) -> Result<PageText, String> {
+    let url = reqwest::Url::parse(raw_url.trim())
+        .map_err(|_| "That page address isn't a valid link.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Jerry can only open web pages (http and https links).".into());
+    }
+
+    let mut response = HTTP_CLIENT
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("Couldn't reach that page: {}", reach_reason(&e)))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "That page answered with an error (HTTP {}).",
+            status.as_u16()
+        ));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("text/html") && !content_type.contains("application/xhtml") {
+        return Err(
+            "That link isn't a page Jerry can read — it looks like a file or download.".into(),
+        );
+    }
+    if response
+        .content_length()
+        .map(|len| len > PAGE_BYTES_LIMIT)
+        .unwrap_or(false)
+    {
+        return Err("That page is too big for Jerry to read in one go.".into());
+    }
+
+    // Buffer in chunks so a page that lies about its size still can't eat RAM.
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Couldn't read that page: {}", reach_reason(&e)))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > PAGE_BYTES_LIMIT {
+            return Err("That page is too big for Jerry to read in one go.".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let html = String::from_utf8_lossy(&body);
+    let (title, text, truncated) = extract_page_text(&html);
+    if text.trim().is_empty() {
+        return Err("That page didn't contain any readable text.".into());
+    }
+
+    Ok(PageText {
+        url: url.to_string(),
+        title,
+        text,
+        truncated,
+    })
+}
+
+/// Shorten a reqwest failure into a clause that finishes the frontend's
+/// "Couldn't reach that page: …" sentence in words a non-technical user reads.
+fn reach_reason(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        "it took too long to answer".into()
+    } else if error.is_connect() {
+        "the site couldn't be reached".into()
+    } else if error.is_decode() {
+        "the page came through garbled".into()
+    } else {
+        "the request failed".into()
+    }
+}
+
+/// Pull the readable text out of a page: the `<title>` plus the body's
+/// prose, with scripts, styles, navigation and menus dropped.
+fn extract_page_text(html: &str) -> (String, String, bool) {
+    let document = Html::parse_document(html);
+
+    let mut title = String::new();
+    if let Ok(selector) = Selector::parse("title") {
+        if let Some(element) = document.select(&selector).next() {
+            title = collapse_spaces(&extract_text(&element));
+        }
+    }
+    if title.is_empty() {
+        if let Ok(selector) = Selector::parse("meta[property=\"og:title\"]") {
+            if let Some(element) = document.select(&selector).next() {
+                title = collapse_spaces(element.value().attr("content").unwrap_or(""));
+            }
+        }
+    }
+    if title.chars().count() > 200 {
+        title = title.chars().take(200).collect::<String>() + "…";
+    }
+
+    // Prefer the page's main content when it has one — that skips headers,
+    // footers and sidebars in a single step.
+    let mut root = None;
+    if let Ok(selector) = Selector::parse("main, article, [role=main]") {
+        root = document.select(&selector).next();
+    }
+    if root.is_none() {
+        if let Ok(selector) = Selector::parse("body") {
+            root = document.select(&selector).next();
+        }
+    }
+
+    let mut raw = String::new();
+    match root {
+        Some(element) => collect_text(&element, &mut raw),
+        None => collect_text(&document.root_element(), &mut raw),
+    }
+
+    let mut text = normalize_text(&raw);
+    let mut truncated = false;
+    if text.chars().count() > PAGE_TEXT_LIMIT {
+        text = text.chars().take(PAGE_TEXT_LIMIT).collect::<String>();
+        text.push_str(
+            "\n\n[Jerry stopped reading this page here — it continues beyond this point.]",
+        );
+        truncated = true;
+    }
+    (title, text, truncated)
+}
+
+/// Tags whose content is never prose — never sent to the model.
+const DROP_TAGS: &[&str] = &[
+    "script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "head",
+];
+
+/// Tags that begin a new paragraph of output.
+const BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "dd",
+    "details",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "main",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "ul",
+];
+
+/// Walk the subtree appending text; block boundaries become blank lines so
+/// `normalize_text` can rebuild paragraphs. Scripts, styles and navigation
+/// are skipped entirely.
+fn collect_text(element: &scraper::ElementRef, out: &mut String) {
+    for child in element.children() {
+        match child.value() {
+            scraper::Node::Text(text) => out.push_str(text),
+            scraper::Node::Element(_) => {
+                let Some(child_element) = scraper::ElementRef::wrap(child) else {
+                    continue;
+                };
+                let tag = child_element.value().name();
+                if DROP_TAGS.contains(&tag) {
+                    continue;
+                }
+                if BLOCK_TAGS.contains(&tag) && !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                collect_text(&child_element, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collapse the raw walk into clean paragraphs: trim each line, rejoin
+/// wrapped lines, and separate blocks with a blank line.
+fn normalize_text(raw: &str) -> String {
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in raw.split('\n') {
+        let clean = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(&clean);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs.join("\n\n")
+}
+
+fn collapse_spaces(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +751,146 @@ mod tests {
                 "fallback handed back a tracking redirect: {}",
                 resp.results[0].url
             );
+        }
+    }
+
+    /// A one-shot HTTP/1.1 server for a single canned response, so the
+    /// page fetch can be exercised without touching the network.
+    fn serve_once(content_type: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    content_type,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}/page")
+    }
+
+    #[test]
+    fn page_text_takes_title_and_prose() {
+        let html = r##"<!doctype html>
+<html><head><title>  Rust &amp; Friends  </title>
+<script>var x = "never sent";</script></head>
+<body><nav>Home About Contact</nav>
+<main><h1>Rust &amp; Friends</h1>
+<p>First paragraph about the language.</p>
+<p>Second paragraph, <a href="#">a link</a> inline.</p>
+</main></body></html>"##;
+        let (title, text, truncated) = extract_page_text(html);
+        assert_eq!(title, "Rust & Friends");
+        assert!(!truncated);
+        assert!(
+            text.contains("First paragraph about the language."),
+            "{text}"
+        );
+        assert!(text.contains("Second paragraph, a link inline."), "{text}");
+        assert!(
+            !text.contains("never sent"),
+            "script content leaked: {text}"
+        );
+    }
+
+    #[test]
+    fn page_text_drops_scripts_styles_and_nav_without_main() {
+        let html = r#"<html><head><title>T</title></head>
+<body><nav>Menu links here</nav><style>p{color:red}</style>
+<p>Visible text.</p><script>alert(1)</script></body></html>"#;
+        let (_, text, _) = extract_page_text(html);
+        assert!(text.contains("Visible text."), "{text}");
+        assert!(!text.contains("Menu links here"), "nav leaked: {text}");
+        assert!(!text.contains("alert(1)"), "script leaked: {text}");
+        assert!(!text.contains("color:red"), "style leaked: {text}");
+    }
+
+    #[test]
+    fn page_text_prefers_main_over_the_whole_body() {
+        let html = r#"<html><head><title>Doc</title></head>
+<body><header>Site header noise</header>
+<main><p>The article itself.</p></main>
+<footer>Site footer noise</footer></body></html>"#;
+        let (_, text, _) = extract_page_text(html);
+        assert!(text.contains("The article itself."), "{text}");
+        assert!(!text.contains("Site header noise"), "header leaked: {text}");
+        assert!(!text.contains("Site footer noise"), "footer leaked: {text}");
+    }
+
+    #[test]
+    fn page_text_stops_at_the_limit_and_says_so() {
+        let long = "word ".repeat(PAGE_TEXT_LIMIT / 4 + 100);
+        let html = format!("<html><body><p>{long}</p></body></html>");
+        let (_, text, truncated) = extract_page_text(&html);
+        assert!(truncated, "a page past the limit must report it");
+        assert!(
+            text.contains("Jerry stopped reading this page here"),
+            "the truncation must be visible to the model"
+        );
+        assert!(
+            text.chars().count() <= PAGE_TEXT_LIMIT + 120,
+            "text ran past the limit: {} chars",
+            text.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_page_text_only_opens_web_pages() {
+        let err = fetch_page_text("ftp://example.com/file").await.unwrap_err();
+        assert!(err.contains("http"), "{err}");
+        let err = fetch_page_text("not a url at all").await.unwrap_err();
+        assert!(err.contains("valid link"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_page_text_reads_a_local_page() {
+        const BODY: &str = r#"<html><head><title>Local Test Page</title></head>
+<body><main><p>hello from the local server</p></main></body></html>"#;
+        let base = serve_once("text/html; charset=utf-8", BODY);
+        let page = fetch_page_text(&base).await.expect("local page fetch");
+        assert_eq!(page.title, "Local Test Page");
+        assert!(page.text.contains("hello from the local server"));
+        assert!(!page.truncated);
+        assert_eq!(page.url, base);
+    }
+
+    #[tokio::test]
+    async fn fetch_page_text_refuses_files_and_downloads() {
+        let base = serve_once("application/pdf", "%PDF-1.4 not a page");
+        let err = fetch_page_text(&base).await.unwrap_err();
+        assert!(err.contains("file or download"), "{err}");
+    }
+
+    /// Opt-in: reads a real page off the network, the way a picked search
+    /// result does in the app. Unreachable networks skip, not fail.
+    #[tokio::test]
+    #[ignore]
+    async fn live_page_fetch_reads_a_real_page() {
+        match fetch_page_text("https://doc.rust-lang.org/book/").await {
+            Ok(page) => {
+                assert!(!page.title.is_empty(), "a real page has a title");
+                assert!(
+                    page.text.len() > 500,
+                    "expected real prose, got {} bytes",
+                    page.text.len()
+                );
+                println!(
+                    "live page: \"{}\" — {} chars, truncated={}",
+                    page.title,
+                    page.text.chars().count(),
+                    page.truncated
+                );
+            }
+            Err(err) => println!("skipping live_page_fetch: page unreachable ({err})"),
         }
     }
 }

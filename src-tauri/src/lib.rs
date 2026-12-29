@@ -1030,6 +1030,14 @@ async fn search_web_cmd(
         .map_err(|e| e.to_string())
 }
 
+/// Fetch a page and return its readable text, so a picked search result is
+/// sent to the model as the real page content instead of a title/snippet.
+/// Errors are plain language — the frontend shows them as-is.
+#[tauri::command]
+async fn fetch_page_text(url: String) -> Result<search::PageText, String> {
+    search::fetch_page_text(&url).await
+}
+
 /// Check for updates by querying version.json (GitHub Pages) with fallback
 /// to GitHub Releases API. Returns update info or current version if no update.
 #[tauri::command]
@@ -1267,6 +1275,7 @@ pub fn run() {
             open_external_link,
             check_update,
             search_web_cmd,
+            fetch_page_text,
             voice::get_voice_assets_status,
             voice::synthesize_voice,
             voice::speak_voice,
