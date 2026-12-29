@@ -615,5 +615,9 @@ jobs:
             exit 0
           fi
           echo "Uploading $DMG to release $TAG"
-          gh release upload "$TAG" "$DMG" --clobber
+          # This job does not check out the repo, so gh cannot infer the
+          # repository from a .git in cwd ("failed to run git: not a git
+          # repository"). Point it at GITHUB_REPOSITORY explicitly — the
+          # same fix the auto-rerun workflow needed.
+          gh release upload "$TAG" "$DMG" --clobber -R "$GITHUB_REPOSITORY"
           echo "✅ macOS DMG attached to $TAG"
