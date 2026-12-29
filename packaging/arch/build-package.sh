@@ -73,6 +73,7 @@ fi
 
 # Build package in clean chroot using docker
 echo "🏗️  Building package in clean chroot..."
+ORIGINAL_DIR="$(pwd)"
 cd "$WORKDIR"
 
 # The archive builds without a single system write: the base-devel image
@@ -101,8 +102,11 @@ if [ -z "$BUILT_PKG" ] || [ ! -f "$BUILT_PKG" ]; then
   exit 1
 fi
 
-# Copy to current directory
-cp "$BUILT_PKG" "./$FINAL_PKG"
+# Copy the built package out of the workdir back to the caller's
+# working directory. Everything after this section uses relative
+# paths, so the caller's cwd must be restored first.
+cp "$BUILT_PKG" "$ORIGINAL_DIR/$FINAL_PKG"
+cd "$ORIGINAL_DIR"
 echo "✅ Package built: $FINAL_PKG"
 
 # Verify package
