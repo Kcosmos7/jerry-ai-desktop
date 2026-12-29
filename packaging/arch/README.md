@@ -214,12 +214,12 @@ The pacman repository consists of:
 ```ini
 [jerry-ai]
 Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
-SigLevel = Optional TrustAll
+SigLevel = Optional
 ```
 
 > **Note**: The `Server` is the **stable GitHub Pages URL** — the release workflow republishes the repo database and packages there on every tag, so one entry serves all versions (`pacman -Syu` picks up each new release). `$repo`/version-specific GitHub Releases URLs do not work: Releases does not serve the bare `jerry-ai.db` file pacman fetches.
 >
-> **`SigLevel = Optional TrustAll` is scoped to unsigned releases** — it is what lets pacman accept a repository that has no signature to check, which is the case through v0.1.0 (no key exists yet). Once a signing key is created and published, replace it with `SigLevel = Required` and import the key for strict checking; each release's notes say which state applies.
+> **`SigLevel = Optional` is scoped to unsigned releases** — it is what lets pacman accept a repository that has no signature to check (pacman.conf(5): with `Optional`, "absence of a signature is not an error"), which is the case through v0.1.0 (no key exists yet). Verified against the live repo: `pacman -Sy` syncs it and `pacman -Si jerry-ai-desktop-bin` resolves with no key imported. Once a signing key is created and published, replace it with `SigLevel = Required` and import the key for strict checking; each release's notes say which state applies.
 
 ### Importing the Signing Key (once a key exists)
 

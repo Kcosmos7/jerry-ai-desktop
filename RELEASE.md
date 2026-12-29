@@ -131,9 +131,10 @@ Published to GitHub Release `v1.2.3`:
 | Pacman repo | `repo/` on GitHub Pages — **stable install URL** `https://kcosmos7.github.io/jerry-ai-desktop/repo` (repo DB + packages; this is what `/etc/pacman.conf` points at) |
 
 > **Signature status (v0.1.0):** no signing key exists yet, so the `.sig` files above are not
-> produced and `SigLevel = Optional TrustAll` is what makes the repository installable. Both
-> flip automatically once `GPG_PRIVATE_KEY`/`GPG_PASSPHRASE` are configured — then the release
-> notes tell users to verify, and `SigLevel = Required` becomes the right setting.
+> produced and `SigLevel = Optional` is what makes the repository installable (pacman.conf(5):
+> with `Optional`, absence of a signature is not an error). Both flip automatically once
+> `GPG_PRIVATE_KEY`/`GPG_PASSPHRASE` are configured — then the release notes tell users to
+> verify, and `SigLevel = Required` becomes the right setting.
 
 ---
 

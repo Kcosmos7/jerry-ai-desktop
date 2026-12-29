@@ -129,14 +129,16 @@ gh workflow run release.yml -f version=X.Y.Z
 # Add repository to /etc/pacman.conf — stable URL, set once, never edited again
 [jerry-ai]
 Server = https://kcosmos7.github.io/jerry-ai-desktop/repo
-SigLevel = Optional TrustAll
+SigLevel = Optional
 
 # Install (every future release arrives via the usual -Syu)
 sudo pacman -Syu jerry-ai-desktop-bin
 ```
 
 No key import: releases through **v0.1.0 are unsigned** (no signing key exists yet), which is
-exactly what `SigLevel = Optional TrustAll` permits. When a key is created, commit its public
+exactly what `SigLevel = Optional` permits — pacman.conf(5): with `Optional`, "absence of a
+signature is not an error" (verified against the live unsigned repo: `pacman -Sy` syncs it and
+`pacman -Si jerry-ai-desktop-bin` resolves, exit 0). When a key is created, commit its public
 half as `jerry-ai-desktop.pub`, switch that line to `SigLevel = Required`, and tell users to
 import the key — the release notes for each version state which applies.
 

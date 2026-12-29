@@ -3,7 +3,8 @@
 > **Status (v0.1.0):** the signing steps in this document (GPG key, `GPG_PRIVATE_KEY` /
 > `GPG_PASSPHRASE` secrets, `jerry-ai-desktop.pub` in the repo) have **not** been done — no
 > key exists yet. Releases are therefore unsigned, install docs tell users so, and
-> `SigLevel = Optional TrustAll` is what makes the repository installable. When you create
+> `SigLevel = Optional` is what makes the repository installable (pacman.conf(5): with
+> `Optional`, absence of a signature is not an error). When you create
 > and back up a key, walk this document end to end: it is the procedure for exactly that.
 
 This document describes the GitHub repository configuration required for the Jerry AI Desktop release pipeline.
@@ -84,7 +85,7 @@ The `repo/` URL is what users put in `/etc/pacman.conf` — it is
 **stable across releases** (no version segment), so `pacman -Syu`
 picks up every new release without editing the config again. See
 `docs/installation.md` for the exact block, including
-`SigLevel = Optional TrustAll`.
+`SigLevel = Optional`.
 
 ---
 
