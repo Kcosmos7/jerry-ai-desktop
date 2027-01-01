@@ -4545,6 +4545,18 @@
           closeAdvanced();
         } else if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
           closeDownloadPopup();
+        } else if (app.mode === "voice" && voiceAgent.running && window.JerryVoice) {
+          // Escape interrupts Jerry: mid-speech/mid-thought → cut the
+          // speech and listen again; already listening → step back to
+          // standby; waiting on the wake word → turn the agent off.
+          // (Only reached when no menu/dialog is open above it — the
+          // branches above keep priority.)
+          const vp = window.JerryVoice.getPhase();
+          if (vp === "standby") {
+            stopVoiceAgent();
+          } else if (["speaking", "thinking", "searching", "listening"].includes(vp)) {
+            invoke("voice_agent_interrupt").catch(() => {});
+          }
         }
         return;
       }
@@ -5217,6 +5229,14 @@
           }
           case "stop_voice_agent":
             mockVoiceStop();
+            return null;
+          case "voice_agent_interrupt":
+            // Preview: an interrupted turn drops straight back to
+            // listening, like the real barge-in.
+            mockVoiceClear();
+            if (mockVoice.channel && typeof mockVoice.channel.onmessage === "function") {
+              mockVoice.channel.onmessage({ event: "state", state: "listening" });
+            }
             return null;
           case "voice_agent_talk":
             if (!mockVoice.running) {

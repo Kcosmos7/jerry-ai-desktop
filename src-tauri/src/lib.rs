@@ -1272,6 +1272,24 @@ fn stop_voice_agent(state: State<'_, AppState>) {
     }
 }
 
+/// Escape pressed: interrupt Jerry — cut the speech, cancel the turn,
+/// and listen again (or step back to standby when already listening).
+#[tauri::command]
+fn voice_agent_interrupt(state: State<'_, AppState>) -> Result<(), String> {
+    let _key = state.unlocked_key()?;
+    let slot = state
+        .voice_agent
+        .lock()
+        .map_err(|_| "Jerry's internal state hiccuped. Please try again.".to_string())?;
+    match slot.as_ref() {
+        Some(handle) => handle
+            .cmd_tx
+            .send(voice::agent::AgentCmd::Interrupt)
+            .map_err(|_| "The voice agent stopped running. Start it again.".to_string()),
+        None => Err("The voice agent isn't running.".to_string()),
+    }
+}
+
 /// The Talk button: enter Listening without a wake word. Works before
 /// any wake model exists — the feature is usable out of the box.
 #[tauri::command]
@@ -1428,6 +1446,7 @@ pub fn run() {
             voice::cancel_voice_download,
             start_voice_agent,
             stop_voice_agent,
+            voice_agent_interrupt,
             voice_agent_talk,
             get_voice_agent_status,
             ensure_stt_assets,

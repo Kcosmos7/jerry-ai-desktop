@@ -71,6 +71,9 @@ pub enum Trigger {
     Error,
     /// The user (or the frontend switching back to Chat) stopped the agent.
     Stop,
+    /// The user pressed Escape to interrupt Jerry mid-thought or
+    /// mid-sentence: cut the speech, cancel the turn, and listen again.
+    Interrupt,
 }
 
 /// The single transition path. `None` means the trigger is illegal in the
@@ -83,6 +86,13 @@ pub fn transition(current: VoiceState, trigger: Trigger) -> Option<VoiceState> {
         (Listening, FinalTranscript) => Some(Thinking),
         (Thinking, ReplyStarted) => Some(Speaking),
         (Speaking, ReplyFinished) => Some(Listening),
+
+        // Escape barge-in: Jerry stops talking/thinking and listens
+        // again — never from Standby (nothing to interrupt) or
+        // Listening (the core steps back to Standby instead; see
+        // AgentCore::on_interrupt).
+        (Thinking, Interrupt) => Some(Listening),
+        (Speaking, Interrupt) => Some(Listening),
 
         (Listening, Timeout) => Some(Standby),
         (Speaking, Timeout) => Some(Standby),
@@ -229,6 +239,22 @@ mod tests {
             t(VoiceState::Thinking, Trigger::ReplyEmpty),
             Some(VoiceState::Standby)
         );
+    }
+
+    #[test]
+    fn interrupt_returns_to_listening_from_thinking_and_speaking() {
+        assert_eq!(
+            t(VoiceState::Thinking, Trigger::Interrupt),
+            Some(VoiceState::Listening)
+        );
+        assert_eq!(
+            t(VoiceState::Speaking, Trigger::Interrupt),
+            Some(VoiceState::Listening)
+        );
+        // Nothing to interrupt while idle; Listening steps back via Stop
+        // instead (the core's choice, not the machine's).
+        assert_eq!(t(VoiceState::Standby, Trigger::Interrupt), None);
+        assert_eq!(t(VoiceState::Listening, Trigger::Interrupt), None);
     }
 
     #[test]

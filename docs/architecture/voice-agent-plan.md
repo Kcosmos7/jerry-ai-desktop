@@ -411,3 +411,38 @@ exists; wiring chat to persist and show reasoning (a `reasoning` field on
 self-contained task. Voice turns deliberately do not persist reasoning in
 v1 — the conversation keeps the question and the spoken answer.
 - **BUG #5, from live testing (2027-01-01, same day): the TTS hand-off raced itself.** Three compounding faults, visible in one log excerpt: (a) sentences were handed to the TTS worker LLM-fast, and the worker's designed "say this now" cut-over chopped every sentence but the last to a fragment (`Stopped` in a row); (b) a punctuation-only sentence reached the synthesizer, failed ("nothing to synthesize"), and the failure path killed the whole turn mid-stream — *and* latched the shared cancel flag, which no code path ever reset, poisoning later turns; (c) a deferred sentence still in the worker played *after* that stop, which read as Jerry reverting to the previous answer while generating the next. Fixes: a **single-flight speech queue** in the runner (next sentence launches only on the previous one's done; stop drops pending with synthesized outcomes; teardown stops the worker), a wordless-sentence filter (alphanumeric check in the core, empty-text guard in the sink), failed sentences are now reported and **skipped** rather than fatal, the cancel flag resets at every turn spawn, and generation events emit only while a turn is live. The worker's cut-over semantics stay — they are the chat UI's speaker-button behavior; the agent simply never gives it two lines at once.
+
+---
+
+## 15. Interrupt (Escape) + search reliability + brevity (2027-01-01)
+
+Three live-test findings, fixed together:
+
+- **Escape barge-in.** `voice_agent_interrupt` → `AgentCore::on_interrupt`:
+  Thinking/Speaking → cut speech, cancel turn, back to Listening behind
+  the speaker-tail shield (new `Trigger::Interrupt` edges in `state.rs`);
+  Listening → Standby; Standby → the frontend turns the agent off. The
+  frontend slots the interrupt into the existing Escape unwind chain
+  (after menus/dialogs, so Esc still closes those first) and asks
+  `voice.js` for the current phase via `getPhase()`.
+- **The model must actually search.** Live failure: asked to "search the
+  web", LFM3-VL disclaimed internet access and answered from memory at
+  length. Two layers now: (a) the voice system prompt states plainly
+  that web search IS available via `SEARCH:` and forbids disclaimers;
+  (b) an **explicit-request trigger** (`explicit_search_query` —
+  "search the web", "look it up", "google …", …) makes `RealTurn::turn`
+  go straight to the lookup, skipping the model's discretion entirely.
+  A `Signal::Searching` keeps the stage's searching phase honest on
+  this path too.
+- **The lookup synthesizes AI-overview style.** `lookup_context` gathers
+  the top 3 results (titles + snippets) plus the top page's text and
+  instructs a ≤3-sentence spoken synthesis — the local equivalent of
+  Google's AI Overview (the `gemini-search` MCP wraps Google AI Mode
+  behind a token end users can't have, and Jerry's no-cloud-APIs rule
+  bars that route regardless; tested 2027-01-01: `no_token` in this
+  environment).
+- **Brevity is enforced in depth:** the prompt caps replies at ~3 short
+  sentences / ~50 words (2–3 points max even for "techniques" asks, no
+  markdown structures ever), and every voice request carries
+  `max_tokens: 240` so a rambling list stops at the engine even if the
+  model ignores the prompt.

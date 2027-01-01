@@ -367,6 +367,9 @@
     init,
     renderStatus,
     handleEvent,
+    // The stage's current phase — app.js's Escape handling asks here
+    // what "interrupt" should mean right now.
+    getPhase: () => phase,
     starting,
     ready,
     stopped,

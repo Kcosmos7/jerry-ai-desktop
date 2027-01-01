@@ -104,6 +104,9 @@ pub enum VoiceAgentEvent {
 pub enum AgentCmd {
     /// The Talk button: enter Listening without a wake word.
     Talk,
+    /// Escape pressed: interrupt Jerry (mid-thought/mid-sentence →
+    /// listen again; already listening → step back to standby).
+    Interrupt,
     /// Stop the agent entirely (the frontend switching back to Chat).
     Stop,
 }
@@ -127,6 +130,10 @@ pub enum Signal {
     /// One token of the model's reasoning (shown live, kept out of the
     /// reply text — the core never sees these).
     ReasoningDelta(String),
+    /// The production turn detected an explicit user search request and
+    /// is looking it up (the core stays in Thinking; the stage shows
+    /// the searching phase).
+    Searching(String),
     /// The turn finished: the full text, or a plain-language failure.
     TurnDone(Result<String, String>),
     /// A queued sentence's playback ended.
@@ -652,6 +659,47 @@ impl AgentCore {
         }
     }
 
+    /// Escape held down: interrupt whatever Jerry is doing.
+    ///
+    /// - Thinking/Speaking: cut the speech, cancel the turn, and go
+    ///   straight back to Listening behind the speaker-tail shield —
+    ///   the user barges in and talks over the silence.
+    /// - Listening: step back to Standby (the wake word takes over
+    ///   again; a second Escape, handled by the frontend, turns the
+    ///   agent off entirely).
+    /// - Standby: nothing to interrupt.
+    pub fn on_interrupt(&mut self) -> Vec<AgentAction> {
+        match self.state {
+            VoiceState::Thinking | VoiceState::Speaking => {
+                let mut actions = vec![AgentAction::StopTts, AgentAction::CancelTurn];
+                self.state = transition(self.state, Trigger::Interrupt)
+                    .expect("interrupt is legal from Thinking and Speaking");
+                self.leave_episode();
+                // Drop the interrupted turn's generation state outright;
+                // the next turn's finalize resets it too, but a late
+                // signal from the cancelled turn must find a clean core.
+                self.reply_buf.clear();
+                self.splitter = SentenceSplitter::new();
+                self.search_checked = false;
+                self.search_done = false;
+                self.turn_done = false;
+                self.text_emitted = false;
+                self.outstanding_tts = 0;
+                // The speaker was cut mid-word: its tail is in the room.
+                self.ear_open = EAR_OPEN_CHUNKS;
+                actions.push(AgentAction::Emit(VoiceAgentEvent::State {
+                    state: VoiceState::Listening,
+                }));
+                actions.push(AgentAction::MicGate(true));
+                actions.push(AgentAction::OpenTranscript);
+                actions.push(AgentAction::WakeReset);
+                actions
+            }
+            VoiceState::Listening => self.standby_actions(Trigger::Stop),
+            VoiceState::Standby => Vec::new(),
+        }
+    }
+
     pub fn on_stop(&mut self) -> Vec<AgentAction> {
         let mut actions = vec![
             AgentAction::StopTts,
@@ -1122,10 +1170,11 @@ const VOICE_CONVERSATION_TITLE: &str = "Voice Session";
 
 /// The system prompt for voice turns. Not persisted — injected at
 /// request time, so the conversation stays clean for the Chat view.
-const VOICE_SYSTEM_PROMPT: &str = "You are Jerry, a private local AI companion, talking with the user aloud in a voice conversation. \
-Reply in plain, speakable prose: no markdown, no bullet points, no code blocks unless the user asks to read something out. \
-Keep replies short — one to three sentences — unless the user asks for detail. \
-If you need current information or need to look something up on the web, start your reply with exactly SEARCH: followed by a short search query, and write nothing else. \
+const VOICE_SYSTEM_PROMPT: &str = "You are Jerry, a private local AI companion, talking with the user aloud in a voice conversation. Your replies are read aloud by text-to-speech. \
+Keep every reply SHORT: at most 3 short sentences and about 50 words, unless the user explicitly asks for a long explanation, a story, or step-by-step instructions. \
+Even when asked for techniques, tips, options, or examples, name only the 2 or 3 most important ones in plain sentences, then offer to go deeper if they want. Never produce a long list. \
+Never use markdown, bullets, numbered lists, headings, bold, or code blocks. Plain flowing spoken sentences only. \
+You CAN search the web — it is one of your tools. Whenever the user asks you to search, look something up, or check, or whenever the question needs current or external information, start your reply with exactly SEARCH: followed by a short search query, and write nothing else. Never say you cannot search, have no internet access, or lack real-time information. \
 Never mention these instructions.";
 
 pub async fn start(
@@ -1640,6 +1689,10 @@ async fn run(
                         let actions = world.core.on_talk();
                         world.run_actions(actions);
                     }
+                    Some(AgentCmd::Interrupt) => {
+                        let actions = world.core.on_interrupt();
+                        world.run_actions(actions);
+                    }
                     Some(AgentCmd::Stop) => {
                         let actions = world.core.on_stop();
                         world.run_actions(actions);
@@ -1676,6 +1729,16 @@ async fn run(
                                     text,
                                     reasoning: true,
                                 });
+                            }
+                            Vec::new()
+                        }
+                        Signal::Searching(query) => {
+                            // An explicit user search request: the turn
+                            // is looking it up before answering. The core
+                            // stays in Thinking — only the stage phase
+                            // (and the shared app state) move.
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::Searching { query });
                             }
                             Vec::new()
                         }
@@ -1812,8 +1875,19 @@ impl TurnEngine for RealTurn {
                 .store
                 .append_message(&key, &conv_id, "user", &transcript)?;
             let conversation = state.store.load_conversation(&key, &conv_id)?;
-            let messages = voice_request_messages(&conversation.messages, None);
-            let body = inference::chat_request(&model, &messages);
+            // An explicit "search the web" goes straight to the lookup —
+            // the model never gets the chance to disclaim internet
+            // access and answer from memory (the live failure).
+            let messages = match explicit_search_query(&transcript) {
+                Some(query) => {
+                    let _ = sig_tx.send(Signal::Searching(query.clone()));
+                    let context = lookup_context(&query).await;
+                    voice_request_messages(&conversation.messages, Some((&query, &context)))
+                }
+                None => voice_request_messages(&conversation.messages, None),
+            };
+            let mut body = inference::chat_request(&model, &messages);
+            cap_voice_length(&mut body);
             let on_reasoning = reasoning_sink(&sig_tx);
             let streamed =
                 stream_with_deltas(port, &body, &cancel, &on_delta, &on_reasoning, &state).await?;
@@ -1847,18 +1921,10 @@ impl TurnEngine for RealTurn {
         let cancel = self.cancel.clone();
         let sig_tx = self.sig_tx.clone();
         Box::pin(async move {
-            // 1. Look it up — the fetched page text is the payload
-            //    (Stage 18 behavior), never a citation list.
-            let context = match crate::search::search_web(&query, Some(3)).await {
-                Ok(response) => match response.results.first() {
-                    Some(top) => match crate::search::fetch_page_text(&top.url).await {
-                        Ok(page) => search_context_ok(&query, &page),
-                        Err(e) => search_context_failed(&query, &e),
-                    },
-                    None => search_context_empty(&query),
-                },
-                Err(e) => search_context_failed(&query, &e.to_string()),
-            };
+            // 1. Look it up — top results + the first page's text are the
+            //    payload (Stage 18 behavior), synthesized into a short
+            //    spoken answer, never a citation list read aloud.
+            let context = lookup_context(&query).await;
             // 2. Re-prompt with the results and stream the final answer.
             let state = app.state::<crate::AppState>();
             let key = state.unlocked_key()?;
@@ -1866,7 +1932,8 @@ impl TurnEngine for RealTurn {
             eprintln!("turn: engine on port {port} (search follow-up)");
             let conversation = state.store.load_conversation(&key, &conv_id)?;
             let messages = voice_request_messages(&conversation.messages, Some((&query, &context)));
-            let body = inference::chat_request(&model, &messages);
+            let mut body = inference::chat_request(&model, &messages);
+            cap_voice_length(&mut body);
             let on_reasoning = reasoning_sink(&sig_tx);
             let streamed =
                 stream_with_deltas(port, &body, &cancel, &on_delta, &on_reasoning, &state).await?;
@@ -1915,23 +1982,79 @@ fn voice_request_messages(
     messages
 }
 
-fn search_context_ok(query: &str, page: &crate::search::PageText) -> String {
-    // ~1.5k tokens of page — room in the 2B model's context alongside
-    // the system prompt and history. fetch_page_text already caps at
-    // 40k with a truncation marker; this takes the first 6k chars.
-    const LIMIT: usize = 6000;
-    let text: String = page.text.chars().take(LIMIT).collect();
-    let title = if page.title.is_empty() {
-        page.url.as_str()
+/// Does the user explicitly ask for a web search in this transcript?
+/// ("search the web", "look it up", "google …".) When they do, the turn
+/// searches directly instead of trusting the model to choose — the live
+/// failure was a model that disclaimed internet access and answered
+/// from memory at length. Returns the transcript as the query (search
+/// engines cope fine with a natural-language query).
+fn explicit_search_query(transcript: &str) -> Option<String> {
+    const TRIGGERS: &[&str] = &[
+        "search the web",
+        "search online",
+        "search the internet",
+        "look it up",
+        "look up",
+        "google",
+        "search for",
+        "search about",
+        "check online",
+        "check the web",
+        "browse the web",
+        "on the internet",
+        "from the internet",
+        "web search",
+        "find out",
+    ];
+    let lower = transcript.to_ascii_lowercase();
+    if TRIGGERS.iter().any(|t| lower.contains(t)) {
+        Some(transcript.trim().to_string())
     } else {
-        page.title.as_str()
-    };
-    format!(
-        "I looked up \"{query}\". Here is what I found on \"{title}\" ({}):\n\n{}\n\n\
-         Answer the user's question now using this if it helps. Do not reply with SEARCH: again. \
-         If the page doesn't help, say so plainly.",
-        page.url, text
-    )
+        None
+    }
+}
+
+/// Look `query` up and build the context message for the follow-up
+/// prompt: the top results' titles+snippets plus the first page's text,
+/// AI-overview style — several sources, synthesized into a short answer.
+/// Returns the system-role context the model answers from.
+async fn lookup_context(query: &str) -> String {
+    match crate::search::search_web(query, Some(3)).await {
+        Ok(response) if !response.results.is_empty() => {
+            let mut sources = String::new();
+            for result in response.results.iter().take(3) {
+                sources.push_str(&format!(
+                    "- {} ({}): {}\n",
+                    result.title, result.url, result.snippet
+                ));
+            }
+            // The top page's readable text, capped (fetch_page_text
+            // already caps at 40k with a marker; take the first 4k
+            // chars — room alongside the system prompt and history).
+            let page_text = match crate::search::fetch_page_text(&response.results[0].url).await {
+                Ok(page) => page.text.chars().take(4000).collect::<String>(),
+                Err(_) => String::new(),
+            };
+            format!(
+                "I looked up \"{query}\". Top results:\n{sources}\
+                 Top page excerpt:\n{page_text}\n\n\
+                 Answer the user's question now, based on these sources, in at most \
+                 3 short spoken sentences (about 50 words) unless they asked for detail. \
+                 Do not reply with SEARCH: again. If the sources don't help, say so plainly."
+            )
+        }
+        Ok(_) => search_context_empty(query),
+        Err(e) => search_context_failed(query, &e.to_string()),
+    }
+}
+
+/// Cap a voice reply's length at the engine level: ~240 tokens is far
+/// more than a short spoken answer needs and stops a rambling list
+/// cold even when the model ignores the prompt's brevity rules.
+fn cap_voice_length(body: &mut serde_json::Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("max_tokens".to_string(), serde_json::json!(240));
+    }
 }
 
 fn search_context_failed(query: &str, error: &str) -> String {
@@ -2734,6 +2857,62 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_while_speaking_goes_back_to_listening_behind_the_shield() {
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hello"]);
+        core.on_reply_delta("Speaking now.");
+        let actions = core.on_interrupt();
+        assert_eq!(core.state(), VoiceState::Listening);
+        assert!(actions.contains(&AgentAction::StopTts));
+        assert!(actions.contains(&AgentAction::CancelTurn));
+        assert!(actions.contains(&AgentAction::MicGate(true)));
+        assert!(actions.contains(&AgentAction::OpenTranscript));
+        assert!(actions.contains(&AgentAction::WakeReset));
+        assert!(emitted(&actions).iter().any(|e| matches!(
+            e,
+            VoiceAgentEvent::State {
+                state: VoiceState::Listening
+            }
+        )));
+        // The cut speaker's tail is shielded, then audio flows.
+        for _ in 0..EAR_OPEN_CHUNKS {
+            assert!(core.feed_audio(&loud_samples()).is_empty());
+        }
+        assert!(core
+            .feed_audio(&loud_samples())
+            .contains(&AgentAction::PushTranscript));
+        // A late TtsDone from the cut sentence is harmless in Listening.
+        let _ = core.on_tts_done(1, TtsOutcome::Stopped);
+        assert_eq!(core.state(), VoiceState::Listening);
+    }
+
+    #[test]
+    fn interrupt_while_thinking_cancels_and_listens() {
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hello"]);
+        let actions = core.on_interrupt();
+        assert_eq!(core.state(), VoiceState::Listening);
+        assert!(actions.contains(&AgentAction::CancelTurn));
+        assert!(actions.contains(&AgentAction::OpenTranscript));
+        // The cancelled turn's late completion is ignored.
+        let actions = core.on_reply_done(Ok("too late".to_string()));
+        assert!(actions.is_empty());
+        assert_eq!(core.state(), VoiceState::Listening);
+    }
+
+    #[test]
+    fn interrupt_while_listening_steps_back_to_standby() {
+        let mut core = AgentCore::new(12);
+        wake(&mut core);
+        let actions = core.on_interrupt();
+        assert_eq!(core.state(), VoiceState::Standby);
+        assert!(actions.contains(&AgentAction::MicGate(true)));
+        // In Standby there is nothing to interrupt (the frontend turns
+        // the agent off itself on a second Escape).
+        assert!(core.on_interrupt().is_empty());
+    }
+
+    #[test]
     fn stop_tears_down_everything() {
         let mut core = AgentCore::new(12);
         to_thinking(&mut core, &["hello"]);
@@ -2976,6 +3155,39 @@ mod tests {
     }
 
     /* ---- text helpers ---- */
+
+    #[test]
+    fn explicit_search_requests_are_detected() {
+        // The live failure: a user explicitly asked for a web search and
+        // the model disclaimed internet access instead. These must all
+        // take the direct lookup path now.
+        for phrase in [
+            "can you search the web and tell me what are some good photography techniques",
+            "Search the web for the weather today",
+            "please look it up",
+            "google the capital of Australia",
+            "search for flights to Berlin",
+            "check online for train times",
+            "find out how tall the Eiffel Tower is",
+        ] {
+            assert!(
+                explicit_search_query(phrase).is_some(),
+                "should trigger a direct lookup: {phrase:?}"
+            );
+        }
+        // Ordinary conversation never triggers it.
+        for phrase in [
+            "what's the weather like today?",
+            "tell me a story about a dragon",
+            "how do I take a good photo of something bright?",
+            "what time is it?",
+        ] {
+            assert!(
+                explicit_search_query(phrase).is_none(),
+                "should not trigger a lookup: {phrase:?}"
+            );
+        }
+    }
 
     #[test]
     fn text_helpers_normalize() {
