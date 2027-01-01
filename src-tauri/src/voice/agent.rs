@@ -17,6 +17,7 @@
 //! wires the real chat path (`engine_port_for` + `stream_chat` with a
 //! loopback channel) and the existing native TTS worker.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -934,7 +935,12 @@ impl AgentCore {
         let mut actions = Vec::new();
         for sentence in sentences {
             let speakable = speakable_text(&sentence);
-            if speakable.is_empty() {
+            // Nothing speakable — empty after stripping, or punctuation
+            // only ("…", "—"): the synthesizer rejects wordless text
+            // ("nothing to synthesize"), and one such sentence must
+            // never reach the speaker (live bug: it failed the whole
+            // turn mid-stream).
+            if !speakable.chars().any(|c| c.is_alphanumeric()) {
                 continue;
             }
             self.outstanding_tts += 1;
@@ -1018,13 +1024,18 @@ impl AgentCore {
         self.outstanding_tts = self.outstanding_tts.saturating_sub(1);
         match outcome {
             TtsOutcome::Failed(message) => {
+                // One bad sentence must not kill the turn (live bug: a
+                // punctuation-only sentence failed synthesis and the
+                // whole reply + generation died with it). Report it,
+                // skip the sentence, and carry on: the stream's next
+                // sentences still play, and when everything is done the
+                // follow-up transition fires as usual. (A dead device
+                // fails every sentence — each reports, none is spoken —
+                // and the turn still ends cleanly.)
                 let mut actions = vec![AgentAction::Emit(VoiceAgentEvent::Error { message })];
-                if self.state == VoiceState::Speaking {
-                    actions.extend(self.standby_actions(Trigger::Error));
-                    actions.push(AgentAction::StopTts);
-                    actions.push(AgentAction::CancelTurn);
-                } else {
-                    self.leave_episode();
+                if self.state == VoiceState::Speaking && self.turn_done && self.outstanding_tts == 0
+                {
+                    actions.extend(self.begin_follow_up_listening());
                 }
                 actions
             }
@@ -1225,6 +1236,7 @@ pub async fn start(
         sig_tx,
         turn_cancel,
         tts,
+        speech_queue: SpeechQueue::default(),
         engine,
         detector,
     };
@@ -1293,8 +1305,77 @@ struct World {
     sig_tx: tokio::sync::mpsc::UnboundedSender<Signal>,
     turn_cancel: Arc<AtomicBool>,
     tts: Arc<dyn SpeechSink>,
+    /// Sentences waiting for the speaker, one in flight at a time (see
+    /// `SpeechQueue` — the single-flight discipline the TTS worker's
+    /// cut-over semantics require).
+    speech_queue: SpeechQueue,
     engine: Arc<dyn TurnEngine>,
     detector: Option<WakeDetector>,
+}
+
+/// The runner's speech queue: **one sentence in flight, ever.**
+///
+/// The native TTS worker treats a second `Speak` arriving mid-line as
+/// "say this now" — it cuts the current line off and plays the new one.
+/// That is right for the chat UI (click another message's speaker) and
+/// disastrous for a reply: the core queues sentences as the stream
+/// produces them, LLM-fast, so every sentence but the last was cut to a
+/// fragment (the live log showed `Stopped` after `Stopped`). The runner
+/// therefore holds sentences here and launches the next only when the
+/// previous reports done — every sentence plays in full, in order, and
+/// nothing is ever sitting in the worker's channel to outlive a stop.
+///
+/// `clear` (on stop) drops the pending sentences; the runner synthesizes
+/// `Stopped` outcomes for them so the core's outstanding count stays
+/// honest, while the in-flight sentence still gets its real outcome
+/// from the worker.
+#[derive(Default)]
+struct SpeechQueue {
+    pending: VecDeque<(u64, String)>,
+    in_flight: Option<u64>,
+}
+
+impl SpeechQueue {
+    /// Queue a sentence; returns it for immediate launch when nothing
+    /// is in flight.
+    fn enqueue(&mut self, id: u64, sentence: String) -> Option<(u64, String)> {
+        if self.in_flight.is_none() {
+            self.in_flight = Some(id);
+            Some((id, sentence))
+        } else {
+            self.pending.push_back((id, sentence));
+            None
+        }
+    }
+
+    /// The in-flight sentence finished (or was stopped/failed): launch
+    /// the next pending one, if any. Unknown or already-cleared ids are
+    /// ignored — a synthesized outcome for a dropped sentence must not
+    /// resurrect the queue.
+    fn on_done(&mut self, id: u64) -> Option<(u64, String)> {
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+            let next = self.pending.pop_front();
+            if let Some((next_id, _)) = &next {
+                self.in_flight = Some(*next_id);
+            }
+            next
+        } else {
+            None
+        }
+    }
+
+    fn is_in_flight(&self, id: u64) -> bool {
+        self.in_flight == Some(id)
+    }
+
+    /// Drop every pending sentence (a stop): returns their ids so the
+    /// runner can report them stopped. The in-flight sentence is not
+    /// included — it still delivers its own outcome.
+    fn clear(&mut self) -> Vec<u64> {
+        self.in_flight = None;
+        self.pending.drain(..).map(|(id, _)| id).collect()
+    }
 }
 
 impl World {
@@ -1348,15 +1429,31 @@ impl World {
                     self.spawn_turn(true, String::new(), query)
                 }
                 AgentAction::Speak { id, sentence } => {
-                    eprintln!("tts: queued sentence #{id}");
-                    let sig = self.sig_tx.clone();
-                    let on_done: Arc<dyn Fn(TtsOutcome) + Send + Sync> = Arc::new(move |outcome| {
-                        let _ = sig.send(Signal::TtsDone { id, outcome });
-                    });
-                    self.tts.speak(id, &sentence, on_done);
+                    // Single-flight: queue here, launch only when the
+                    // speaker is free — never two sentences at the
+                    // worker at once (see SpeechQueue).
+                    if let Some((launch_id, launch_text)) = self.speech_queue.enqueue(id, sentence)
+                    {
+                        self.launch_speak(launch_id, &launch_text);
+                    }
                 }
                 AgentAction::StopTts => {
-                    eprintln!("tts: stop");
+                    // Drop every pending sentence and report each one
+                    // stopped, so the core's outstanding count stays
+                    // honest; the in-flight sentence gets its real
+                    // (stopped) outcome from the worker.
+                    let dropped = self.speech_queue.clear();
+                    if !dropped.is_empty() {
+                        eprintln!("tts: stop — dropped {} queued sentence(s)", dropped.len());
+                    } else {
+                        eprintln!("tts: stop");
+                    }
+                    for dropped_id in dropped {
+                        let _ = self.sig_tx.send(Signal::TtsDone {
+                            id: dropped_id,
+                            outcome: TtsOutcome::Stopped,
+                        });
+                    }
                     self.tts.stop()
                 }
                 AgentAction::CancelTurn => self.turn_cancel.store(true, Ordering::Relaxed),
@@ -1369,7 +1466,22 @@ impl World {
         }
     }
 
+    /// Hand one sentence to the speaker right now. Called only when the
+    /// queue says nothing is in flight.
+    fn launch_speak(&mut self, id: u64, sentence: &str) {
+        eprintln!("tts: speaking sentence #{id}");
+        let sig = self.sig_tx.clone();
+        let on_done: Arc<dyn Fn(TtsOutcome) + Send + Sync> = Arc::new(move |outcome| {
+            let _ = sig.send(Signal::TtsDone { id, outcome });
+        });
+        self.tts.speak(id, sentence, on_done);
+    }
+
     fn spawn_turn(&mut self, search: bool, transcript: String, query: String) {
+        // Every turn starts un-cancelled. The flag is only ever set (by
+        // a Stop/error action or teardown); without this reset, one
+        // cancelled turn would poison every later turn's stream.
+        self.turn_cancel.store(false, Ordering::Relaxed);
         let engine = self.engine.clone();
         let sig = self.sig_tx.clone();
         let delta_sig = sig.clone();
@@ -1538,25 +1650,51 @@ async fn run(
             }
             sig = sig_rx.recv() => {
                 if let Some(signal) = sig {
+                    // Generation is shown only while a turn is actually
+                    // live: a background turn task that outlived its
+                    // turn (a TTS failure sent the core to Standby while
+                    // the stream completed) must not paint the stage.
+                    let generating = matches!(
+                        world.core.state(),
+                        VoiceState::Thinking | VoiceState::Speaking
+                    );
                     let actions = match signal {
                         Signal::Delta(text) => {
                             // The live generation view: answer tokens
                             // stream straight to the stage as they arrive.
-                            (world.emit)(VoiceAgentEvent::Generation {
-                                text: text.clone(),
-                                reasoning: false,
-                            });
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::Generation {
+                                    text: text.clone(),
+                                    reasoning: false,
+                                });
+                            }
                             world.core.on_reply_delta(&text)
                         }
                         Signal::ReasoningDelta(text) => {
-                            (world.emit)(VoiceAgentEvent::Generation {
-                                text,
-                                reasoning: true,
-                            });
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::Generation {
+                                    text,
+                                    reasoning: true,
+                                });
+                            }
                             Vec::new()
                         }
                         Signal::TurnDone(result) => world.core.on_reply_done(result),
-                        Signal::TtsDone { id, outcome } => world.core.on_tts_done(id, outcome),
+                        Signal::TtsDone { id, outcome } => {
+                            // Free the speaker slot first, then let the
+                            // core react, then launch the next sentence
+                            // (unless the core's reaction stopped speech
+                            // and cleared the queue in between).
+                            let next = world.speech_queue.on_done(id);
+                            let actions = world.core.on_tts_done(id, outcome);
+                            world.run_actions(actions);
+                            if let Some((next_id, next_text)) = next {
+                                if world.speech_queue.is_in_flight(next_id) {
+                                    world.launch_speak(next_id, &next_text);
+                                }
+                            }
+                            continue;
+                        }
                         Signal::Rms(value) => {
                             (world.emit)(VoiceAgentEvent::Rms { value });
                             Vec::new()
@@ -1617,9 +1755,12 @@ async fn run(
         }
     }
 
-    // Teardown: cancel any turn, cut audio, stop the mic, shut the STT
-    // worker down (its models free with it).
+    // Teardown: cancel any turn, cut any speech still playing (the
+    // worker is global and outlives this runner — without this, the
+    // last sentence finishes into the next mode), stop the mic, shut
+    // the STT worker down (its models free with it).
     world.turn_cancel.store(true, Ordering::Relaxed);
+    world.tts.stop();
     if let Some(handle) = capture_handle.take() {
         let dropped = handle.dropped_frames.load(Ordering::Relaxed);
         if dropped > 0 {
@@ -1891,6 +2032,13 @@ struct NativeTts {
 
 impl SpeechSink for NativeTts {
     fn speak(&self, _id: u64, sentence: &str, on_done: Arc<dyn Fn(TtsOutcome) + Send + Sync>) {
+        // Belt and braces (the core already filters): wordless text
+        // fails synthesis with "nothing to synthesize" — report this
+        // sentence done instead of letting it reach the worker.
+        if sentence.trim().is_empty() {
+            on_done(TtsOutcome::Finished);
+            return;
+        }
         let tx = match super::voice_worker_tx() {
             Ok(tx) => tx,
             Err(e) => {
@@ -2463,7 +2611,33 @@ mod tests {
     }
 
     #[test]
-    fn playback_failure_ends_the_turn() {
+    fn a_failed_sentence_is_skipped_not_fatal() {
+        // Live bug: one sentence failing synthesis (a punctuation-only
+        // fragment) killed the whole turn — standby, cancel latched,
+        // generation orphaned onto the stage. Now: report it, skip the
+        // sentence, and the turn completes normally.
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hello"]);
+        let mut speaks = has_speaks(&core.on_reply_delta("One sentence. "));
+        speaks.extend(has_speaks(&core.on_reply_delta("And another.")));
+        assert_eq!(speaks.len(), 2);
+        core.on_reply_done(Ok("One sentence. And another.".to_string()));
+
+        let actions = core.on_tts_done(speaks[0].0, TtsOutcome::Failed("device gone".into()));
+        assert!(emitted(&actions)
+            .iter()
+            .any(|e| matches!(e, VoiceAgentEvent::Error { message } if message == "device gone")));
+        assert_eq!(core.state(), VoiceState::Speaking, "the turn carries on");
+        assert!(!actions.contains(&AgentAction::StopTts));
+        assert!(!actions.contains(&AgentAction::CancelTurn));
+
+        // The surviving sentence finishes: follow-up as usual.
+        core.on_tts_done(speaks[1].0, TtsOutcome::Finished);
+        assert_eq!(core.state(), VoiceState::Listening);
+    }
+
+    #[test]
+    fn a_failed_last_sentence_still_follows_up() {
         let mut core = AgentCore::new(12);
         to_thinking(&mut core, &["hello"]);
         let actions = core.on_reply_delta("One sentence.");
@@ -2472,10 +2646,65 @@ mod tests {
         let actions = core.on_tts_done(speaks[0].0, TtsOutcome::Failed("device gone".into()));
         assert!(emitted(&actions)
             .iter()
-            .any(|e| matches!(e, VoiceAgentEvent::Error { message } if message == "device gone")));
+            .any(|e| matches!(e, VoiceAgentEvent::Error { .. })));
+        assert_eq!(core.state(), VoiceState::Listening);
+    }
+
+    #[test]
+    fn punctuation_only_sentences_are_never_spoken() {
+        // The wordless fragment that failed synthesis live: it must be
+        // filtered before it ever becomes a Speak action.
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hello"]);
+        let actions = core.on_reply_delta("…");
+        assert!(has_speaks(&actions).is_empty());
+        assert_eq!(core.state(), VoiceState::Thinking);
+        let actions = core.on_reply_done(Ok("…".to_string()));
+        assert!(has_speaks(&actions).is_empty());
         assert_eq!(core.state(), VoiceState::Standby);
-        assert!(actions.contains(&AgentAction::StopTts));
-        assert!(actions.contains(&AgentAction::CancelTurn));
+    }
+
+    #[test]
+    fn speech_queue_is_single_flight_and_in_order() {
+        let mut queue = SpeechQueue::default();
+        // First sentence launches immediately...
+        assert_eq!(
+            queue.enqueue(1, "One.".to_string()),
+            Some((1, "One.".to_string()))
+        );
+        // ...the rest wait, in order.
+        assert_eq!(queue.enqueue(2, "Two.".to_string()), None);
+        assert_eq!(queue.enqueue(3, "Three.".to_string()), None);
+        assert_eq!(
+            queue.on_done(1),
+            Some((2, "Two.".to_string())),
+            "finishing must launch the next"
+        );
+        assert_eq!(queue.on_done(2), Some((3, "Three.".to_string())));
+        assert_eq!(queue.on_done(3), None);
+        // A stray/duplicate outcome launches nothing.
+        assert_eq!(queue.on_done(2), None);
+        assert_eq!(queue.on_done(999), None);
+    }
+
+    #[test]
+    fn speech_queue_clear_drops_pending_and_reports_them() {
+        let mut queue = SpeechQueue::default();
+        assert!(queue.enqueue(1, "One.".to_string()).is_some());
+        assert!(queue.enqueue(2, "Two.".to_string()).is_none());
+        assert!(queue.enqueue(3, "Three.".to_string()).is_none());
+        // Stop: pending reported dropped (the runner synthesizes their
+        // Stopped outcomes); the in-flight one is not among them.
+        assert_eq!(queue.clear(), vec![2, 3]);
+        assert!(!queue.is_in_flight(1));
+        // The real outcome for the cut in-flight sentence arrives later:
+        // it must not resurrect anything.
+        assert_eq!(queue.on_done(1), None);
+        // And the queue is reusable for the next turn.
+        assert_eq!(
+            queue.enqueue(4, "Four.".to_string()),
+            Some((4, "Four.".to_string()))
+        );
     }
 
     #[test]
@@ -3044,6 +3273,7 @@ mod live {
             tts: Arc::new(RecordingTts {
                 sentences: sentences.clone(),
             }),
+            speech_queue: SpeechQueue::default(),
             engine: Arc::new(ScriptedTurn),
             detector: None, // no wake model in this test — the Talk path
         };
