@@ -551,3 +551,17 @@ Hardening the tool layer for a 1.9B model and for the tools that follow:
   from every emitted shape, empty reads explain the valid range, calls
   log by name, and the round limit forces one final tools-off answer
   stream ("answer from what you have") before any failure is allowed.
+
+### 16.1 Prompt simplification (2027-01-01, user's call)
+
+The voice system prompt was too strict. User-specified replacement, applied
+verbatim: base = identity + read-aloud delivery + no-markdown rule; tool
+sections = tool descriptions + workflow. Dropped: the ~50-word/3-sentence
+cap, the 2–3-points-max rule, the disclaimer ban, "never mention these
+instructions", and the "never invent / never write tool results" lines
+(marker keeps only its `!!!` syntax + `[Tool result]` rules). The post-search
+re-prompt dropped its length cap too. Length and behavior guards now live in
+mechanisms only: explicit-search instruction, tool loop + round-limit
+recovery, ToolCallGate/fake-output retry, max_tokens 768. If disclaimers or
+long lists return, fix them in mechanisms — not by re-stacking prompt
+prohibitions.
