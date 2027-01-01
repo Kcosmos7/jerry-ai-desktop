@@ -196,12 +196,6 @@ pub trait SpeechSink: Send + Sync {
 Pure text helpers.
 ============================================================ */
 
-/// RMS loudness of a PCM chunk (same envelope the ambient animation
-/// follows). Speech sits well above `SPEECH_RMS`; room tone below.
-fn chunk_rms(samples: &[f32]) -> f32 {
-    super::chunk_rms(samples)
-}
-
 fn words_text(words: &[SpokenWord]) -> String {
     words
         .iter()
@@ -261,21 +255,31 @@ fn search_query(text: &str) -> Option<String> {
 The turn-end gate — when is a listening episode over?
 ============================================================ */
 
-/// Above this RMS counts as speech energy. Mic-dependent by nature;
-/// TinyASR's internal Silero VAD does the real speech detection for
-/// commits — this only times the turn's ends. Tuned by hand, re-check
-/// against real mics in the live test.
-const SPEECH_RMS: f32 = 0.012;
-/// TinyASR reads its end-of-turn head after 0.24 s of silence; settle a
-/// bit past that before trusting a "finished".
+// The turn-end gate follows the **recognizer's events**, not audio
+// levels. The energy model this replaced (an RMS speech floor) was deaf
+// in real rooms: the second live bug had the user's ambient at ~0.05
+// RMS — above any fixed floor that wouldn't misread a quiet room — so
+// every chunk looked like speech, `quiet` never advanced, and a
+// committed sentence never finalized the turn *while TinyASR heard the
+// user perfectly* (the log showed the commits and end-of-turn heads
+// arriving on schedule). Events are the ground truth: the recognizer's
+// own Silero VAD and end-of-turn head already answered "is the user
+// speaking?" far better than any level threshold. Wall-clock time
+// between events is the backstop.
+//
+// The settles below are event silences: how long the recognition stream
+// must stay quiet before the gate acts.
+/// A committed sentence plus the model's "finished" head, then 0.6 s of
+/// event silence: the turn is over. A fast continuation resets the
+/// clock with its own partials.
 const EOU_SETTLE: Duration = Duration::from_millis(600);
-/// A committed sentence plus 1.2 s of silence: the turn is over.
+/// A committed sentence but the head never confirmed: 1.2 s of event
+/// silence settles it anyway.
 const COMMIT_SETTLE: Duration = Duration::from_millis(1200);
-/// Speech that never committed (a hum, a short word the head ignored):
-/// flush after 2 s of silence and see what the recognizer made of it.
+/// Speech that produced partials but no commit (a hum, a word the head
+/// ignored): flush after 2 s of event silence and see what the
+/// recognizer made of it.
 const OPEN_SETTLE: Duration = Duration::from_millis(2000);
-/// The minimum silence before any settle rule applies.
-const SILENCE_GAP: Duration = Duration::from_millis(240);
 /// The end-of-turn probability that counts as "finished" — the crate's
 /// own default threshold, and what the spike observed on a real
 /// completed utterance (0.533).
@@ -303,25 +307,34 @@ pub enum GateDecision {
     Standby,
 }
 
-/// Decides when a Listening episode ends, from two signals: audio
-/// energy (voiced vs. quiet, accumulated per chunk) and what the
-/// recognizer said (commits, end-of-turn probabilities).
+/// Decides when a Listening episode ends from the **recognizer's
+/// events** and the wall-clock time between them — never from audio
+/// levels. Commits, end-of-turn heads, and word-bearing partials are
+/// the ground truth (TinyASR's own VAD does the speech detection);
+/// event silence is what the settles measure.
 #[derive(Debug, Clone)]
 pub struct TurnGate {
-    voiced: bool,
+    /// A sentence has been committed this episode.
     had_commit: bool,
+    /// The latest end-of-turn head said "finished" (p ≥ EOU_FINAL).
+    /// A fresh head saying "not finished" overturns it.
     eou_finished: bool,
-    quiet: Duration,
+    /// Any activity that means the user is present: a commit, a
+    /// word-bearing partial, or a "finished" head. Room noise produces
+    /// none of these, so it can never hold the inactivity clock open.
+    spoke: bool,
+    /// Wall time since the last activity event.
+    since_event: Duration,
     inactivity: Duration,
 }
 
 impl TurnGate {
     pub fn new(inactivity: Duration) -> Self {
         Self {
-            voiced: false,
             had_commit: false,
             eou_finished: false,
-            quiet: Duration::ZERO,
+            spoke: false,
+            since_event: Duration::ZERO,
             inactivity,
         }
     }
@@ -331,55 +344,62 @@ impl TurnGate {
         *self = Self::new(self.inactivity);
     }
 
-    /// One chunk of mic audio: energy in, silence clock out.
-    pub fn observe_energy(&mut self, rms: f32, chunk: Duration) {
-        if rms >= SPEECH_RMS {
-            self.voiced = true;
-            self.quiet = Duration::ZERO;
-            // A stale "finished" from a previous pause must never cut
-            // off the next sentence — only a fresh head can finalize.
-            self.eou_finished = false;
-        } else {
-            self.quiet += chunk;
-        }
+    /// Advance the wall clock by one chunk of mic audio. Audio levels
+    /// are deliberately ignored — see the constants above.
+    pub fn tick(&mut self, chunk: Duration) {
+        self.since_event += chunk;
     }
 
     pub fn on_committed(&mut self) {
         self.had_commit = true;
-        // A committed sentence is the recognizer's own Silero VAD saying
-        // speech happened — stronger evidence than this gate's crude RMS
-        // floor. A quiet mic (RMS below `SPEECH_RMS`) must not be able
-        // to hear a commit and still refuse to finalize the turn; before
-        // this, such an episode could only end at the 12 s inactivity
-        // timeout — "I said something and nothing happened."
-        self.voiced = true;
+        self.spoke = true;
+        self.since_event = Duration::ZERO;
     }
 
-    pub fn on_eou_finished(&mut self) {
-        self.eou_finished = true;
+    /// A partial with words in it: the streaming pass is decoding the
+    /// user. (Empty partials — noise re-decodes — deliberately do not
+    /// count, or a noisy room could hold the inactivity clock open.)
+    pub fn on_partial_words(&mut self) {
+        self.spoke = true;
+        self.since_event = Duration::ZERO;
+    }
+
+    /// An end-of-turn head: `p` = P(the speaker has finished).
+    pub fn on_eou(&mut self, p: f32) {
+        if p >= EOU_FINAL {
+            self.eou_finished = true;
+            self.spoke = true;
+            self.since_event = Duration::ZERO;
+        } else {
+            // A fresh "not finished" overturns any earlier judgment —
+            // a stale head must never cut off the next sentence.
+            self.eou_finished = false;
+        }
     }
 
     pub fn decide(&self) -> GateDecision {
-        if !self.voiced {
-            // Waked Jerry and said nothing at all: inactivity ends it.
-            return if self.quiet >= self.inactivity {
-                GateDecision::Standby
-            } else {
-                GateDecision::Keep
-            };
-        }
-        if self.quiet < SILENCE_GAP {
+        if self.had_commit && self.eou_finished {
+            // The model's own head says the speaker is finished and a
+            // sentence is committed: that is the turn ending. The short
+            // event-silence settle lets a fast continuation (its
+            // partials reset the clock) keep talking.
+            if self.since_event >= EOU_SETTLE {
+                return GateDecision::Finalize;
+            }
             return GateDecision::Keep;
         }
-        if self.had_commit {
-            if self.eou_finished && self.quiet >= EOU_SETTLE {
-                return GateDecision::Finalize;
-            }
-            if self.quiet >= COMMIT_SETTLE {
-                return GateDecision::Finalize;
-            }
-        } else if self.quiet >= OPEN_SETTLE {
+        if self.had_commit && self.since_event >= COMMIT_SETTLE {
+            // Committed but the head never confirmed: settle anyway.
             return GateDecision::Finalize;
+        }
+        if self.spoke && self.since_event >= OPEN_SETTLE {
+            // Speech that produced no commit: flush and see what the
+            // recognizer made of it.
+            return GateDecision::Finalize;
+        }
+        if !self.spoke && self.since_event >= self.inactivity {
+            // Waked Jerry and said nothing at all: inactivity ends it.
+            return GateDecision::Standby;
         }
         GateDecision::Keep
     }
@@ -688,14 +708,12 @@ impl AgentCore {
                 }
                 if self.ear_open > 0 {
                     // The speaker-tail shield: drop the chunk entirely —
-                    // the gate must not see Jerry's own voice as speech
-                    // energy, and the STT session must not hear it.
+                    // the STT session must not hear Jerry's own voice.
                     self.ear_open -= 1;
                     return Vec::new();
                 }
-                let rms = chunk_rms(chunk);
                 let dur = Duration::from_secs_f64(chunk.len() as f64 / capture::SAMPLE_RATE as f64);
-                self.gate.observe_energy(rms, dur);
+                self.gate.tick(dur);
                 self.settle(true)
             }
             // Gated at the capture; defensive no-ops.
@@ -753,17 +771,23 @@ impl AgentCore {
                 }
                 Recognized::Partial { open, tail } => {
                     let text = partial_text(&open, &tail);
-                    if !text.is_empty() && text != self.last_partial {
-                        self.last_partial = text.clone();
-                        actions.push(AgentAction::Emit(VoiceAgentEvent::PartialTranscript {
-                            text,
-                        }));
+                    if !text.is_empty() {
+                        // Word-bearing partial: the user is active, and
+                        // the settle clocks reset. (Empty partials are
+                        // noise re-decodes — they deliberately do not
+                        // count, so a noisy room can never hold the
+                        // inactivity clock open.)
+                        self.gate.on_partial_words();
+                        if text != self.last_partial {
+                            self.last_partial = text.clone();
+                            actions.push(AgentAction::Emit(VoiceAgentEvent::PartialTranscript {
+                                text,
+                            }));
+                        }
                     }
                 }
                 Recognized::EndOfTurn { p, .. } => {
-                    if p >= EOU_FINAL {
-                        self.gate.on_eou_finished();
-                    }
+                    self.gate.on_eou(p);
                 }
             }
         }
@@ -1381,7 +1405,15 @@ const SUMMARY_EVERY_CHUNKS: u64 = 125;
 
 impl AudioStats {
     fn observe(&mut self, chunk: &[f32]) {
-        let rms = chunk_rms(chunk);
+        // Pure diagnostics: the turn-end gate no longer reads audio
+        // levels (it follows the recognizer's events), but the level
+        // stream is still the first thing to check when a live run
+        // misbehaves — "is the mic actually delivering sound?"
+        let rms = if chunk.is_empty() {
+            0.0
+        } else {
+            (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt()
+        };
         if self.started.is_none() {
             self.started = Some(Instant::now());
             eprintln!("agent: first audio chunk (rms {rms:.4})");
@@ -1395,7 +1427,7 @@ impl AudioStats {
                 .unwrap_or_default();
             let mean = self.sum_rms / self.chunks as f64;
             eprintln!(
-                "agent: audio {} chunks in {:.0}s, mean rms {mean:.4} (speech floor {SPEECH_RMS})",
+                "agent: audio {} chunks in {:.0}s, mean rms {mean:.4}",
                 self.chunks, elapsed
             );
             self.next_summary += SUMMARY_EVERY_CHUNKS;
@@ -2136,14 +2168,15 @@ mod tests {
     fn resuming_speech_cancels_a_pending_finalize() {
         let mut core = AgentCore::new(12);
         wake(&mut core);
-        core.feed_audio(&loud_samples());
         core.on_recognized(vec![eou(0.6), commit(&["First sentence"])]);
-        // 0.4 s of quiet — not yet the 0.6 s settle...
+        // 0.4 s of event silence — not yet the 0.6 s settle...
         for _ in 0..5 {
             core.feed_audio(&quiet_samples());
         }
-        // ...the user resumes: the stale "finished" must be forgotten.
-        core.feed_audio(&loud_samples());
+        // ...the user resumes: their next words arrive as partials and
+        // reset the settle clock — the stale "finished" must not cut
+        // them off.
+        core.on_recognized(vec![partial(&["and", "then"], &[])]);
         for _ in 0..5 {
             let actions = core.feed_audio(&quiet_samples());
             assert!(!actions.contains(&AgentAction::FlushTranscript));
@@ -2155,7 +2188,9 @@ mod tests {
     fn speech_that_never_commits_flushes_and_may_stay_listening() {
         let mut core = AgentCore::new(12);
         wake(&mut core);
-        core.feed_audio(&loud_samples()); // voiced, never commits
+        // The streaming pass decodes a word but nothing ever commits
+        // (a hum, a stray sound): the flush backstop must still fire.
+        core.on_recognized(vec![partial(&["um"], &[])]);
         let mut flushed = false;
         for _ in 0..30 {
             let actions = core.feed_audio(&quiet_samples());
@@ -2166,15 +2201,14 @@ mod tests {
         }
         assert!(
             flushed,
-            "2s of silent-after-speech must flush the open text"
+            "2s of event silence after speech must flush the open text"
         );
-        // The flush produced nothing (a cough): stay Listening, fresh gate.
+        // The flush produced nothing: stay Listening, fresh gate.
         core.on_recognized(vec![]);
         let actions = core.on_transcript_closed();
         assert!(actions.is_empty());
         assert_eq!(core.state(), VoiceState::Listening);
         // And a new utterance can still work afterwards.
-        core.feed_audio(&loud_samples());
         core.on_recognized(vec![commit(&["Now it commits"])]);
         for _ in 0..20 {
             core.feed_audio(&quiet_samples());
@@ -2530,79 +2564,127 @@ mod tests {
     /* ---- the turn-end gate, directly ---- */
 
     #[test]
-    fn gate_accumulates_energy_and_decides() {
+    fn the_gate_follows_the_recognizers_events() {
         let mut gate = TurnGate::new(Duration::from_secs(12));
         let chunk = Duration::from_millis(80);
         assert_eq!(gate.decide(), GateDecision::Keep);
 
-        // Speech, then silence: no commit yet → keep until OPEN_SETTLE.
-        gate.observe_energy(0.5, chunk);
+        // Words decoding, nothing committed yet → keep until OPEN_SETTLE.
+        gate.on_partial_words();
         for _ in 0..20 {
-            gate.observe_energy(0.0, chunk);
+            gate.tick(chunk);
         }
         assert_eq!(gate.decide(), GateDecision::Keep); // 1.6s < 2.0s
         for _ in 0..5 {
-            gate.observe_energy(0.0, chunk); // 2.0s total
+            gate.tick(chunk);
         }
-        assert_eq!(gate.decide(), GateDecision::Finalize);
+        assert_eq!(gate.decide(), GateDecision::Finalize); // 2.0s — flush path
 
         // With a commit, the settle rule is faster (1.2s).
         let mut gate = TurnGate::new(Duration::from_secs(12));
-        gate.observe_energy(0.5, chunk);
+        gate.on_partial_words();
         gate.on_committed();
         for _ in 0..14 {
-            gate.observe_energy(0.0, chunk);
+            gate.tick(chunk);
         }
         assert_eq!(gate.decide(), GateDecision::Keep); // 1.12s < 1.2s
-        gate.observe_energy(0.0, chunk); // 1.2s
-        assert_eq!(gate.decide(), GateDecision::Finalize);
+        gate.tick(chunk);
+        assert_eq!(gate.decide(), GateDecision::Finalize); // 1.2s
 
         // With a fresh end-of-turn head, even faster (0.6s).
         let mut gate = TurnGate::new(Duration::from_secs(12));
-        gate.observe_energy(0.5, chunk);
         gate.on_committed();
-        gate.on_eou_finished();
+        gate.on_eou(0.6);
         for _ in 0..7 {
-            gate.observe_energy(0.0, chunk);
+            gate.tick(chunk);
         }
         assert_eq!(gate.decide(), GateDecision::Keep); // 0.56s < 0.6s
-        gate.observe_energy(0.0, chunk); // 0.64s
-        assert_eq!(gate.decide(), GateDecision::Finalize);
+        gate.tick(chunk);
+        assert_eq!(gate.decide(), GateDecision::Finalize); // 0.64s
 
-        // No speech at all: inactivity ends it.
+        // No activity at all: inactivity ends it.
         let mut gate = TurnGate::new(Duration::from_secs(12));
         for _ in 0..149 {
-            gate.observe_energy(0.0, chunk);
+            gate.tick(chunk);
         }
         assert_eq!(gate.decide(), GateDecision::Keep);
-        gate.observe_energy(0.0, chunk); // 12.0s
+        gate.tick(chunk); // 12.0s
         assert_eq!(gate.decide(), GateDecision::Standby);
     }
 
     #[test]
-    fn a_commit_counts_as_speech_even_on_a_quiet_mic() {
+    fn the_gate_is_deaf_to_room_noise_by_design() {
+        // The second live bug: a room whose ambient sat above any fixed
+        // speech floor made every chunk look like speech, the quiet
+        // clock never advanced, and committed sentences never finalized
+        // — while TinyASR heard the user perfectly. The gate now follows
+        // only the recognizer's events: whatever the mic delivers,
+        // commits + end-of-turn heads + a short event silence finalize
+        // the turn, and pure inactivity (noise produces no events)
+        // returns to Standby.
         let mut gate = TurnGate::new(Duration::from_secs(12));
         let chunk = Duration::from_millis(80);
-        // Audio below the speech floor the whole way — a quiet mic...
-        for _ in 0..10 {
-            gate.observe_energy(0.001, chunk);
-        }
-        assert_eq!(gate.decide(), GateDecision::Keep);
-        // ...but the recognizer commits a sentence: that IS speech, and
-        // the commit-settle rule must be able to fire on it.
         gate.on_committed();
-        for _ in 0..10 {
-            gate.observe_energy(0.001, chunk);
+        gate.on_eou(0.56);
+        for _ in 0..8 {
+            gate.tick(chunk);
         }
         assert_eq!(gate.decide(), GateDecision::Finalize);
+
+        let mut idle = TurnGate::new(Duration::from_secs(12));
+        for _ in 0..150 {
+            idle.tick(chunk);
+        }
+        assert_eq!(idle.decide(), GateDecision::Standby);
+    }
+
+    #[test]
+    fn empty_partials_do_not_count_as_activity() {
+        // Noise re-decodes produce empty partials; they must not hold
+        // the inactivity clock open — otherwise a noisy room could keep
+        // the agent listening forever. The core filters them before the
+        // gate ever sees them.
+        let mut core = AgentCore::new(12);
+        wake(&mut core);
+        for i in 0..150 {
+            core.feed_audio(&quiet_samples());
+            if i % 4 == 0 {
+                core.on_recognized(vec![partial(&[], &[])]);
+            }
+        }
+        assert_eq!(core.state(), VoiceState::Standby);
+    }
+
+    #[test]
+    fn a_fresh_low_head_overturns_a_stale_finished_call() {
+        // A stale "finished" must never cut off the next sentence: a
+        // fresh head saying "not finished" cancels it.
+        let mut gate = TurnGate::new(Duration::from_secs(12));
+        let chunk = Duration::from_millis(80);
+        gate.on_committed();
+        gate.on_eou(0.6);
+        for _ in 0..8 {
+            gate.tick(chunk);
+        }
+        assert_eq!(gate.decide(), GateDecision::Finalize); // 0.64s: done
+
+        let mut gate = TurnGate::new(Duration::from_secs(12));
+        gate.on_committed();
+        gate.on_eou(0.6);
+        gate.on_eou(0.3); // the user keeps going; the head retracts
+        for _ in 0..8 {
+            gate.tick(chunk);
+        }
+        // 0.64s of event silence with a commit but no standing
+        // "finished": the commit settle (1.2s) has not fired yet.
+        assert_eq!(gate.decide(), GateDecision::Keep);
     }
 
     #[test]
     fn a_quiet_mic_still_finalizes_on_commits() {
-        // The full path the live bug hit: wake, speak into a mic whose
-        // RMS stays under the floor, and the recognizer still commits —
-        // the turn must reach Thinking, not sit until the inactivity
-        // timeout.
+        // The full path the live bug hit: wake, the recognizer commits
+        // (whatever the mic level is — the gate never looks), and the
+        // turn must reach Thinking on the commit settle alone.
         let mut core = AgentCore::new(12);
         wake(&mut core);
         core.on_recognized(vec![commit(&["Hello", "there"])]);
@@ -2611,25 +2693,6 @@ mod tests {
         }
         core.on_transcript_closed();
         assert_eq!(core.state(), VoiceState::Thinking);
-    }
-
-    #[test]
-    fn gate_forgets_a_stale_end_of_turn_when_speech_resumes() {
-        let mut gate = TurnGate::new(Duration::from_secs(12));
-        let chunk = Duration::from_millis(80);
-        gate.observe_energy(0.5, chunk);
-        gate.on_committed();
-        gate.on_eou_finished();
-        // Speech resumes: the old "finished" must not cut off the next
-        // sentence at the next pause.
-        gate.observe_energy(0.5, chunk);
-        assert!(!gate.eou_finished);
-        for _ in 0..8 {
-            gate.observe_energy(0.0, chunk);
-        }
-        // 0.64s of quiet with a commit but no fresh head: the commit
-        // settle (1.2s) has not fired yet.
-        assert_eq!(gate.decide(), GateDecision::Keep);
     }
 
     /* ---- the sentence splitter ---- */
