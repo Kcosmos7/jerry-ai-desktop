@@ -130,7 +130,16 @@ pub async fn ensure_stt_assets(
             progress_wrapper,
         )
         .await
-        .map_err(|e| e.user_message())?;
+        .map_err(|e| {
+            // A cancel carries no text of its own (download.rs surfaces
+            // Canceled through an outcome, not a message), and the
+            // stage's cancel button already told the user what
+            // happened — say exactly that, nothing uglier.
+            if STT_DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
+                return "Download cancelled.".to_string();
+            }
+            e.user_message()
+        })?;
 
         finished += std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
     }

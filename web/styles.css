@@ -221,7 +221,10 @@ body.stats-on #main { margin-right: var(--stats-w); }
 
 /* ============ Top bar ============ */
 
-.topbar { display: flex; align-items: center; gap: 4px; padding: 0 14px; }
+/* position:relative anchors the absolutely-centered mode switch
+   (Stage 16) — the two side groups differ in width, so flex spacers
+   alone would not center it truly. */
+.topbar { display: flex; align-items: center; gap: 4px; padding: 0 14px; position: relative; }
 .topbar-spacer { flex: 1; }
 .topbar-title {
   font-size: var(--fs-ui); font-weight: 600; color: var(--ink);
@@ -1652,4 +1655,226 @@ body.touring .toast { top: 16px; bottom: auto; }
   .overlay { padding: 14px; }
   .topbar { padding: 0 8px; }
   .topbar-title { max-width: 34vw; }
+}
+
+/* ============ Voice Agent (Stage 16) ============ */
+
+/* ---- Mode switch: Chat | Voice Agent, top-center ---- */
+
+.mode-switch {
+  position: absolute;
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex; gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--active);
+  border: 1px solid var(--border);
+}
+.mode-btn {
+  display: flex; align-items: center; gap: 6px;
+  border: 0; border-radius: 999px;
+  padding: 4px 12px;
+  font-family: var(--font-ui); font-size: 12.5px; font-weight: 600; line-height: 1.2;
+  color: var(--text-2);
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background var(--t-hover) var(--ease),
+    color var(--t-hover) var(--ease),
+    transform var(--t-hover) var(--ease-spring),
+    box-shadow var(--t-hover) var(--ease);
+}
+.mode-btn:hover { color: var(--text); background: var(--hover); }
+.mode-btn:active { transform: scale(var(--scale-press)); }
+.mode-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mode-btn[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  box-shadow: var(--shadow-card);
+}
+
+/* ---- The stage replaces the chat area in voice mode ----
+   #main is a 52px/1fr/auto grid; hiding the chat column, search panel
+   and composer lets the stage auto-place into the 1fr row. */
+
+body.voice-mode #chatScroller,
+body.voice-mode #searchPanel,
+body.voice-mode .composer-wrap { display: none; }
+
+.voice-stage {
+  position: relative;   /* hosts the ambient canvas, like #chatScroller */
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+}
+/* The hidden attribute must beat display:flex. */
+.voice-stage[hidden] { display: none; }
+
+.voice-inner {
+  position: relative;
+  z-index: 1;           /* above the ambient canvas (z-0) */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: min(680px, 100%);
+  padding: 24px;
+  text-align: center;
+}
+
+/* ---- The orb ---- */
+
+.voice-orb {
+  --voice-rms: 0;       /* loudness of Jerry's voice, written ~30×/s */
+  position: relative;
+  width: 132px; height: 132px;
+  display: grid; place-items: center;
+}
+.voice-orb-core {
+  width: 84px; height: 84px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 30%,
+    color-mix(in srgb, var(--accent) 78%, white),
+    var(--accent) 58%,
+    color-mix(in srgb, var(--accent) 72%, black));
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--accent) 35%, transparent);
+  transform: scale(calc(1 + var(--voice-rms) * 0.22));
+  transition: background 240ms var(--ease), box-shadow 240ms var(--ease), opacity 240ms var(--ease);
+}
+.voice-orb-halo {
+  position: absolute; inset: 0;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  opacity: 0.5;
+}
+
+/* Phase moods: standby breathes, listening pulses, thinking warms,
+   searching goes jade, speaking pulses hard and rides the RMS. */
+.voice-orb[data-phase="standby"] .voice-orb-core { opacity: 0.82; }
+.voice-orb[data-phase="standby"] .voice-orb-halo { animation: voice-breathe 4s var(--ease) infinite; }
+.voice-orb[data-phase="listening"] .voice-orb-halo {
+  animation: voice-pulse 1.6s var(--ease) infinite;
+  border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.voice-orb[data-phase="thinking"] .voice-orb-core {
+  background: radial-gradient(circle at 32% 30%,
+    color-mix(in srgb, var(--warning) 55%, white),
+    var(--warning) 62%,
+    color-mix(in srgb, var(--warning) 70%, black));
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--warning) 30%, transparent);
+}
+.voice-orb[data-phase="thinking"] .voice-orb-halo {
+  animation: voice-breathe 2.2s var(--ease) infinite;
+  border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+}
+.voice-orb[data-phase="searching"] .voice-orb-core {
+  background: radial-gradient(circle at 32% 30%,
+    color-mix(in srgb, var(--success) 55%, white),
+    var(--success) 62%,
+    color-mix(in srgb, var(--success) 70%, black));
+  box-shadow: 0 6px 24px color-mix(in srgb, var(--success) 30%, transparent);
+}
+.voice-orb[data-phase="searching"] .voice-orb-halo {
+  animation: voice-pulse 1.1s var(--ease) infinite;
+  border-color: color-mix(in srgb, var(--success) 60%, transparent);
+}
+.voice-orb[data-phase="speaking"] .voice-orb-halo {
+  animation: voice-pulse 0.9s var(--ease) infinite;
+}
+.voice-orb[data-phase="off"] .voice-orb-core { opacity: 0.45; filter: saturate(0.4); }
+.voice-orb[data-phase="off"] .voice-orb-halo { opacity: 0.2; animation: none; }
+
+/* The wake flash: one quick expanding ring, then the listening pulse
+   takes over again (voice.js drops the class after it finishes). */
+.voice-orb.flash .voice-orb-halo {
+  animation: voice-wake 0.6s var(--ease) 1;
+  border-color: color-mix(in srgb, var(--accent) 80%, transparent);
+}
+
+@keyframes voice-breathe {
+  0%, 100% { transform: scale(1); opacity: 0.35; }
+  50% { transform: scale(1.06); opacity: 0.6; }
+}
+@keyframes voice-pulse {
+  0% { transform: scale(1); opacity: 0.65; }
+  100% { transform: scale(1.35); opacity: 0; }
+}
+@keyframes voice-wake {
+  0% { transform: scale(0.8); opacity: 1; }
+  100% { transform: scale(1.8); opacity: 0; }
+}
+
+/* ---- Stage text ---- */
+
+.voice-phase {
+  font-family: var(--font-ui); font-size: 17px; font-weight: 600; line-height: 1.4;
+  color: var(--text); margin: 0;
+}
+.voice-transcript {
+  font-family: var(--font-ui); font-size: 15px; line-height: 1.55;
+  color: var(--text-2); margin: 0; max-width: 560px;
+  font-style: italic;
+}
+.voice-transcript.final { color: var(--text); font-weight: 500; font-style: normal; }
+.voice-reply {
+  font-family: var(--font-ui); font-size: 16.5px; font-weight: 500; line-height: 1.6;
+  color: var(--text); margin: 0; max-width: 620px;
+}
+.voice-error {
+  font-family: var(--font-ui); font-size: 14px; font-weight: 500; line-height: 1.5;
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 25%, transparent);
+  border-radius: 10px;
+  padding: 8px 14px;
+  margin: 0; max-width: 520px;
+}
+.voice-controls { display: flex; gap: 10px; margin-top: 6px; }
+
+/* ---- One-time setup cards ---- */
+
+.voice-setup {
+  display: flex; flex-direction: column; gap: 12px;
+  width: min(480px, 100%);
+  margin-top: 4px;
+}
+.voice-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+  padding: 16px 18px;
+  text-align: left;
+}
+.voice-card-title {
+  font-family: var(--font-ui); font-size: 14px; font-weight: 700; line-height: 1.3;
+  color: var(--text); margin: 0 0 4px;
+}
+.voice-card-text {
+  font-family: var(--font-ui); font-size: 13.5px; line-height: 1.55;
+  color: var(--text-2); margin: 0 0 10px;
+}
+.voice-card-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.voice-card-status {
+  font-family: var(--font-mono); font-size: 12.5px; line-height: 1.4;
+  color: var(--text-muted); margin: 8px 0 0;
+}
+
+/* ---- Narrow windows + reduced motion ---- */
+
+@media (max-width: 760px) {
+  .mode-btn-label { display: none; }
+  .mode-btn { padding: 5px 9px; }
+  .voice-orb { width: 104px; height: 104px; }
+  .voice-orb-core { width: 66px; height: 66px; }
+  .voice-inner { padding: 16px; gap: 10px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-orb-halo, .voice-orb-core { animation: none !important; }
+  .voice-orb-core { transform: none; }
+  .mode-btn { transition: none; }
 }

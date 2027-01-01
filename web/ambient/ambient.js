@@ -586,15 +586,22 @@
     }
   };
 
+  // Kept in step with app.js's VALID_TRANSITIONS (they diverged once:
+  // app.js allowed idle→speaking for the tour's spoken lines since
+  // Stage 12 while this table refused it). Stage 16 adds the Voice
+  // Agent loop's moves to both: a finished reply goes straight back to
+  // listening (follow-up, no wake word), silence/error/stop return to
+  // idle, and a reply's first speech can come from thinking or straight
+  // from a search — voice never passes through generating.
   var ValidTransitions = {
-    idle: ['receiving'],
-    receiving: ['thinking', 'error'],
-    thinking: ['searching', 'generating', 'error'],
-    searching: ['thinking', 'error'],
+    idle: ['receiving', 'speaking'],
+    receiving: ['thinking', 'searching', 'error', 'idle'],
+    thinking: ['searching', 'generating', 'speaking', 'error', 'idle'],
+    searching: ['thinking', 'speaking', 'error'],
     generating: ['speaking', 'completed', 'error'],
-    speaking: ['completed', 'error'],
-    completed: ['idle'],
-    error: ['idle']
+    speaking: ['completed', 'receiving', 'idle', 'error'],
+    completed: ['idle', 'receiving', 'speaking'],
+    error: ['idle', 'receiving']
   };
 
   function isValidState(state) { return state in AmbientStates; }

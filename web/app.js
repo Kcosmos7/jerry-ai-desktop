@@ -337,6 +337,27 @@
     [AppState.ERROR, new Set([AppState.IDLE, AppState.RECEIVING])],
   ]);
 
+  // Voice Agent loop (Stage 16): the agent's four states map onto this
+  // machine — Listening is RECEIVING, Thinking is THINKING, Speaking is
+  // SPEAKING, Standby is IDLE. The edges added here are the voice loop's
+  // own moves:
+  //   - a finished reply goes straight back to listening (follow-up, no
+  //     wake word needed): SPEAKING → RECEIVING
+  //   - silence, an empty reply, an error, or a stop returns to idle:
+  //     RECEIVING/THINKING/SPEAKING → IDLE
+  //   - a reply's first audio can come straight from thinking — voice
+  //     never passes through GENERATING, sentences stream into speech
+  //     as the model writes them: THINKING → SPEAKING
+  //   - a search happens mid-thought and the spoken answer follows it
+  //     directly: THINKING → SEARCHING, SEARCHING → SPEAKING
+  VALID_TRANSITIONS.get(AppState.RECEIVING).add(AppState.IDLE);
+  VALID_TRANSITIONS.get(AppState.THINKING).add(AppState.SPEAKING);
+  VALID_TRANSITIONS.get(AppState.THINKING).add(AppState.SEARCHING);
+  VALID_TRANSITIONS.get(AppState.THINKING).add(AppState.IDLE);
+  VALID_TRANSITIONS.get(AppState.SPEAKING).add(AppState.RECEIVING);
+  VALID_TRANSITIONS.get(AppState.SPEAKING).add(AppState.IDLE);
+  VALID_TRANSITIONS.get(AppState.SEARCHING).add(AppState.SPEAKING);
+
   function canTransition(from, to) {
     const allowed = VALID_TRANSITIONS.get(from);
     return allowed ? allowed.has(to) : false;
@@ -538,6 +559,10 @@
     // Ambient animation state (Stage 13)
     ambientEnabled: true,
     ambientIntensity: "normal",
+    // Mode selector (Stage 16): "chat" | "voice". Persisted in
+    // localStorage; boot() reads it back before the gate so the right
+    // screen is ready the moment the app unlocks.
+    mode: "chat",
   };
 
   // Attach methods to app object so they're accessible to modules like welcome.js
@@ -1513,6 +1538,12 @@
     // ambient animation starts after they land — browser preview
     // included (the module is present either way).
     loadUserSettings().finally(() => initAmbient());
+
+    // A saved Voice Agent mode comes back with the app (Stage 16): the
+    // stage shows and the agent starts if everything is set up. The
+    // ambient init above already attached behind the stage — app.mode
+    // is set before enterApp runs (boot reads it from localStorage).
+    if (app.mode === "voice") applyVoiceMode();
   }
 
   // (Re)attach the ambient animation behind the chat. Safe to call
@@ -1526,10 +1557,14 @@
     }
     if (!app.ambientEnabled) return;
     try {
-      const chatScroller = $("chatScroller");
-      if (!chatScroller) return;
+      // The animation lives behind whichever screen is active: the chat
+      // column, or the voice stage in voice mode (Stage 16 — the plan
+      // keeps the ambient canvas behind the stage).
+      const host =
+        app.mode === "voice" ? $("voiceStage") : $("chatScroller");
+      if (!host) return;
 
-      app.ambient = window.JerryAmbient.attach(chatScroller, {
+      app.ambient = window.JerryAmbient.attach(host, {
         intensity: app.ambientIntensity || "normal"
       });
 
@@ -1545,7 +1580,8 @@
         app.ambient = null;
       } else {
         // A controller that failed part-way can leave its canvas behind.
-        const host = $("chatScroller");
+        const host =
+          app.mode === "voice" ? $("voiceStage") : $("chatScroller");
         const stray = host && host.querySelector("#ambient-canvas");
         if (stray) stray.remove();
       }
@@ -1563,6 +1599,294 @@
       app.ambient = null;
     }
     syncAmbientControls();
+  }
+
+  /* ============================================================
+     Voice Agent mode (Stage 16)
+
+     The mode selector swaps the main area for the voice stage; the
+     backend agent (voice/agent.rs) runs the wake → listen → think →
+     speak loop and reports through a Channel. This section owns the
+     wiring: starting/stopping the agent, mapping its events onto the
+     shared state machine, and the one-time setup downloads. voice.js
+     renders; it never invokes.
+     ============================================================ */
+
+  const MODE_KEY = "jerry.mode";
+  // The running agent's frontend state. `channel` is the event channel
+  // (a real Tauri Channel, or the mock's { onmessage } in preview).
+  const voiceAgent = { running: false, channel: null, status: null };
+
+  function readStoredMode() {
+    try {
+      const value = localStorage.getItem(MODE_KEY);
+      return value === "voice" ? "voice" : "chat";
+    } catch {
+      return "chat";
+    }
+  }
+
+  function syncModeSwitch() {
+    const chat = $("modeChat");
+    const voice = $("modeVoice");
+    if (chat) chat.setAttribute("aria-selected", String(app.mode === "chat"));
+    if (voice) voice.setAttribute("aria-selected", String(app.mode === "voice"));
+  }
+
+  // Channel creation that works in both worlds — the same pattern
+  // startStatsWatch uses: a real Tauri Channel when present, a plain
+  // { onmessage } object the browser mock ticks into.
+  function makeEventChannel(onMessage) {
+    const Core = window.__TAURI__ && window.__TAURI__.core;
+    const channel =
+      Core && typeof Core.Channel === "function"
+        ? new Core.Channel()
+        : { onmessage: null };
+    channel.onmessage = onMessage;
+    return channel;
+  }
+
+  // Show the voice stage (or hand the screen back to the chat). Called
+  // by the mode switch and by enterApp when a saved voice mode comes
+  // back with the app.
+  async function setMode(mode) {
+    if (mode !== "chat" && mode !== "voice") return;
+    if (mode === app.mode) {
+      // Already here. Clicking the active voice tab while the agent is
+      // off re-runs the setup check (a soft "try starting again"); the
+      // active chat tab does nothing.
+      if (mode === "chat" || voiceAgent.running) return;
+    }
+    app.mode = mode;
+    try {
+      localStorage.setItem(MODE_KEY, mode);
+    } catch {
+      /* preview-only storage; ignore failures */
+    }
+    syncModeSwitch();
+    document.body.classList.toggle("voice-mode", mode === "voice");
+
+    if (mode === "voice") {
+      $("voiceStage").hidden = false;
+      // The ambient canvas moves behind the stage (initAmbient picks
+      // the host from app.mode; it is safe to re-attach). Fire-and-
+      // forget on purpose: presentation never gates the agent — and
+      // initAmbient's initAudio awaits AudioContext.resume(), which
+      // can hang forever where no user gesture has reached the context
+      // (headless runs). The real app always has a click; the stage
+      // must not depend on that.
+      initAmbient();
+      await ensureVoiceAgent();
+    } else {
+      await stopVoiceAgent();
+      $("voiceStage").hidden = true;
+      initAmbient();
+      // Hand the shared state machine back to rest. The voice edges
+      // added to VALID_TRANSITIONS make every agent state legal here.
+      setAppState(AppState.IDLE);
+    }
+  }
+
+  // Restoring a saved voice mode after unlock: same screen, agent
+  // startup included (enterApp already started the ambient init).
+  function applyVoiceMode() {
+    document.body.classList.add("voice-mode");
+    $("voiceStage").hidden = false;
+    syncModeSwitch();
+    ensureVoiceAgent();
+  }
+
+  // Check what is set up, then start the agent — or surface the one-time
+  // setup cards and wait.
+  async function ensureVoiceAgent() {
+    let status;
+    try {
+      status = await invoke("get_voice_agent_status");
+    } catch (error) {
+      window.JerryVoice.showError(
+        typeof error === "string" ? error : "Jerry couldn't check the voice stage. Please try again."
+      );
+      return;
+    }
+    voiceAgent.status = status;
+    window.JerryVoice.renderStatus(status);
+
+    if (status.running) {
+      voiceAgent.running = true;
+      voiceAgent.channel = voiceAgent.channel || makeEventChannel(handleVoiceEvent);
+      window.JerryVoice.ready(status);
+      return;
+    }
+    if (!status.mic_available) {
+      window.JerryVoice.showError(
+        "Jerry couldn't find a microphone. Check that one is connected and allowed, then restart the voice agent."
+      );
+      return;
+    }
+    if (!status.stt_ready) {
+      // The stage shows the speech-recognition card; its Download
+      // button runs downloadSttAssets(), which starts the agent when
+      // the files land.
+      return;
+    }
+    if (!status.voice_ready) {
+      // Jerry's voice (Phonon) — the same assets the tour downloads.
+      return;
+    }
+    await startVoiceAgent();
+  }
+
+  async function startVoiceAgent() {
+    if (voiceAgent.running) return;
+    const status = voiceAgent.status;
+    if (status && (!status.stt_ready || !status.voice_ready || !status.mic_available)) {
+      // Setup changed under us — refresh the cards instead of failing.
+      await ensureVoiceAgent();
+      return;
+    }
+    voiceAgent.channel = makeEventChannel(handleVoiceEvent);
+    try {
+      await invoke("start_voice_agent", {
+        model: app.selectedModel,
+        channel: voiceAgent.channel,
+      });
+      voiceAgent.running = true;
+      window.JerryVoice.ready(voiceAgent.status);
+    } catch (error) {
+      voiceAgent.channel = null;
+      window.JerryVoice.showError(
+        typeof error === "string" ? error : "The voice agent couldn't start. Please try again."
+      );
+    }
+  }
+
+  async function stopVoiceAgent() {
+    if (!voiceAgent.running) return;
+    voiceAgent.running = false;
+    voiceAgent.channel = null;
+    try {
+      await invoke("stop_voice_agent");
+    } catch {
+      /* stopping a stopped agent is fine */
+    }
+    window.JerryVoice.stopped();
+  }
+
+  // The Talk button: one control, two roles — start the agent when it
+  // is off, push-to-talk when it is running.
+  function voiceTalk() {
+    if (!voiceAgent.running) {
+      ensureVoiceAgent();
+      return;
+    }
+    invoke("voice_agent_talk").catch((error) => {
+      window.JerryVoice.showError(
+        typeof error === "string" ? error : "The voice agent stopped running. Start it again."
+      );
+    });
+  }
+
+  // Agent events → the stage renderer + the shared state machine. The
+  // mapping follows the plan: Standby→idle, Listening→receiving,
+  // Thinking→thinking, Speaking→speaking; a search passes through the
+  // machine's searching state so the ambient animation reacts to it.
+  function handleVoiceEvent(event) {
+    if (!event || typeof event !== "object") return;
+    window.JerryVoice.handleEvent(event);
+    switch (event.event) {
+      case "state": {
+        const map = {
+          standby: AppState.IDLE,
+          listening: AppState.RECEIVING,
+          thinking: AppState.THINKING,
+          speaking: AppState.SPEAKING,
+        };
+        const next = map[event.state];
+        if (next) setAppState(next);
+        break;
+      }
+      case "searching":
+        setAppState(AppState.SEARCHING);
+        break;
+      case "error":
+        // The stage shows it inline; the shared machine keeps its state
+        // (the agent returns to standby on its own and emits a state
+        // event, which walks the machine home).
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ---- one-time setup downloads on the stage ----
+
+  async function downloadSttAssets() {
+    window.JerryVoice.sttProgress("Downloading… 0%", true);
+    const channel = makeEventChannel((progress) => {
+      if (!progress || !progress.total) return;
+      const pct = Math.round((progress.received / progress.total) * 100);
+      window.JerryVoice.sttProgress(`Downloading… ${pct}%`, true);
+    });
+    try {
+      await invoke("ensure_stt_assets", { channel });
+      window.JerryVoice.sttProgress("", false);
+      toast("Speech recognition is ready.");
+      // Everything is in place now — start the agent.
+      voiceAgent.status = null;
+      await ensureVoiceAgent();
+    } catch (error) {
+      window.JerryVoice.sttProgress("", false);
+      toast(
+        typeof error === "string" ? error : "Speech recognition couldn't be downloaded. Please try again."
+      );
+    }
+  }
+
+  function cancelSttDownload() {
+    invoke("cancel_stt_download").catch(() => {});
+    window.JerryVoice.sttProgress("", false);
+    // The download itself reports the cancellation: its promise
+    // rejects with "Download cancelled." and the catch toasts it —
+    // one toast, not two.
+  }
+
+  async function downloadTtsAssets() {
+    window.JerryVoice.ttsProgress("Downloading…");
+    const channel = makeEventChannel((progress) => {
+      if (!progress || !progress.total) return;
+      const pct = Math.round((progress.received / progress.total) * 100);
+      window.JerryVoice.ttsProgress(`Downloading… ${pct}%`);
+    });
+    try {
+      await invoke("download_voice_assets", { channel });
+      window.JerryVoice.ttsProgress("");
+      toast("Jerry's voice is ready.");
+      voiceAgent.status = null;
+      await ensureVoiceAgent();
+    } catch (error) {
+      window.JerryVoice.ttsProgress("");
+      toast(
+        typeof error === "string" ? error : "Jerry's voice couldn't be downloaded. Please try again."
+      );
+    }
+  }
+
+  async function pickWakeWord() {
+    window.JerryVoice.wakeStatus("Choose the .onnx file you trained…");
+    try {
+      const status = await invoke("pick_wake_word_model");
+      voiceAgent.status = status;
+      window.JerryVoice.renderStatus(status);
+      window.JerryVoice.wakeStatus("");
+      toast(status.wake_word_ready ? "Wake word model set. Say \"Hey Jerry\" to talk." : "Wake word model saved.");
+      // If the agent is running it keeps its session; the new model is
+      // picked up on the next start.
+    } catch (error) {
+      window.JerryVoice.wakeStatus("");
+      toast(
+        typeof error === "string" ? error : "That file couldn't be used. Please pick the trained wake-word model."
+      );
+    }
   }
 
   function showEmpty() {
@@ -3921,6 +4245,25 @@
       document.body.classList.toggle("side-hidden");
     });
 
+    // Mode selector: Chat | Voice Agent (Stage 16).
+    for (const button of document.querySelectorAll("#modeSwitch .mode-btn")) {
+      button.addEventListener("click", () => setMode(button.dataset.mode));
+    }
+    syncModeSwitch();
+
+    // The voice stage's controls. voice.js never invokes; app.js owns
+    // every backend call and hands the handlers in here.
+    if (window.JerryVoice) {
+      window.JerryVoice.init({
+        onTalk: voiceTalk,
+        onStop: stopVoiceAgent,
+        onDownloadStt: downloadSttAssets,
+        onCancelStt: cancelSttDownload,
+        onDownloadTts: downloadTtsAssets,
+        onPickWake: pickWakeWord,
+      });
+    }
+
     // Narrow windows float the sidebar over the conversation, which puts
     // it on top of the toggle above. It closes from its own × instead,
     // or from a click on the scrim beside it. Only the scrim reports the
@@ -4248,6 +4591,9 @@
   }
 
   async function boot() {
+    // The saved mode is read before anything else: the gate, the first
+    // paint, and enterApp all need to know which screen is coming.
+    app.mode = readStoredMode();
     wireEvents();
     attachSpectrum();
     // A window this narrow overlays both sidebars, so they start closed.
@@ -4405,6 +4751,80 @@
         generated_tokens: ok ? 90 + Math.round(Math.random() * 260) : 0,
       });
       if (telemetryRecords.length > 50) telemetryRecords.shift();
+    }
+
+    // ---- Voice Agent preview (Stage 16): a scripted stand-in agent ----
+    const mockVoice = {
+      running: false,
+      stt: true, // the preview pretends the one-time downloads happened
+      wake: null,
+      channel: null,
+      timers: [],
+      sttCancelled: false,
+    };
+    function mockVoiceStatus() {
+      return {
+        wake_word_model: mockVoice.wake,
+        wake_word_ready: !!mockVoice.wake,
+        stt_ready: mockVoice.stt,
+        stt_language: "en",
+        inactivity_secs: 12,
+        threshold: 0.5,
+        voice_ready: true,
+        mic_available: true,
+        running: mockVoice.running,
+      };
+    }
+    function mockVoiceClear() {
+      for (const timer of mockVoice.timers) clearTimeout(timer);
+      mockVoice.timers = [];
+    }
+    function mockVoiceStart(channel) {
+      mockVoiceClear();
+      mockVoice.running = true;
+      mockVoice.channel = channel || null;
+      mockVoiceLap();
+    }
+    function mockVoiceStop() {
+      mockVoiceClear();
+      mockVoice.running = false;
+      mockVoice.channel = null;
+    }
+    // One demo turn: wake → partials → final → thinking → search →
+    // answer streaming (with loudness ticks for the orb) → follow-up
+    // listening. Timed so every stage rendering path gets seen.
+    function mockVoiceLap() {
+      const send = (event) => {
+        if (mockVoice.channel && typeof mockVoice.channel.onmessage === "function") {
+          mockVoice.channel.onmessage(event);
+        }
+      };
+      let t = 0;
+      const at = (delay, fn) => {
+        t += delay;
+        mockVoice.timers.push(
+          setTimeout(() => {
+            if (mockVoice.running) fn();
+          }, t)
+        );
+      };
+      at(50, () => send({ event: "wake_detected", score: 0.87 }));
+      at(0, () => send({ event: "state", state: "listening" }));
+      at(400, () => send({ event: "partial_transcript", text: "hey jerry what's" }));
+      at(500, () => send({ event: "partial_transcript", text: "hey jerry what's the weather" }));
+      at(700, () =>
+        send({ event: "final_transcript", text: "Hey Jerry, what's the weather like today?" })
+      );
+      at(500, () => send({ event: "state", state: "thinking" }));
+      at(1100, () => send({ event: "searching", query: "weather today" }));
+      at(1400, () => send({ event: "state", state: "speaking" }));
+      at(300, () => send({ event: "reply", text: "It's a bright, crisp day —" }));
+      for (let i = 0; i < 16; i++) {
+        at(60, () => send({ event: "rms", value: 0.2 + Math.random() * 0.5 }));
+      }
+      at(700, () => send({ event: "reply", text: "about eight degrees and sunny." }));
+      at(400, () => send({ event: "reply_done" }));
+      at(1800, () => send({ event: "state", state: "listening" }));
     }
 
     function tickStats() {
@@ -4777,6 +5197,53 @@
             // Preview: no-op
             return null;
           }
+
+          /* ---- Voice Agent preview (Stage 16) ----
+             A scripted stand-in for the backend agent: the same events
+             the real runner emits, on timers, so the whole stage can be
+             seen without a microphone, a model, or a speaker. */
+          case "get_voice_agent_status":
+            return mockVoiceStatus();
+          case "start_voice_agent": {
+            await sleep(200);
+            mockVoiceStart(args.channel);
+            return null;
+          }
+          case "stop_voice_agent":
+            mockVoiceStop();
+            return null;
+          case "voice_agent_talk":
+            if (!mockVoice.running) {
+              mockVoiceStart(mockVoice.channel);
+            } else {
+              mockVoiceClear();
+              mockVoiceLap();
+            }
+            return null;
+          case "pick_wake_word_model":
+            await sleep(240);
+            mockVoice.wake = "/home/you/hey_jerry.onnx";
+            return mockVoiceStatus();
+          case "ensure_stt_assets": {
+            const total = 35_000_000; // the real pack + VAD, rounded
+            const ticks = 10;
+            mockVoice.sttCancelled = false;
+            for (let i = 1; i <= ticks; i++) {
+              await sleep(120);
+              if (mockVoice.sttCancelled) throw "Download cancelled.";
+              if (args.channel && typeof args.channel.onmessage === "function") {
+                args.channel.onmessage({ received: Math.round((total * i) / ticks), total });
+              }
+            }
+            mockVoice.stt = true;
+            return null;
+          }
+          case "cancel_stt_download":
+            mockVoice.sttCancelled = true;
+            return null;
+          case "set_voice_agent_config":
+            return mockVoiceStatus();
+
           default:
             throw "Unknown mock command: " + command;
         }

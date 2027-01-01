@@ -1014,11 +1014,18 @@ pub fn build_status(data_dir: &Path, config: &store::Config, running: bool) -> V
     }
 }
 
+/// Session identity for the AppState slot: the runner clears the slot
+/// on the way out **only while the slot still holds its own session**,
+/// so a fast stop→restart can never have the old runner clear the new
+/// one's handle.
+static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The frontend's grip on a running agent: commands go in, everything
 /// else flows over the event channel.
 #[derive(Clone)]
 pub struct AgentHandle {
     pub cmd_tx: tokio::sync::mpsc::UnboundedSender<AgentCmd>,
+    pub session: u64,
 }
 
 /* ============================================================
@@ -1153,6 +1160,8 @@ pub async fn start(
         engine,
         detector,
     };
+    let session = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let runner_app = app.clone();
     tauri::async_runtime::spawn(async move {
         run(
             world,
@@ -1161,11 +1170,13 @@ pub async fn start(
             sig_rx,
             stt_rx,
             Some(capture_handle),
+            runner_app,
+            session,
         )
         .await;
     });
 
-    Ok(AgentHandle { cmd_tx })
+    Ok(AgentHandle { cmd_tx, session })
 }
 
 fn find_or_create_voice_conversation(
@@ -1271,6 +1282,8 @@ async fn run(
     mut sig_rx: tokio::sync::mpsc::UnboundedReceiver<Signal>,
     mut stt_rx: tokio::sync::mpsc::UnboundedReceiver<SttMsg>,
     mut capture_handle: Option<capture::CaptureHandle>,
+    app: AppHandle,
+    session: u64,
 ) {
     let mut exit = false;
     // The machine decides the initial gate: Standby keeps the mic open
@@ -1390,6 +1403,22 @@ async fn run(
         handle.stop();
     }
     let _ = world.stt_tx.send(SttCmd::Shutdown);
+
+    // Free the AppState slot — but only if it still holds THIS session.
+    // A mic death or an STT failure ends the runner without the
+    // frontend asking, and the slot must not stay occupied ("already
+    // running" forever); a stop→restart race must never have the old
+    // runner clear the new one's handle.
+    if let Some(state) = app.try_state::<crate::AppState>() {
+        if let Ok(mut slot) = state.voice_agent.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|handle| handle.session == session)
+            {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /* ============================================================

@@ -199,11 +199,11 @@ Deferred. Sketch: the model emits structured intents (`ACTION: open_url <url>`, 
 ## 10. Staged build order
 
 1. **Spike (no app changes):** ✅ **DONE 2026-12-31** — tinyasr git dep (rev `388ffb2eb7d3`) compiles + transcribed the fixture wav (`Commit: "Hey LiveKit!"`); `livekit-wakeword 0.2.0` compiles + scores the fixture wavs (positive 0.947 ≥ 0.5, negative 0.174 < 0.5); tract (pure-Rust) backend confirmed — no ONNX Runtime linked. Recorded in §12.
-2. **Voice module split:** `voice.rs` → `voice/` directory; `state.rs` state machine + tests.
-3. **Pipeline:** `capture.rs` (cpal) + `wake.rs` + `stt.rs` + `agent.rs`; commands + events.
-4. **Frontend:** mode selector + voice stage + `voice.js`; app.js wiring.
-5. **Phase 2:** search mechanism (option B first; option A only if the probe passes).
-6. **Tests + docs:** unit tests, ignored live tests, manual native checks.
+2. **Voice module split:** ✅ **DONE** — `voice.rs` → `voice/` directory; `state.rs` state machine + tests (commit `a073c8f`).
+3. **Pipeline:** ✅ **DONE** — `capture.rs` + `wake.rs` + `stt.rs` + `agent.rs`; 8 commands + the event channel (same commit). Deviations from this plan, all recorded: the STT session lives on a dedicated worker thread (a `Session<'m>` borrow makes the models+session struct impossible); the agent core is pure (actions in, actions out) with the async runner as thin glue.
+4. **Frontend:** ✅ **DONE** — mode selector + voice stage + `voice.js`; app.js wiring; the ambient module's transition table synced with app.js's (they had diverged). Browser driver: 35/35, zero console errors.
+5. **Phase 2:** ✅ **DONE on option B** — `SEARCH:` marker, one search per turn, page-text re-prompt (§6). The option-A probe was not run; it remains the upgrade path if the marker proves unreliable on real models.
+6. **Tests + docs:** ✅ **DONE** — 190 unit tests pass; `live_stt` + `live_wakeword` verified against real models; manual native checks documented in AGENTS.md Stage 19 (they need a human voice — the one thing no driver can supply).
 
 ---
 

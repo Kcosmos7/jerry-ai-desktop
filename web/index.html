@@ -125,6 +125,16 @@
       <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 3v10h11V3zM6 3v10"/></svg>
     </button>
     <span id="topTitle" class="topbar-title"></span>
+    <!-- Mode selector: Chat | Voice Agent, top-center (voice-agent-plan §5).
+         Absolutely centered so the two side groups can differ in width;
+         app.js owns the selection, persisted in localStorage. -->
+    <div id="modeSwitch" class="mode-switch" role="tablist" aria-label="Mode">
+      <button id="modeChat" class="mode-btn" type="button" role="tab" aria-selected="true" data-mode="chat">Chat</button>
+      <button id="modeVoice" class="mode-btn" type="button" role="tab" aria-selected="false" data-mode="voice">
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="5.6" y="1.8" width="4.8" height="8" rx="2.4"/><path d="M3.4 7.6a4.6 4.6 0 0 0 9.2 0M8 12.2v2"/></svg>
+        <span class="mode-btn-label">Voice Agent</span>
+      </button>
+    </div>
     <div class="topbar-spacer"></div>
     <button id="modelChip" class="chip-top" aria-haspopup="menu" aria-expanded="false">
       <span id="chipDot" class="chip-dot"></span>
@@ -168,6 +178,61 @@
       <div id="searchEmpty" class="search-empty" hidden></div>
     </div>
   </div>
+
+  <!-- ============ Voice Agent stage ============
+       Replaces the chat area in voice mode (body.voice-mode hides the
+       chat column, search panel, and composer; CSS shows this). The
+       ambient canvas re-attaches behind it — it carries the
+       ambient-host class and position:relative, exactly like
+       #chatScroller. All behavior lives in voice.js + app.js; the
+       stage never calls invoke itself. -->
+  <section id="voiceStage" class="voice-stage ambient-host" hidden aria-label="Voice agent">
+    <div class="voice-inner">
+      <div id="voiceOrb" class="voice-orb" data-phase="standby" aria-hidden="true">
+        <span class="voice-orb-halo"></span>
+        <span class="voice-orb-core"></span>
+      </div>
+      <p id="voicePhase" class="voice-phase" role="status">Getting ready…</p>
+      <p id="voiceTranscript" class="voice-transcript" aria-live="polite" hidden></p>
+      <p id="voiceReply" class="voice-reply" aria-live="polite" hidden></p>
+      <div id="voiceError" class="voice-error" role="alert" hidden></div>
+
+      <!-- One-time setup cards. STT + voice assets block the agent;
+           the wake word is optional (the Talk button works without it). -->
+      <div id="voiceSetup" class="voice-setup" hidden>
+        <div id="voiceSttCard" class="voice-card" hidden>
+          <p class="voice-card-title">Speech recognition</p>
+          <p class="voice-card-text">Jerry needs a one-time download of about 35 MB to understand your voice. It stays on your machine.</p>
+          <div class="voice-card-row">
+            <button id="voiceSttDownload" class="btn-primary" type="button">Download speech recognition (~35 MB)</button>
+            <button id="voiceSttCancel" class="btn-ghost" type="button" hidden>Cancel</button>
+          </div>
+          <p id="voiceSttProgress" class="voice-card-status" hidden></p>
+        </div>
+        <div id="voiceTtsCard" class="voice-card" hidden>
+          <p class="voice-card-title">Jerry's voice</p>
+          <p class="voice-card-text">One more one-time download (about 65 MB) and Jerry can speak out loud.</p>
+          <div class="voice-card-row">
+            <button id="voiceTtsDownload" class="btn-primary" type="button">Download Jerry's voice (~65 MB)</button>
+          </div>
+          <p id="voiceTtsProgress" class="voice-card-status" hidden></p>
+        </div>
+        <div id="voiceWakeCard" class="voice-card" hidden>
+          <p class="voice-card-title">Wake word</p>
+          <p class="voice-card-text">The Talk button works right away. To say &ldquo;Hey Jerry&rdquo; instead, pick the wake-word model file you trained with the LiveKit wake-word tools.</p>
+          <div class="voice-card-row">
+            <button id="voiceWakePick" class="btn-ghost" type="button">Choose wake word model…</button>
+          </div>
+          <p id="voiceWakeStatus" class="voice-card-status"></p>
+        </div>
+      </div>
+
+      <div class="voice-controls">
+        <button id="voiceTalkBtn" class="btn-primary" type="button" hidden>Talk</button>
+        <button id="voiceStopBtn" class="btn-ghost" type="button" hidden>Stop voice agent</button>
+      </div>
+    </div>
+  </section>
 
   <footer class="composer-wrap">
     <!-- Spectrum host: padding around the form makes a rim the
@@ -550,6 +615,7 @@
 <script src="ambient/ambient.js"></script>
 <script src="dashboard.js"></script>
 <script src="welcome.js"></script>
+<script src="voice.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
