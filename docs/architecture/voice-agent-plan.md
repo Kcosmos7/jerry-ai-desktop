@@ -216,7 +216,7 @@ Deferred. Sketch: the model emits structured intents (`ACTION: open_url <url>`, 
 
 ## 11. Risks / open questions
 
-- **Wake model training:** "Hey Jerry" does not exist pre-trained; training needs the livekit-wakeword CLI (GPU + LiveKit Inference TTS). Until then, development uses `hey_livekit.onnx` and/or the Talk button.
+- **Wake model training:** "Hey Jerry" does not exist pre-trained; training needs the livekit-wakeword CLI (GPU + LiveKit Inference TTS). Until then, development uses `hey_livekit.onnx` and/or the Talk button. **Resolved 2027-01-01:** the user trained `hey_jerry.onnx` themselves (Colab T4; Apache-2.0, owned by the user — the non-commercial-licence concern does not apply to a self-trained model, and Jerry still never downloads or bundles it). Validated same day: v2 format loads, synthesized phrases score 0.56–0.94 (both Phonon voices), training hard negatives ≤ 0.18, threshold 0.5 sits in a wide gap.
 - **TinyASR pinning:** the git dependency may churn; pin a rev and re-verify the `Event` shape at each bump. **Pinned: `388ffb2eb7d3`.**
 - **STT language:** one language per session; English-only v1. Pack selection / tinylid is future work.
 - **LFM3-VL tool calling** is unknown (Phase 2 probe).
