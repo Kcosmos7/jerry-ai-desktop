@@ -50,6 +50,10 @@ pub struct AppState {
     history: Mutex<VecDeque<telemetry::RequestRecord>>,
     /// Set by `stop_generation` to cut the in-flight chat stream short.
     generation_cancel: AtomicBool,
+    /// The running Voice Agent, if any. One at a time: `start_voice_agent`
+    /// reserves the slot, `stop_voice_agent` takes it and sends the
+    /// runner's Stop command.
+    voice_agent: Mutex<Option<voice::agent::AgentHandle>>,
 }
 
 impl AppState {
@@ -1219,6 +1223,207 @@ fn compare_versions(current: &str, latest: &str) -> i8 {
     0
 }
 
+/* ============================================================
+Voice Agent (Stage 16+) — the frontend's grip on the agent.
+The runner itself lives in `voice::agent`; these commands are
+the only surface it exposes.
+============================================================ */
+
+/// Start the voice agent for `model` (the model chip's selection).
+/// Events stream over `channel` as `VoiceAgentEvent`s.
+#[tauri::command]
+async fn start_voice_agent(
+    app: AppHandle,
+    model: String,
+    channel: tauri::ipc::Channel<voice::agent::VoiceAgentEvent>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _key = state.unlocked_key()?;
+    // One agent at a time. The slot is checked before the heavy start
+    // (models, mic, synth) so a double-tap cannot orphan a runner; a
+    // race between two simultaneous starts is prevented by the frontend
+    // (the button disables while starting).
+    {
+        let slot = state
+            .voice_agent
+            .lock()
+            .map_err(|_| "Jerry's internal state hiccuped. Please try again.".to_string())?;
+        if slot.is_some() {
+            return Err("The voice agent is already running.".to_string());
+        }
+    }
+    let handle = voice::agent::start(app, model, channel, &state).await?;
+    let mut slot = state
+        .voice_agent
+        .lock()
+        .map_err(|_| "Jerry's internal state hiccuped. Please try again.".to_string())?;
+    *slot = Some(handle);
+    Ok(())
+}
+
+/// Stop the voice agent entirely (the frontend switching back to Chat).
+/// Idempotent: stopping a stopped agent does nothing.
+#[tauri::command]
+fn stop_voice_agent(state: State<'_, AppState>) {
+    if let Ok(mut slot) = state.voice_agent.lock() {
+        if let Some(handle) = slot.take() {
+            let _ = handle.cmd_tx.send(voice::agent::AgentCmd::Stop);
+        }
+    }
+}
+
+/// The Talk button: enter Listening without a wake word. Works before
+/// any wake model exists — the feature is usable out of the box.
+#[tauri::command]
+fn voice_agent_talk(state: State<'_, AppState>) -> Result<(), String> {
+    let _key = state.unlocked_key()?;
+    let slot = state
+        .voice_agent
+        .lock()
+        .map_err(|_| "Jerry's internal state hiccuped. Please try again.".to_string())?;
+    match slot.as_ref() {
+        Some(handle) => handle
+            .cmd_tx
+            .send(voice::agent::AgentCmd::Talk)
+            .map_err(|_| "The voice agent stopped running. Start it again.".to_string()),
+        None => Err("The voice agent isn't running.".to_string()),
+    }
+}
+
+/// Everything the voice stage needs to decide what to show.
+#[tauri::command]
+async fn get_voice_agent_status(
+    state: State<'_, AppState>,
+) -> Result<voice::agent::VoiceAgentStatus, String> {
+    let _key = state.unlocked_key()?;
+    let config = state.store.read_config()?;
+    let running = state
+        .voice_agent
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    Ok(voice::agent::build_status(
+        &state.store.data_dir,
+        &config,
+        running,
+    ))
+}
+
+/// Pick the wake-word model (.onnx) through the native dialog, validate
+/// it by loading, and persist the path. Jerry never downloads or bundles
+/// a wake model — the user supplies it (plan §2.1).
+#[tauri::command]
+async fn pick_wake_word_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<voice::agent::VoiceAgentStatus, String> {
+    let _key = state.unlocked_key()?;
+
+    let dialog_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .add_filter("Wake word model", &["onnx"])
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|error| format!("Jerry couldn't open the file chooser: {error}"))?;
+
+    let Some(file) = picked else {
+        // Cancelled — hand back the current status unchanged.
+        let config = state.store.read_config()?;
+        let running = state
+            .voice_agent
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false);
+        return Ok(voice::agent::build_status(
+            &state.store.data_dir,
+            &config,
+            running,
+        ));
+    };
+    let path = file
+        .into_path()
+        .map_err(|error| format!("Jerry couldn't read that file: {error}"))?;
+
+    // Validate by loading: the v2 streaming contract is checked at load,
+    // so a v1 classifier or a random ONNX is refused here, in plain
+    // words, before anything is persisted.
+    let probe = path.clone();
+    tauri::async_runtime::spawn_blocking(move || voice::wake::WakeDetector::load(&probe, 0.5))
+        .await
+        .map_err(|error| format!("Jerry couldn't check that file: {error}"))??;
+
+    let mut config = state.store.read_config()?;
+    config.wake_word_model = Some(path.to_string_lossy().to_string());
+    state.store.save_config(&config)?;
+
+    let running = state
+        .voice_agent
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    Ok(voice::agent::build_status(
+        &state.store.data_dir,
+        &config,
+        running,
+    ))
+}
+
+/// Download the speech-recognition assets (~35 MB) with progress. The
+/// one voice asset set Jerry downloads for the user — the stage offers
+/// it before the agent can start.
+#[tauri::command]
+async fn ensure_stt_assets(
+    channel: tauri::ipc::Channel<DownloadProgress>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _key = state.unlocked_key()?;
+    voice::stt::ensure_stt_assets(&state.store.data_dir, Some(channel)).await
+}
+
+/// Tell a running STT download to stop.
+#[tauri::command]
+fn cancel_stt_download() {
+    voice::stt::cancel_stt_download();
+}
+
+/// Persist the voice agent's tunables (inactivity timer, wake threshold).
+/// Out-of-range values are corrected, never rejected — the same rule
+/// every settings path follows.
+#[tauri::command]
+async fn set_voice_agent_config(
+    inactivity_secs: Option<u64>,
+    threshold: Option<f32>,
+    state: State<'_, AppState>,
+) -> Result<voice::agent::VoiceAgentStatus, String> {
+    let _key = state.unlocked_key()?;
+    let mut config = state.store.read_config()?;
+    if let Some(secs) = inactivity_secs {
+        config.voice_inactivity_secs = secs.clamp(3, 120);
+    }
+    if let Some(value) = threshold {
+        config.voice_threshold = if value.is_nan() {
+            0.5
+        } else {
+            value.clamp(0.1, 0.9)
+        };
+    }
+    state.store.save_config(&config)?;
+    let running = state
+        .voice_agent
+        .lock()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    Ok(voice::agent::build_status(
+        &state.store.data_dir,
+        &config,
+        running,
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1242,6 +1447,7 @@ pub fn run() {
                 stats_started: AtomicBool::new(false),
                 history: Mutex::new(VecDeque::new()),
                 generation_cancel: AtomicBool::new(false),
+                voice_agent: Mutex::new(None),
             });
             Ok(())
         })
@@ -1283,6 +1489,14 @@ pub fn run() {
             voice::warm_voice,
             voice::download_voice_assets,
             voice::cancel_voice_download,
+            start_voice_agent,
+            stop_voice_agent,
+            voice_agent_talk,
+            get_voice_agent_status,
+            pick_wake_word_model,
+            ensure_stt_assets,
+            cancel_stt_download,
+            set_voice_agent_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jerry");

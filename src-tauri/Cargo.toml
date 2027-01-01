@@ -41,6 +41,25 @@ ptts = { version = "0.10", features = ["audio", "hf"] }
 rodio = "0.23"
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# Voice Agent (Stage 16+). tinyasr is Apache-2.0 on the repo since
+# 2026-12-29, but crates.io 0.1.0 is stale and GPL-3.0 — the pinned git
+# rev is the only acceptable source (voice-agent-plan.md §2.2). The rev
+# is pinned because the repo churns; re-verify the Event/Word shapes
+# (plan §12) at every bump. livekit-wakeword runs ONNX through the
+# pure-Rust tract backend — no C++ ONNX Runtime is linked (Stage 1
+# spike, plan §12.1/12.3).
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "388ffb2eb7d3" }
+livekit-wakeword = "0.2"
+# Direct microphone capture. cpal 0.18 is already in the tree via rodio
+# 0.23 — same version, no extra compile. The voice agent uses cpal for
+# input, where rodio only ever used it for output.
+cpal = "0.18"
+
+[dev-dependencies]
+# WAV reading for the ignored live voice-agent tests (the app itself
+# never reads wav files — the mic feeds it directly).
+hound = "3"
+
 # Build size. Cargo's dev default (`debug = 2`, full DWARF) put target/ at
 # ~18 GB for this dependency tree (Tauri + GTK + candle/tokenizers, ~765
 # crates) — our own lib alone was a 1.2 GB .a, and cargo keeps a second
@@ -82,4 +101,31 @@ opt-level = 3
 [profile.dev.package.rubato]
 opt-level = 3
 [profile.dev.package.safetensors]
+opt-level = 3
+
+# The voice-agent inference stack is real-time: STT decodes every 80 ms
+# audio frame and the wake detector scores every frame, all while the LLM
+# and TTS are running. Unoptimized (the dev default) they lag the
+# conversation — the same reason the TTS stack above is optimized.
+[profile.dev.package.tinyasr]
+opt-level = 3
+[profile.dev.package.livekit-wakeword]
+opt-level = 3
+[profile.dev.package.ort]
+opt-level = 3
+[profile.dev.package.ort-tract]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-linalg]
 opt-level = 3

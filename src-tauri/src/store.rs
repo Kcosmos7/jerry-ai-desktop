@@ -146,6 +146,22 @@ pub struct Config {
     /// User can disable the tour in Settings → Welcome.
     #[serde(default = "default_welcome_tour_enabled")]
     pub welcome_tour_enabled: bool,
+
+    // ---- Voice Agent (Stage 16+) ----
+    /// Path to a livekit-wakeword v2 `.onnx` wake-word model. User-supplied:
+    /// Jerry never downloads or bundles one (every pre-trained wake model
+    /// is non-commercial). `None` = no wake word configured; the voice
+    /// stage's Talk button still works without it.
+    #[serde(default)]
+    pub wake_word_model: Option<String>,
+    /// Seconds the voice agent waits with nothing happening before it
+    /// returns to Standby (default 12). Held to 3..=120 when saved.
+    #[serde(default = "default_voice_inactivity_secs")]
+    pub voice_inactivity_secs: u64,
+    /// Wake-word score threshold, 0..1 (default 0.5 — the livekit-wakeword
+    /// default). Held to 0.1..=0.9 when saved.
+    #[serde(default = "default_voice_threshold")]
+    pub voice_threshold: f32,
 }
 
 /* ---- defaults for the user preferences above (see `Config`) ---- */
@@ -207,6 +223,16 @@ fn default_welcome_tour_version() -> u32 {
 
 fn default_welcome_tour_enabled() -> bool {
     true
+}
+
+/* ---- Voice Agent defaults (Stage 16+) ---- */
+
+fn default_voice_inactivity_secs() -> u64 {
+    12
+}
+
+fn default_voice_threshold() -> f32 {
+    0.5
 }
 
 /// The user preferences the settings screens read and write: web search,
@@ -462,6 +488,10 @@ impl Store {
             welcome_tour_completed: default_welcome_tour_completed(),
             welcome_tour_version: default_welcome_tour_version(),
             welcome_tour_enabled: default_welcome_tour_enabled(),
+            // Voice Agent (Stage 16+)
+            wake_word_model: None,
+            voice_inactivity_secs: default_voice_inactivity_secs(),
+            voice_threshold: default_voice_threshold(),
         };
         self.save_config(&config)?;
         Ok((master.to_bytes(), config))
@@ -1232,6 +1262,34 @@ mod tests {
         // The migration doesn't disturb the older settings either.
         assert_eq!(parsed.kv_quant.as_deref(), Some("q8_0"));
         assert_eq!(parsed.target_ctx, Some(4096));
+        // …and the Stage 16+ voice-agent fields fall back to their
+        // defaults on a config written before they existed.
+        assert_eq!(parsed.wake_word_model, None);
+        assert_eq!(parsed.voice_inactivity_secs, 12);
+        assert_eq!(parsed.voice_threshold, 0.5);
+    }
+
+    #[test]
+    fn voice_agent_config_round_trips_through_the_config_file() {
+        let store = temp_store("voice-agent");
+        let (_master, mut config) = store.create_config("1234").expect("config");
+        assert_eq!(config.wake_word_model, None);
+        assert_eq!(config.voice_inactivity_secs, 12);
+        assert_eq!(config.voice_threshold, 0.5);
+
+        config.wake_word_model = Some("/home/user/hey_jerry.onnx".to_string());
+        config.voice_inactivity_secs = 20;
+        config.voice_threshold = 0.65;
+        store.save_config(&config).expect("save");
+
+        let reloaded = store.read_config().expect("read back");
+        assert_eq!(
+            reloaded.wake_word_model.as_deref(),
+            Some("/home/user/hey_jerry.onnx")
+        );
+        assert_eq!(reloaded.voice_inactivity_secs, 20);
+        assert_eq!(reloaded.voice_threshold, 0.65);
+        let _ = fs::remove_dir_all(&store.data_dir);
     }
 
     #[test]

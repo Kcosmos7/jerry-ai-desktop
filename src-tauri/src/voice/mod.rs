@@ -1,7 +1,18 @@
-//! Voice synthesis using Phonon 31M via the `ptts` crate.
+//! Voice — speech synthesis (Phonon 31M via `ptts`) and, from Stage 2 on,
+//! the Voice Agent mode pipeline that lives beside it in this directory.
 //!
-//! Downloads the model and voice assets on first use, caches them in memory,
-//! and provides a `synthesize` command for the frontend.
+//! This file keeps the synthesis side: it downloads the model and voice
+//! assets on first use, caches them in memory, and provides the
+//! `synthesize` / `speak_voice` commands for the frontend. The agent
+//! modules (`state`, `capture`, `wake`, `stt`, `agent`) are siblings —
+//! being descendants of this module, they can also reach the synthesis
+//! internals (worker channel, voice resolution) without new visibility.
+
+pub mod agent;
+pub mod capture;
+pub mod state;
+pub mod stt;
+pub mod wake;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
