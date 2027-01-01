@@ -1309,6 +1309,16 @@ fn voice_agent_talk(state: State<'_, AppState>) -> Result<(), String> {
     }
 }
 
+/// Start over with a fresh voice conversation: delete the standing
+/// voice session(s) and create an empty one. The frontend stops the
+/// agent first, then restarts it against the new conversation.
+#[tauri::command]
+async fn reset_voice_conversation(state: State<'_, AppState>) -> Result<(), String> {
+    let key = state.unlocked_key()?;
+    voice::agent::reset_voice_conversations(&state.store, &key)?;
+    Ok(())
+}
+
 /// Everything the voice stage needs to decide what to show.
 #[tauri::command]
 async fn get_voice_agent_status(
@@ -1450,6 +1460,7 @@ pub fn run() {
             voice_agent_interrupt,
             voice_agent_talk,
             get_voice_agent_status,
+            reset_voice_conversation,
             ensure_stt_assets,
             cancel_stt_download,
             set_voice_agent_config,

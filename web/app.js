@@ -1775,6 +1775,40 @@
     window.JerryVoice.stopped();
   }
 
+  // "New voice chat": stop the agent, delete the standing voice
+  // session, create a fresh empty one, restart against it. Two-step
+  // inline confirm (no native dialog; same pattern as Settings reset)
+  // because it throws the conversation away.
+  let newChatArmed = false;
+  let newChatArmTimer = null;
+  async function newVoiceChat() {
+    const btn = $("voiceNewBtn");
+    if (!newChatArmed) {
+      newChatArmed = true;
+      if (btn) btn.textContent = "Click again to clear this conversation";
+      clearTimeout(newChatArmTimer);
+      newChatArmTimer = setTimeout(() => {
+        newChatArmed = false;
+        if (btn) btn.textContent = "New voice chat";
+      }, 4000);
+      return;
+    }
+    newChatArmed = false;
+    clearTimeout(newChatArmTimer);
+    if (btn) btn.textContent = "New voice chat";
+    await stopVoiceAgent();
+    try {
+      await invoke("reset_voice_conversation");
+      toast("Started a fresh voice conversation.");
+    } catch (error) {
+      toast(
+        typeof error === "string" ? error : "Jerry couldn't start a new voice conversation. Please try again."
+      );
+    }
+    voiceAgent.status = null;
+    await ensureVoiceAgent();
+  }
+
   // The Talk button: one control, two roles — start the agent when it
   // is off, push-to-talk when it is running.
   function voiceTalk() {
@@ -4244,6 +4278,7 @@
       window.JerryVoice.init({
         onTalk: voiceTalk,
         onStop: stopVoiceAgent,
+        onNewVoiceChat: newVoiceChat,
         onDownloadStt: downloadSttAssets,
         onCancelStt: cancelSttDownload,
         onDownloadTts: downloadTtsAssets,
@@ -5265,6 +5300,8 @@
             return null;
           case "set_voice_agent_config":
             return mockVoiceStatus();
+          case "reset_voice_conversation":
+            return null;
 
           default:
             throw "Unknown mock command: " + command;

@@ -83,9 +83,14 @@
   function updateControls() {
     const talk = $("voiceTalkBtn");
     const stop = $("voiceStopBtn");
+    const newChat = $("voiceNewBtn");
     if (!talk || !stop) return;
     const setupShowing = setupCardsVisible();
     stop.hidden = !running;
+    // "New voice chat" is available whenever the setup cards aren't
+    // owning the screen — running or off, it resets the conversation
+    // and (re)starts the agent against the fresh one.
+    if (newChat) newChat.hidden = setupShowing || !micOk;
     if (!running) {
       // Off: the primary button starts the agent (setup blocks it).
       talk.hidden = setupShowing || !micOk;
@@ -342,11 +347,14 @@
     handlers = h || {};
     const talk = $("voiceTalkBtn");
     const stop = $("voiceStopBtn");
+    const newChat = $("voiceNewBtn");
     const sttDownload = $("voiceSttDownload");
     const sttCancel = $("voiceSttCancel");
     const ttsDownload = $("voiceTtsDownload");
     if (talk) talk.addEventListener("click", () => handlers.onTalk && handlers.onTalk());
     if (stop) stop.addEventListener("click", () => handlers.onStop && handlers.onStop());
+    if (newChat)
+      newChat.addEventListener("click", () => handlers.onNewVoiceChat && handlers.onNewVoiceChat());
     if (sttDownload)
       sttDownload.addEventListener("click", () => handlers.onDownloadStt && handlers.onDownloadStt());
     if (sttCancel)
