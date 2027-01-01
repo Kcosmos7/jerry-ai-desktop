@@ -1,0 +1,301 @@
+# Voice Agent Mode — Design Plan
+
+**Date:** 2026-12-31
+**Status:** Design complete; **Stage 1 spike done and passed** (2026-12-31) — both engines compile and produce real results on bundled audio; see §12 for the recorded facts. No app changes yet; Stage 2 (voice module split) is next.
+
+---
+
+## 1. Overview
+
+Voice Agent mode adds a second, voice-first way to talk to Jerry. The topbar gains a **Chat | Voice Agent** segmented control (top-center, like the Chat/Cowork/Code selector). Selecting **Voice Agent** swaps the main area for a full-screen voice stage: the user speaks, Jerry listens, answers aloud, and stays in the conversation until an inactivity timeout returns it to standby.
+
+**Pipeline (v1, fully local):**
+
+```
+mic → wake-word ONNX (livekit-wakeword v2) → TinyASR streaming STT
+     → final transcript → LFM3-VL chat model → streamed reply
+     → Phonon 31M TTS (existing native playback) → speakers
+```
+
+**Goals**
+
+- Talk and hold conversations using the user's chosen model (the existing model chip).
+- Wake word ("Hey Jerry") detected locally, always-on in standby; no cloud, no accounts.
+- Phase 2 (designed here): converse and search the web when the model needs more information.
+- Phase 3 (placeholder only, deferred): autonomous on-screen tasks.
+
+**Non-goals (v1)**
+
+- Barge-in / full-duplex: v1 is half-duplex — the mic is gated (muted) while Jerry speaks.
+- Vision input (the `mmproj` projector is still out of scope, as before).
+- Multiple STT languages: v1 ships English only (one language per TinyASR session by design).
+
+---
+
+## 2. Components — verified facts
+
+### 2.1 Wake word: `livekit-wakeword` v2 (Apache-2.0)
+
+- **Crate:** `livekit-wakeword 0.2.0` on crates.io (repo: `livekit/rust-sdks`), Apache-2.0. API verified from source: `WakeWordModel::new(&[paths], sample_rate)`, `predict(&mut self, audio_chunk: &[i16]) -> Result<HashMap<String, f32>>`, `predict_clip`, `reset`, `model_names`.
+- **v2 streaming models only.** The crate rejects v1 classifier models (`WakeWordError::NotStreamingModel`) — old models must be retrained. The model runs at 16 kHz in 80 ms frames (1280 samples; `SAMPLE_RATE = 16_000`, `FRAME_SAMPLES = 1280`).
+- **Pure-Rust inference.** The crate's `build.rs` auto-selects the tract backend (`use_tract` cfg) on every target except aarch64-Windows, via `ort::set_api(ort_tract::api())` — no C++ ONNX Runtime is linked. The standard model is ~7 MB.
+- **Model is user-supplied.** Jerry never downloads or bundles a wake-word model (openWakeWord's pre-trained models are CC BY-NC-SA 4.0 — non-commercial; the standard `hey_livekit.onnx` from the LiveKit release is a usable stand-in while developing). The `.onnx` path is stored in the app config (§4.1); the user trains `hey_jerry.onnx` with the livekit-wakeword CLI (speech generated with LiveKit Inference TTS, ~11 min on an RTX PRO 6000 for the standard model).
+- **Wake trigger:** max score over models ≥ threshold (default `0.5`).
+
+### 2.2 Speech-to-text: TinyASR (Apache-2.0)
+
+- **Git dependency on `dkaraush/tinyasr`**, pinned to rev **`388ffb2eb7d3`** (main HEAD, 2026-12-31) — do not use crates.io `tinyasr 0.1.0` (stale, GPL-3.0, old API). The repo is Apache-2.0 since 2026-12-29. Re-verify the `Event`/`Word` shapes (§12) at every rev bump.
+- **Zero-dependency pure Rust** (no ONNX Runtime, no C FFI): `tinyasr::Models::load(tinyasr::Files { asr: &[u8], vad: &[u8] })` takes the recognizer (`.tzf`, uncompressed — the host unzips a `.tzf.gz` first) and the Silero VAD ONNX file. `flate2` is already a Jerry dependency for the unzip step. `Session::new(&models, &lang, Default::default())` takes **exactly one language**; `push(&mic)` yields `Event::Commit` / `Event::Replace` / `Event::Partial` (word vectors with `text`, `start`, `end`, `join`); `finish()` flushes. `SAMPLE_RATE = 16_000`.
+- **Assets:** language packs `.tzf.gz` (~30–38 MiB) on Hugging Face `TelegramMessenger/TinyASR`, plus the Silero VAD ONNX. v1 downloads the English pack on first use into `data_dir/voice/stt/` and decompresses in memory. Language selection / tinylid detection is a later enhancement.
+- **`Event` shape — confirmed by the spike** (rev `388ffb2eb7d3`, §12): `Commit(Vec<Word>)`, `Replace(Vec<Word>)`, `Partial { open: Vec<Word>, tail: Vec<Word> }`, `Eou { at: f32, p: f32 }`; `Word { text: String, start: f32, end: f32, join: bool }`. The English pack carries an end-of-turn head, so `Eou` fires at pauses (observed `at 1.44s, p=0.533`) — that is the end-of-turn signal `agent.rs` waits on.
+
+### 2.3 LLM and TTS — existing, unchanged
+
+- LLM: the selected GGUF via the existing `llama-server` chat pipeline (SSE `/v1/chat/completions`). The voice agent reuses the chat path; the transcript becomes a user message in a voice-session conversation.
+- TTS: Phonon 31M via the existing native playback worker (`voice::speak_voice`, rodio output, JerryV2 default voice). The agent speaks sentence chunks so first audio starts before the reply finishes.
+
+### 2.4 Mic capture
+
+- `cpal` is already in the dependency tree via `rodio 0.23` — add it as a direct dependency for input. Continuous 16 kHz mono f32 capture on a dedicated thread (`jerry-mic-in`), feeding a channel/ring buffer consumed by the wake detector and the STT session. No new native dependency.
+
+---
+
+## 3. Rust architecture
+
+The existing `src-tauri/src/voice.rs` becomes a **directory module** `src-tauri/src/voice/` (`voice/mod.rs` keeps the current TTS code and command paths `voice::speak_voice` etc. unchanged; the invoke_handler is untouched). New modules:
+
+| Module | Responsibility |
+|---|---|
+| `voice/mod.rs` | Existing TTS (Phonon 31M) — unchanged. |
+| `voice/state.rs` | Pure state machine: `VoiceState::{Standby, Listening, Thinking, Speaking}` + transition rules + inactivity timeout. No I/O — unit-testable. |
+| `voice/capture.rs` | cpal 16 kHz mono f32 capture thread → channel of chunks; mic mute gate (drops audio while TTS plays). |
+| `voice/wake.rs` | Loads the configured `.onnx` via `livekit-wakeword`, scores 80 ms frames, returns detections. |
+| `voice/stt.rs` | TinyASR asset download + `Session` wrapper: partials/final transcripts as `Word` vectors. |
+| `voice/agent.rs` | Orchestrator: wake → STT session → transcript → LLM reply → sentence-chunked TTS; timeout handling; event emission. |
+
+### 3.1 State machine (`voice/state.rs`)
+
+```rust
+pub enum VoiceState {
+    Standby,    // Only the wake detector runs; TinyASR idle, LLM untouched.
+    Listening,  // TinyASR streaming session open; partials emitted.
+    Thinking,   // Final transcript sent to the LLM; waiting for reply.
+    Speaking,   // Mic gated; sentence chunks play through Phonon.
+}
+```
+
+Transitions (all guarded, illegal ones are no-ops):
+
+```
+Standby   --wake(score >= threshold)--> Listening
+Standby   --manual talk button-------> Listening
+Listening --final transcript---------> Thinking
+Listening --inactivity timeout-------> Standby
+Thinking  --reply started------------> Speaking
+Thinking  --reply empty / error------> Standby
+Speaking  --reply finished-----------> Listening  (follow-up, timer reset)
+Speaking  --inactivity timeout-------> Standby
+Listening --user stops---------------> Standby
+```
+
+The inactivity timer is configurable (default **12 s**), reset on every wake, final transcript, and finished reply. `Listening`/`Speaking` are the only states where the timer runs.
+
+### 3.2 Event wire format
+
+The agent reports through a `Channel<VoiceAgentEvent>` registered by `start_voice_agent` (same pattern as `watch_stats` / `speak_voice`). Events are tagged, snake_case, matching the existing `VoiceEvent` convention:
+
+```json
+{"event": "state", "state": "listening"}
+{"event": "wake_detected", "score": 0.93}
+{"event": "partial_transcript", "text": "what time is it"}
+{"event": "final_transcript", "text": "What time is it?"}
+{"event": "reply", "text": "It is…"}
+{"event": "error", "message": "Couldn't hear you. Try again."}
+```
+
+`voice:state` payloads use the four `VoiceState` names; the frontend maps them onto the existing `setAppState` (Standby→`idle`, Listening→`receiving`, Thinking→`thinking`, Speaking→`speaking`).
+
+### 3.3 Tauri commands (registered in `lib.rs` invoke_handler)
+
+| Command | Purpose |
+|---|---|
+| `start_voice_agent(channel)` | Start the capture + standby loop. |
+| `stop_voice_agent()` | Stop capture, close STT session, return to idle. |
+| `get_voice_agent_status()` | `{ wake_word_model: Option<String>, wake_word_ready, stt_ready, stt_language }` |
+| `set_wake_word_model(path)` | Persist the `.onnx` path in `Config`. |
+| `set_voice_agent_config(inactivity_secs, threshold)` | Persist timer/threshold. |
+
+---
+
+## 4. Config additions (`store.rs`)
+
+All fields `#[serde(default)]` so existing configs keep parsing (the established migration pattern):
+
+```rust
+/// Path to a livekit-wakeword v2 .onnx model (user-supplied; Jerry never
+/// downloads or bundles one). None = no wake word configured.
+#[serde(default)]
+pub wake_word_model: Option<String>,
+/// Inactivity timer before returning to Standby (seconds; default 12).
+#[serde(default = "default_voice_inactivity_secs")]
+pub voice_inactivity_secs: u64,
+/// Wake-word score threshold (default 0.5).
+#[serde(default = "default_voice_threshold")]
+pub voice_threshold: f32,
+```
+
+The mode selector is frontend-only state (like the theme in localStorage); the backend has no mode concept — the agent simply starts/stops.
+
+---
+
+## 5. Frontend
+
+- **Topbar segmented control** (`#modeSwitch`): two buttons, `Chat` / `Voice Agent`, centered in the topbar (`role="tablist"`, `aria-selected`). Switching to Voice Agent hides `#chatScroller`, `#composer-wrap`, `#searchPanel` and shows the voice stage; switching back restores. The model chip stays visible (Phase 1 uses the selected model).
+- **Voice stage** (`#voiceStage`, full-screen, replaces the chat area): status orb + phase text ("Listening…", "Thinking…", "Speaking…", "Say 'Hey Jerry' to talk"), live partial transcript, and the latest reply text. Reuses the welcome tour's spectrum-ring styling; the ambient canvas stays behind it.
+- **`web/voice.js`** — new module following the `spectrum.js`/`ambient.js` pattern: renders the stage and subscribes to the agent channel. It must **not** call `invoke` directly; `app.js` stays the only invoke caller and passes handles in.
+- **Fallbacks:** if no wake model is configured, the stage says so plainly and offers a manual **Talk** button (push-to-talk) — the feature works before `hey_jerry.onnx` exists. If the mic can't open, the stage shows a plain-language error and a retry.
+- **Browser preview:** the existing mock backend gains `start_voice_agent` / `stop_voice_agent` / `get_voice_agent_status` stubs with a canned transcript so the stage can be previewed without hardware.
+
+---
+
+## 6. Phase 2 — search during conversation (design now)
+
+Two candidate mechanisms; the spike decides:
+
+- **A. Native tool calling (preferred, pending probe).** The engine speaks OpenAI-compatible `/v1/chat/completions` SSE, and llama.cpp supports `tools` / `tool_calls`. Probe whether LFM3-VL-2B (and the other three catalog models) emit reliable `tool_calls` for a `search_web` tool. If yes, the agent executes the call (`search_web_cmd` + `fetch_page_text`), then continues the stream with the result.
+- **B. `SEARCH:` marker protocol (fallback, model-agnostic).** The system prompt instructs the model to reply `SEARCH: <query>` when it needs external information. The agent detects the marker, runs the existing search + page-fetch path, and re-prompts with the fetched text; the final answer is spoken. Works on every catalog model with no probe.
+
+**Recommendation:** ship Phase 2 on option B; run the option-A probe in the spike stage and switch if LFM3-VL tool calling is reliable. Either way, search results are fetched page text (Stage 18 behavior), never citation lists, and the transcript/reply flow through the same events as Phase 1.
+
+---
+
+## 7. Phase 3 — autonomous on-screen tasks (placeholder only)
+
+Deferred. Sketch: the model emits structured intents (`ACTION: open_url <url>`, `ACTION: type <text>`), a task runner executes them through the existing Tauri opener/dialog plugins, and results stream back as observations. No implementation or UI in this plan; revisit only after Phases 1–2 are stable.
+
+---
+
+## 8. Latency budget (targets)
+
+| Step | Target | Basis |
+|---|---|---|
+| Wake detection | ≤ 1 s after phrase | 80 ms frames; ~16.5 ms CPU per second of audio (LiveKit benchmark) |
+| STT partials | streaming, ~real-time | TinyASR streaming pass |
+| STT final | ~0.3 s warm per phrase | TinyASR benchmark |
+| LLM first token | existing engine TTFT | unchanged |
+| First audio out | < 1 s after reply start | sentence-chunked TTS, existing streaming playback |
+
+---
+
+## 9. Testing strategy
+
+- **Unit tests (CI-safe, offline):** state machine transitions (Standby→Wake→Listening→Thinking→Speaking→timeout→Standby); mic gating during TTS (audio dropped while `Speaking`); transcript assembly from `Word` vectors (partial vs. final); wake threshold decision (pure function over a score stream); inactivity timeout arithmetic.
+- **Offline pipeline test:** drive `agent.rs` with a fake audio source (bundled 16 kHz mono wav) — no mic, no speakers. This exercises wake → STT → LLM-stub → TTS-stub end to end.
+- **Opt-in ignored tests:** `live_stt` (real TinyASR model, ~30–38 MiB download), `live_wakeword` (real `hey_livekit.onnx` + bundled wav), `live_voice_agent` (full loop, needs mic + speakers). Follow the existing `live_*` convention and `/tmp/opencode` cache pattern.
+- **Wire-format tests:** serde shape of `VoiceAgentEvent` (like `voice_events_serialize_to_the_wire_format`).
+
+---
+
+## 10. Staged build order
+
+1. **Spike (no app changes):** ✅ **DONE 2026-12-31** — tinyasr git dep (rev `388ffb2eb7d3`) compiles + transcribed the fixture wav (`Commit: "Hey LiveKit!"`); `livekit-wakeword 0.2.0` compiles + scores the fixture wavs (positive 0.947 ≥ 0.5, negative 0.174 < 0.5); tract (pure-Rust) backend confirmed — no ONNX Runtime linked. Recorded in §12.
+2. **Voice module split:** `voice.rs` → `voice/` directory; `state.rs` state machine + tests.
+3. **Pipeline:** `capture.rs` (cpal) + `wake.rs` + `stt.rs` + `agent.rs`; commands + events.
+4. **Frontend:** mode selector + voice stage + `voice.js`; app.js wiring.
+5. **Phase 2:** search mechanism (option B first; option A only if the probe passes).
+6. **Tests + docs:** unit tests, ignored live tests, manual native checks.
+
+---
+
+## 11. Risks / open questions
+
+- **Wake model training:** "Hey Jerry" does not exist pre-trained; training needs the livekit-wakeword CLI (GPU + LiveKit Inference TTS). Until then, development uses `hey_livekit.onnx` and/or the Talk button.
+- **TinyASR pinning:** the git dependency may churn; pin a rev and re-verify the `Event` shape at each bump. **Pinned: `388ffb2eb7d3`.**
+- **STT language:** one language per session; English-only v1. Pack selection / tinylid is future work.
+- **LFM3-VL tool calling** is unknown (Phase 2 probe).
+- **Mic permissions** on Linux are generally granted by default, but the capture thread must surface a plain-language failure if the device is missing or busy.
+
+---
+
+## 12. Spike findings (Stage 1, 2026-12-31) — the implementation contract
+
+Spike project: `/tmp/opencode/voice-agent-spike` (throwaway; two bins `wake_spike`, `stt_spike`, both **PASS**). Assets cached in its `assets/`. Re-run with `cargo run --bin wake_spike` / `cargo run --bin stt_spike`.
+
+### 12.1 Dependencies that compiled
+
+```toml
+tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "388ffb2eb7d3" }
+livekit-wakeword = "0.2"
+hound = "3"      # spike-only wav reader; the app will not need it
+flate2 = "1"     # already a Jerry dependency (gunzip)
+```
+
+`livekit-wakeword 0.2` pulls `ort 2.0.0-rc.11` + `ort-tract 0.2.0+0.22` + `tract 0.22.7` — all pure Rust. **Tract backend confirmed:** `ldd` on the built binary shows no ONNX Runtime shared library (5 libs total), and the build log compiles `tract-core`/`tract-onnx`/`ort-tract`. First dev build took ~10.5 min on this machine (cold cache) — CI will need that budget once these deps land in `src-tauri`.
+
+### 12.2 tinyasr API — exact shapes (rev `388ffb2eb7d3`)
+
+```rust
+pub const SAMPLE_RATE: u32 = 16_000;          // all audio in/out: mono f32 in [-1, 1]
+pub const DEFAULT_BEAM: usize = 4;            // 1 = greedy (fastest)
+
+pub struct Files<'a> { pub asr: &'a [u8], pub vad: &'a [u8] }  // .tzf + silero_vad.onnx, UNCOMPRESSED
+impl Models {
+    pub fn load(f: Files) -> Result<Models, &'static str>;
+    pub fn langs(&self) -> Vec<&str>;         // en-es-it-pt pack → ["en", "es", "it", "pt"]
+    pub fn set_threads(&mut self, threads: usize);
+    pub fn chunk_ms(&self) -> u32;            // streaming chunk size of the recognizer
+}
+impl Session {
+    pub fn new(m: &Models, lang: &str, opt: Options) -> Result<Session, String>; // exactly ONE language
+    pub fn push(&mut self, x: &[f32]) -> Vec<Event>;   // any chunk length works (spike used 1600 = 100 ms)
+    pub fn finish(&mut self) -> Vec<Event>;
+}
+pub struct Options {
+    pub clock: Option<Box<dyn Fn() -> f64>>,  // monotonic seconds; supply in live sessions
+    pub decode_rtf: f32,                      // default 0.1
+    pub beam: usize,                          // default 4; full-context re-decodes only
+    pub low_cpu: bool,                        // default false — set true for live sessions
+}
+pub struct Word { pub text: String, pub start: f32, pub end: f32, pub join: bool }
+pub enum Event {
+    Commit(Vec<Word>),                        // final words; never change
+    Replace(Vec<Word>),                       // replaces all committed words (tinypar full-context reformat at finish)
+    Partial { open: Vec<Word>, tail: Vec<Word> }, // open = full-context re-decode, tail = streaming pass (newest, least sure)
+    Eou { at: f32, p: f32 },                  // end-of-turn head at a pause: time s, P(speaker finished)
+}
+```
+
+Observed behaviour on the fixture wav (2.18 s of "Hey LiveKit"): models loaded from gunzipped bytes (asr 36,923,569 B, vad 2,204,103 B); event order `Partial{open:"",tail:""}` → `Eou{at:1.44, p:0.533}` → `Commit(["Hey LiveKit!"])`. **The English pack carries an end-of-turn head**, so `Eou` is a real end-of-turn signal — `agent.rs` should end a turn on a high-enough `p` after a pause (without the head, sentences only end after 1.6 s of silence). Language codes are normalized by `one_lang` (case, `uz`-style plain codes, script variants), so `"en"` is safe to pass verbatim.
+
+Implementation notes for `voice/stt.rs`:
+- Live sessions: `Options { clock: Some(monotonic), low_cpu: true, .. }` — `low_cpu` spaces re-decodes and shortens the EOU window so STT shares the CPU with the LLM engine; `clock` keeps re-decodes under ~1/3 of real time on slow devices.
+- Partial transcript text = `open` + `tail` word texts joined (that is what the frontend shows live); final text = the `Commit` words (a `Replace` at `finish()` may reformat them when tinypar is loaded — we do not load tinypar, so commits are final as they arrive).
+- `Word.start`/`Word.end` are seconds from session start — usable for timing/partial-progress UI later.
+
+### 12.3 livekit-wakeword API — exact shapes (0.2.0)
+
+```rust
+pub const SAMPLE_RATE: u32 = 16_000;
+pub const FRAME_SAMPLES: usize = 1280;        // 80 ms frames
+impl WakeWordModel {
+    pub fn new(paths: &[PathBuf], sample_rate: u32) -> Result<Self, WakeWordError>; // v2 streaming models only
+    pub fn predict(&mut self, frame: &[i16]) -> Result<HashMap<String, f32>>;       // keyed by model name
+    pub fn reset(&mut self) -> Result<(), WakeWordError>;                           // between sessions
+}
+```
+
+Observed on the fixture wavs: `positive.wav` max score **0.947**, `negative.wav` max score **0.174** — the default 0.5 threshold separates them with wide margin. Implementation notes for `voice/wake.rs`:
+- The score map is keyed by the model file stem (`"hey_livekit"` for the dev stand-in; it will be `"hey_jerry"` for the user's trained model) — **take the max over all values**, never look up a hardcoded name.
+- Feed exactly `FRAME_SAMPLES` i16 samples per `predict` call; keep a sub-frame remainder and carry it to the next call (mic chunks will not be 1280-aligned).
+- `reset()` when returning to Standby or starting a new session so a half-built score cannot leak across turns.
+
+### 12.4 Assets (verified downloads, exact files)
+
+| File | Source | Size | Notes |
+|---|---|---|---|
+| `hey_livekit.onnx` | `livekit/rust-sdks` → `livekit-wakeword/tests/fixtures/` | 7,406,178 B | dev stand-in wake model; user trains `hey_jerry.onnx` later |
+| `positive.wav` / `negative.wav` | same fixtures dir | 69,738 / 64,044 B | 16 kHz mono; positive says "Hey LiveKit" |
+| `en-es-it-pt.tzf.gz` | HF `TelegramMessenger/TinyASR` → `models/` | 32,201,841 B → 36,923,569 B | English pack (also es/it/pt); gunzip before `Models::load` |
+| `silero_vad.onnx.gz` | same | 1,936,861 B → 2,204,103 B | Silero VAD v5/v6 ONNX |
+
+The Stage 3 `voice/stt.rs` downloader targets the two `models/` files into `data_dir/voice/stt/` (existing `download::save_response_to` + `FileCheck::Any`, since neither is a GGUF). The wake `.onnx` is **never** downloaded by Jerry — the user supplies the path (§4.1); `hey_livekit.onnx` stays a dev-only fixture.
