@@ -934,10 +934,45 @@ impl AgentCore {
             actions.extend(self.standby_actions(Trigger::ReplyEmpty));
         }
         if self.state == VoiceState::Speaking {
-            // Audio is pending: the stall guard must be running.
-            self.stall.reset();
+            if self.turn_done && self.outstanding_tts == 0 {
+                // A short reply whose playback finished BEFORE the
+                // stream ended: the last `TtsDone` already came and
+                // went, so the follow-up transition happens here —
+                // waiting for a `TtsDone` that will never arrive would
+                // wedge the agent in Speaking until the stall guard
+                // fired it out 30 s later.
+                actions.extend(self.begin_follow_up_listening());
+            } else {
+                // Audio is pending: the stall guard must be running.
+                self.stall.reset();
+            }
         }
         actions
+    }
+
+    /// Speaking --ReplyFinished--> Listening: the conversation continues
+    /// without a new wake word, behind the speaker-tail shield. Shared
+    /// by the two paths that can reach it — the last sentence's
+    /// `finished` event, and a stream that ended with everything
+    /// already played (short replies).
+    fn begin_follow_up_listening(&mut self) -> Vec<AgentAction> {
+        self.state = transition(self.state, Trigger::ReplyFinished)
+            .expect("a finished reply returns to Listening");
+        self.gate.reset();
+        self.pending_text.clear();
+        self.last_partial.clear();
+        self.finalizing = false;
+        // The speaker is still ringing from this very reply — the
+        // follow-up episode opens behind the shield, not at full volume.
+        self.ear_open = EAR_OPEN_CHUNKS;
+        vec![
+            AgentAction::Emit(VoiceAgentEvent::State {
+                state: VoiceState::Listening,
+            }),
+            AgentAction::MicGate(true),
+            AgentAction::OpenTranscript,
+            AgentAction::WakeReset,
+        ]
     }
 
     pub fn on_tts_done(&mut self, _id: u64, outcome: TtsOutcome) -> Vec<AgentAction> {
@@ -959,24 +994,7 @@ impl AgentCore {
                 if self.state == VoiceState::Speaking {
                     self.stall.reset();
                     if self.turn_done && self.outstanding_tts == 0 {
-                        // Speaking --ReplyFinished--> Listening: the
-                        // conversation continues without a new wake word.
-                        self.state = transition(self.state, Trigger::ReplyFinished)
-                            .expect("a finished reply returns to Listening");
-                        self.gate.reset();
-                        self.pending_text.clear();
-                        self.last_partial.clear();
-                        self.finalizing = false;
-                        // The speaker is still ringing from this very
-                        // reply — the follow-up episode opens behind the
-                        // shield, not at full volume.
-                        self.ear_open = EAR_OPEN_CHUNKS;
-                        actions.push(AgentAction::Emit(VoiceAgentEvent::State {
-                            state: VoiceState::Listening,
-                        }));
-                        actions.push(AgentAction::MicGate(true));
-                        actions.push(AgentAction::OpenTranscript);
-                        actions.push(AgentAction::WakeReset);
+                        actions.extend(self.begin_follow_up_listening());
                     }
                 }
                 actions
@@ -1188,7 +1206,21 @@ pub async fn start(
         detector,
     };
     let session = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let runner_app = app.clone();
+    let clear_slot = {
+        let app = app.clone();
+        move || {
+            if let Some(state) = app.try_state::<crate::AppState>() {
+                if let Ok(mut slot) = state.voice_agent.lock() {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|handle| handle.session == session)
+                    {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    };
     tauri::async_runtime::spawn(async move {
         run(
             world,
@@ -1197,8 +1229,7 @@ pub async fn start(
             sig_rx,
             stt_rx,
             Some(capture_handle),
-            runner_app,
-            session,
+            Box::new(clear_slot),
         )
         .await;
     });
@@ -1301,7 +1332,6 @@ impl World {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run(
     mut world: World,
     mut audio_rx: tokio::sync::mpsc::Receiver<Vec<f32>>,
@@ -1309,8 +1339,7 @@ async fn run(
     mut sig_rx: tokio::sync::mpsc::UnboundedReceiver<Signal>,
     mut stt_rx: tokio::sync::mpsc::UnboundedReceiver<SttMsg>,
     mut capture_handle: Option<capture::CaptureHandle>,
-    app: AppHandle,
-    session: u64,
+    on_exit: Box<dyn FnOnce() + Send>,
 ) {
     let mut exit = false;
     // The machine decides the initial gate: Standby keeps the mic open
@@ -1456,21 +1485,13 @@ async fn run(
     }
     let _ = world.stt_tx.send(SttCmd::Shutdown);
 
-    // Free the AppState slot — but only if it still holds THIS session.
-    // A mic death or an STT failure ends the runner without the
-    // frontend asking, and the slot must not stay occupied ("already
-    // running" forever); a stop→restart race must never have the old
-    // runner clear the new one's handle.
-    if let Some(state) = app.try_state::<crate::AppState>() {
-        if let Ok(mut slot) = state.voice_agent.lock() {
-            if slot
-                .as_ref()
-                .is_some_and(|handle| handle.session == session)
-            {
-                *slot = None;
-            }
-        }
-    }
+    // Free the AppState slot. The production closure clears it only if
+    // the slot still holds THIS session (see `start()`) — a mic death
+    // or an STT failure ends the runner without the frontend asking,
+    // and the slot must not stay occupied ("already running" forever),
+    // while a stop→restart race can never have the old runner clear
+    // the new one's handle. Tests pass a plain flag.
+    on_exit();
 }
 
 /* ============================================================
@@ -2120,6 +2141,28 @@ mod tests {
     }
 
     #[test]
+    fn a_short_reply_that_finished_playing_before_the_stream_still_follows_up() {
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hi"]);
+        // One short sentence queues, and its playback finishes BEFORE
+        // the stream ends — the TtsDone comes first, and no further
+        // TtsDone will ever follow the TurnDone.
+        let actions = core.on_reply_delta("Sure.");
+        let speaks = has_speaks(&actions);
+        let actions = core.on_tts_done(speaks[0].0, TtsOutcome::Finished);
+        assert!(actions.is_empty());
+        assert_eq!(core.state(), VoiceState::Speaking);
+        // The stream ends with nothing pending: the follow-up must
+        // happen at the TurnDone, not in a TtsDone that never comes.
+        // (Without this, a short reply wedged the agent in Speaking
+        // until the 30 s stall guard fired it out.)
+        let actions = core.on_reply_done(Ok("Sure.".to_string()));
+        assert_eq!(core.state(), VoiceState::Listening);
+        assert!(actions.contains(&AgentAction::OpenTranscript));
+        assert!(actions.contains(&AgentAction::MicGate(true)));
+    }
+
+    #[test]
     fn the_wake_entry_has_no_speaker_tail_shield() {
         // Jerry was silent in Standby and the mic was already open — the
         // user is mid-utterance, so their first chunks must NOT be
@@ -2563,5 +2606,338 @@ mod tests {
         // system + the most recent 40.
         assert_eq!(messages.len(), 41);
         assert_eq!(messages[1].content, "msg 60");
+    }
+}
+
+#[cfg(test)]
+mod live {
+    //! The full runner, offline except for the recognition model — plan
+    //! §9's "offline pipeline test", one notch stronger: a fake microphone
+    //! (the fixture wav, chunked exactly like `capture.rs` chunks the real
+    //! one), the **real** STT worker on the **real** TinyASR model, a
+    //! scripted turn engine, and a recording TTS sink. This is the part of
+    //! the pipeline the pure-core tests cannot reach: the select loop, the
+    //! action executor, the signal routing, the turn task, the sink
+    //! interface. Opt-in: `cargo test live_agent_pipeline -- --ignored`.
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use super::super::stt::spawn_stt_worker;
+
+    // The same assets live_stt/live_wakeword use, in this test's own
+    // cache so it stays self-contained (the files are identical URLs —
+    // a second copy of ~35 MB on disk, nothing more).
+    const CACHE: &str = "/tmp/opencode/jerry-test-agent";
+    const PACK_URL: &str =
+        "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz?download=true";
+    const VAD_URL: &str =
+        "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz?download=true";
+    const WAV_URL: &str =
+        "https://raw.githubusercontent.com/livekit/rust-sdks/main/livekit-wakeword/tests/fixtures/positive.wav";
+    const PACK_NAME: &str = "en-es-it-pt.tzf.gz";
+    const VAD_NAME: &str = "silero_vad.onnx.gz";
+
+    async fn cached(name: &str, url: &str) -> PathBuf {
+        let dir = PathBuf::from(CACHE);
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        let path = dir.join(name);
+        if path.exists() {
+            return path;
+        }
+        let bytes = reqwest::get(url)
+            .await
+            .expect("fetch")
+            .error_for_status()
+            .expect("status")
+            .bytes()
+            .await
+            .expect("bytes");
+        std::fs::write(&path, &bytes).expect("write");
+        path
+    }
+
+    /// A turn engine on a script: two deltas, then done. The search path
+    /// is never exercised here (the canned reply holds no marker).
+    struct ScriptedTurn;
+
+    impl TurnEngine for ScriptedTurn {
+        fn turn(
+            &self,
+            _transcript: String,
+            on_delta: Arc<dyn Fn(String) + Send + Sync>,
+        ) -> TurnFuture {
+            Box::pin(async move {
+                on_delta("Hello! ".to_string());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                on_delta("The pipeline works end to end.".to_string());
+                Ok("Hello! The pipeline works end to end.".to_string())
+            })
+        }
+
+        fn search_turn(
+            &self,
+            _query: String,
+            _on_delta: Arc<dyn Fn(String) + Send + Sync>,
+        ) -> TurnFuture {
+            Box::pin(async move { Err("this test never searches".to_string()) })
+        }
+    }
+
+    /// A TTS sink that records sentences and reports playback finished a
+    /// moment later — asynchronously, like the real worker, so the
+    /// TtsDone/TurnDone ordering matches production.
+    struct RecordingTts {
+        sentences: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SpeechSink for RecordingTts {
+        fn speak(&self, _id: u64, sentence: &str, on_done: Arc<dyn Fn(TtsOutcome) + Send + Sync>) {
+            self.sentences.lock().unwrap().push(sentence.to_string());
+            let on_done = on_done.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                on_done(TtsOutcome::Finished);
+            });
+        }
+
+        fn stop(&self) {}
+    }
+
+    /// Poll the collected events until `predicate` holds, or fail after
+    /// `timeout`. The runner emits into an Arc<Mutex<Vec>>, so this is
+    /// the simplest honest wait.
+    async fn wait_for_event(
+        events: &Arc<Mutex<Vec<VoiceAgentEvent>>>,
+        predicate: impl Fn(&VoiceAgentEvent) -> bool,
+        timeout: Duration,
+        label: &str,
+    ) -> VoiceAgentEvent {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(found) = events.lock().unwrap().iter().find(|e| predicate(e)) {
+                return found.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}; events so far: {:#?}",
+                events.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the real TinyASR worker on the real fixture wav (~35 MB assets, cached)"]
+    async fn live_agent_pipeline_runs_a_full_turn() {
+        // ---- assets + data dir ----
+        let cache = PathBuf::from(CACHE);
+        let data_dir = cache.join("data");
+        let stt_dir = data_dir.join("voice").join("stt");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&stt_dir).expect("stt dir");
+        std::fs::copy(cached(PACK_NAME, PACK_URL).await, stt_dir.join(PACK_NAME)).expect("pack");
+        std::fs::copy(cached(VAD_NAME, VAD_URL).await, stt_dir.join(VAD_NAME)).expect("vad");
+
+        // The fixture: 2.18 s of someone saying "Hey LiveKit".
+        let wav = cached("positive.wav", WAV_URL).await;
+        let samples: Vec<f32> = {
+            let mut reader = hound::WavReader::open(&wav).expect("open wav");
+            let spec = reader.spec();
+            assert_eq!(spec.sample_rate, 16_000);
+            assert_eq!(spec.channels, 1);
+            reader
+                .samples::<i16>()
+                .map(|s| s.expect("sample") as f32 / 32768.0)
+                .collect()
+        };
+
+        // ---- the runner, on fake ports ----
+        let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stt_tx, stt_rx) = spawn_stt_worker(data_dir.clone());
+
+        let events: Arc<Mutex<Vec<VoiceAgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = events.clone();
+        let sentences: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let world = World {
+            core: AgentCore::new(12),
+            emit: Box::new(move |event: VoiceAgentEvent| {
+                collector.lock().unwrap().push(event);
+            }),
+            gated: Arc::new(AtomicBool::new(false)),
+            stt_tx,
+            sig_tx,
+            turn_cancel: Arc::new(AtomicBool::new(false)),
+            tts: Arc::new(RecordingTts {
+                sentences: sentences.clone(),
+            }),
+            engine: Arc::new(ScriptedTurn),
+            detector: None, // no wake model in this test — the Talk path
+        };
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let exit_flag = exited.clone();
+        let runner = tokio::spawn(run(
+            world,
+            audio_rx,
+            cmd_rx,
+            sig_rx,
+            stt_rx,
+            None, // no capture handle — the fake mic IS the channel
+            Box::new(move || exit_flag.store(true, Ordering::Relaxed)),
+        ));
+
+        // ---- Talk opens the episode, the wav is the user ----
+        cmd_tx.send(AgentCmd::Talk).expect("runner alive");
+        wait_for_event(
+            &events,
+            |e| {
+                matches!(
+                    e,
+                    VoiceAgentEvent::State {
+                        state: VoiceState::Listening
+                    }
+                )
+            },
+            Duration::from_secs(60),
+            "listening",
+        )
+        .await;
+
+        // Feed the wav in capture-sized chunks, exactly like the real
+        // capture thread does.
+        for chunk in samples.chunks(capture::FRAME_SAMPLES) {
+            audio_tx.send(chunk.to_vec()).await.expect("runner reading");
+        }
+        // The real mic keeps talking after the speech ends: feed silence
+        // until the turn finalizes (the gate needs quiet chunks to
+        // settle — a frozen channel is a dead mic, covered elsewhere).
+        let silence = vec![0.0f32; capture::FRAME_SAMPLES];
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let done = events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, VoiceAgentEvent::FinalTranscript { .. }));
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the turn never finalized");
+            audio_tx
+                .send(silence.clone())
+                .await
+                .expect("runner reading");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // ---- what the real STT heard ----
+        let final_event = wait_for_event(
+            &events,
+            |e| matches!(e, VoiceAgentEvent::FinalTranscript { .. }),
+            Duration::from_secs(10),
+            "final transcript",
+        )
+        .await;
+        let transcript = match final_event {
+            VoiceAgentEvent::FinalTranscript { text } => text,
+            _ => unreachable!(),
+        };
+        println!("live_agent_pipeline: transcript {transcript:?}");
+        assert!(
+            transcript.to_lowercase().contains("livekit"),
+            "the real STT should hear the fixture phrase, got {transcript:?}"
+        );
+
+        // ---- the scripted reply, spoken by the recording sink ----
+        wait_for_event(
+            &events,
+            |e| {
+                matches!(
+                    e,
+                    VoiceAgentEvent::State {
+                        state: VoiceState::Thinking
+                    }
+                )
+            },
+            Duration::from_secs(10),
+            "thinking",
+        )
+        .await;
+        wait_for_event(
+            &events,
+            |e| matches!(e, VoiceAgentEvent::Reply { .. }),
+            Duration::from_secs(10),
+            "reply",
+        )
+        .await;
+        wait_for_event(
+            &events,
+            |e| matches!(e, VoiceAgentEvent::ReplyDone {}),
+            Duration::from_secs(10),
+            "reply done",
+        )
+        .await;
+        wait_for_event(
+            &events,
+            |e| {
+                matches!(
+                    e,
+                    VoiceAgentEvent::State {
+                        state: VoiceState::Speaking
+                    }
+                )
+            },
+            Duration::from_secs(10),
+            "speaking",
+        )
+        .await;
+
+        let spoken = sentences.lock().unwrap().clone();
+        assert_eq!(
+            spoken,
+            vec![
+                "Hello!".to_string(),
+                "The pipeline works end to end.".to_string()
+            ],
+            "the splitter should have produced exactly these sentences"
+        );
+
+        // ---- the follow-up: back to Listening, no wake word ----
+        // (A dedicated loop, not wait_for_event: the predicate needs the
+        // whole event list, and wait_for_event calls predicates while it
+        // holds the lock — re-locking inside would deadlock.)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let listenings = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        VoiceAgentEvent::State {
+                            state: VoiceState::Listening
+                        }
+                    )
+                })
+                .count();
+            if listenings >= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no follow-up listening");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // ---- stop: clean teardown ----
+        cmd_tx.send(AgentCmd::Stop).expect("runner alive");
+        runner.await.expect("runner should not panic");
+        assert!(exited.load(Ordering::Relaxed), "on_exit should have run");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        println!("live_agent_pipeline: full turn completed");
     }
 }
