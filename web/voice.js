@@ -247,6 +247,12 @@
           const el = $("voiceGenAnswerText");
           if (el) el.textContent += text;
         }
+        // Follow the generation: keep the newest tokens visible while
+        // streaming (the panel scrolls; the user can scroll up freely
+        // once generation settles — and during it, this only runs
+        // while the panel is expanded).
+        const genBody = $("voiceGenBody");
+        if (genBody && !genBody.hidden) genBody.scrollTop = genBody.scrollHeight;
         break;
       }
       case "reply_done":

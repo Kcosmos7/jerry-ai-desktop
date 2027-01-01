@@ -1847,7 +1847,15 @@ body.voice-mode .composer-wrap { display: none; }
   transition: transform var(--t-hover) var(--ease);
 }
 .voice-gen-toggle[aria-expanded="false"] .voice-gen-caret { transform: rotate(-90deg); }
-.voice-gen-body { padding: 0 14px 12px; }
+/* Long generations scroll inside the panel (complex prompts get long
+   answers — that is fine, they are readable here at your pace). */
+.voice-gen-body {
+  padding: 0 14px 12px;
+  max-height: 340px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 30%, transparent) transparent;
+}
 .voice-gen-body[hidden] { display: none; }
 .voice-gen-label {
   font-family: var(--font-ui); font-size: 11px; font-weight: 700;

@@ -149,9 +149,13 @@ pub fn sampling_for(model_key: &str) -> Value {
 /// The seeded "Welcome to Jerry" intro is dropped so prompts always begin
 /// with a user message, which every shipped chat template expects.
 pub fn chat_request(model_key: &str, messages: &[Message]) -> Value {
+    // Drop leading non-conversation messages (the stored welcome intro)
+    // — but preserve a leading system prompt: the predicate must stop
+    // at "system" too, or a system-first history (the voice agent's)
+    // silently loses its instructions before they reach the model.
     let history: Vec<Value> = messages
         .iter()
-        .skip_while(|message| message.role != "user")
+        .skip_while(|message| message.role != "user" && message.role != "system")
         .filter(|message| !message.content.trim().is_empty())
         .map(|message| {
             json!({
@@ -198,6 +202,8 @@ pub struct SseParser {
     buffer: String,
     done: bool,
     token_counts: Option<TokenCounts>,
+    /// Native tool-call fragments by index: (id, name, arguments-so-far).
+    tool_calls: std::collections::BTreeMap<usize, (String, String, String)>,
 }
 
 impl SseParser {
@@ -232,6 +238,7 @@ impl SseParser {
                 // than one, the last (most complete) measurement wins.
                 self.token_counts = Some(counts);
             }
+            accumulate_tool_calls(&mut self.tool_calls, data);
         }
         deltas
     }
@@ -243,6 +250,66 @@ impl SseParser {
     /// The engine's token counts from the final chunk, once seen.
     pub fn take_token_counts(&mut self) -> Option<TokenCounts> {
         self.token_counts.take()
+    }
+
+    /// The native tool calls reassembled from their fragments, in index
+    /// order. Fragments without a name yet are dropped.
+    pub fn take_tool_calls(&mut self) -> Vec<CompletedToolCall> {
+        std::mem::take(&mut self.tool_calls)
+            .into_iter()
+            .filter_map(|(_, (id, name, arguments))| {
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(CompletedToolCall {
+                        id,
+                        name,
+                        arguments,
+                    })
+                }
+            })
+            .collect()
+    }
+}
+
+/// Fold one payload's `delta.tool_calls` fragments into the accumulator:
+/// the first fragment of a call carries `id` + `function.name`, every
+/// fragment appends to `function.arguments` (verified against
+/// llama-server b13706 + LFM3-VL tool calling, 2027-01-01).
+fn accumulate_tool_calls(
+    map: &mut std::collections::BTreeMap<usize, (String, String, String)>,
+    data: &str,
+) {
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
+    let Some(calls) = value
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|choice| choice.get("delta"))
+        .and_then(|delta| delta.get("tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for (position, call) in calls.iter().enumerate() {
+        let index = call
+            .get("index")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(position);
+        let entry = map.entry(index).or_default();
+        if let Some(id) = call.get("id").and_then(Value::as_str) {
+            entry.0 = id.to_string();
+        }
+        if let Some(function) = call.get("function") {
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                entry.1.push_str(name);
+            }
+            if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                entry.2.push_str(args);
+            }
+        }
     }
 }
 
@@ -463,6 +530,16 @@ pub async fn start(
 /// One streamed reply plus the measurements taken while it streamed.
 /// Nothing here is estimated: the text is what arrived, the timings and
 /// counts were observed along the way.
+/// One completed native tool call from the stream (`delta.tool_calls`
+/// fragments reassembled by index — the OpenAI streaming shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletedToolCall {
+    pub id: String,
+    pub name: String,
+    /// The arguments JSON text, exactly as streamed.
+    pub arguments: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct StreamedReply {
     /// The accumulated reply text.
@@ -477,6 +554,10 @@ pub struct StreamedReply {
     /// The stream was cut short by a stop request (`stop_generation`)
     /// rather than by the model finishing. The partial text is kept.
     pub cancelled: bool,
+    /// Native tool calls the model emitted (`delta.tool_calls`), in
+    /// order. Empty for models without tool calling and for every chat
+    /// request (chat never sends `tools`, so this stays empty there).
+    pub tool_calls: Vec<CompletedToolCall>,
 }
 
 /// POST a chat request and stream the reply.
@@ -622,6 +703,7 @@ async fn stream_chat_inner(
         ttft_ms,
         tokens: parser.take_token_counts(),
         cancelled,
+        tool_calls: parser.take_tool_calls(),
     })
 }
 
@@ -1326,6 +1408,25 @@ llamacpp:prompt_tokens_total 16
     }
 
     #[test]
+    fn chat_request_preserves_a_leading_system_prompt() {
+        // Regression: skip_while(role != "user") dropped a leading
+        // system message entirely — the voice agent's brevity/search
+        // instructions never reached the model. The welcome-intro drop
+        // must survive (see chat_request_streams_and_skips_the_welcome_intro).
+        let messages = vec![
+            message("system", "Keep replies short."),
+            message("user", "Hello!"),
+            message("assistant", "Hi again."),
+        ];
+        let body = chat_request("ministral", &messages);
+        let history = body["messages"].as_array().expect("messages array");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0]["role"], "system");
+        assert_eq!(history[0]["content"], "Keep replies short.");
+        assert_eq!(history[1]["role"], "user");
+    }
+
+    #[test]
     fn chat_request_uses_gemma_sampling_from_its_model_card() {
         let body = chat_request("gemma", &[message("user", "hi")]);
         assert_eq!(body["temperature"], 0.6);
@@ -1443,6 +1544,33 @@ llamacpp:prompt_tokens_total 16
         let bytes = b": keep-alive\nevent: message\nid: 3\ndata: not-json\n\n";
         assert!(parser.push(bytes).is_empty());
         assert!(!parser.saw_done());
+    }
+
+    #[test]
+    fn the_parser_reassembles_native_tool_call_fragments() {
+        // The exact fragment shape llama-server b13706 streams for
+        // LFM3-VL (probed 2027-01-01): id+name first, arguments in
+        // pieces, finish_reason "tool_calls".
+        let mut parser = SseParser::new();
+        let fragments = [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"search","arguments":"{"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"query\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Berlin weather\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+            "data: [DONE]",
+        ];
+        for fragment in fragments {
+            let _ = parser.push(format!("{fragment}\n").as_bytes());
+        }
+        assert_eq!(
+            parser.take_tool_calls(),
+            vec![CompletedToolCall {
+                id: "call_1".to_string(),
+                name: "search".to_string(),
+                arguments: "{\"query\":\"Berlin weather\"}".to_string(),
+            }]
+        );
+        assert!(parser.take_tool_calls().is_empty(), "taken once");
     }
 
     #[test]

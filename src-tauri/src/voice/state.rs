@@ -41,13 +41,18 @@ pub enum VoiceState {
 }
 
 impl VoiceState {
-    /// Whether the microphone feeds the agent in this state. The wake
-    /// detector needs audio in Standby; TinyASR needs it in Listening;
-    /// Thinking and Speaking gate it so Jerry never transcribes his own
-    /// voice (or a half-formed thought) — half-duplex v1, barge-in later.
-    /// The runner sets the capture gate from this on every start.
+    /// Whether capture delivers audio to the runner in this state.
+    /// Delivery is constant now — barge-in needs the wake detector fed
+    /// while Jerry is thinking and speaking ("Hey Jerry" interrupts
+    /// him). What differs per state is *consumption*, routed by the
+    /// runner: STT hears audio only in Listening; the wake detector
+    /// hears it in Standby/Thinking/Speaking. Jerry never transcribes
+    /// his own voice because the STT session is simply never fed
+    /// outside Listening. Half-duplex v1 keeps speech itself gated;
+    /// the wake word is the barge-in channel. The runner sets the
+    /// capture gate from this on every start.
     pub fn mic_open(&self) -> bool {
-        matches!(self, VoiceState::Standby | VoiceState::Listening)
+        true
     }
 }
 
@@ -292,11 +297,17 @@ mod tests {
     }
 
     #[test]
-    fn mic_is_open_only_for_standby_and_listening() {
-        assert!(VoiceState::Standby.mic_open());
-        assert!(VoiceState::Listening.mic_open());
-        assert!(!VoiceState::Thinking.mic_open());
-        assert!(!VoiceState::Speaking.mic_open());
+    fn audio_is_delivered_in_every_state_for_the_wake_detector() {
+        // Barge-in: the wake word must be hearable while Jerry talks.
+        // Consumption (STT vs. detector) is the runner's routing job.
+        for state in [
+            VoiceState::Standby,
+            VoiceState::Listening,
+            VoiceState::Thinking,
+            VoiceState::Speaking,
+        ] {
+            assert!(state.mic_open(), "{state:?}");
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -883,7 +883,11 @@ impl AgentCore {
             AgentAction::Emit(VoiceAgentEvent::State {
                 state: VoiceState::Thinking,
             }),
-            AgentAction::MicGate(false),
+            // The mic stays open during Thinking: the runner feeds the
+            // wake detector (not STT) so "Hey Jerry" can barge in
+            // mid-thought. STT consumption is gated by state routing,
+            // not by dropping audio at the capture.
+            AgentAction::MicGate(true),
             AgentAction::StartTurn { transcript: text },
         ]
     }
@@ -1173,8 +1177,9 @@ const VOICE_CONVERSATION_TITLE: &str = "Voice Session";
 const VOICE_SYSTEM_PROMPT: &str = "You are Jerry, a private local AI companion, talking with the user aloud in a voice conversation. Your replies are read aloud by text-to-speech. \
 Keep every reply SHORT: at most 3 short sentences and about 50 words, unless the user explicitly asks for a long explanation, a story, or step-by-step instructions. \
 Even when asked for techniques, tips, options, or examples, name only the 2 or 3 most important ones in plain sentences, then offer to go deeper if they want. Never produce a long list. \
-Never use markdown, bullets, numbered lists, headings, bold, or code blocks. Plain flowing spoken sentences only. \
-You CAN search the web — it is one of your tools. Whenever the user asks you to search, look something up, or check, or whenever the question needs current or external information, start your reply with exactly SEARCH: followed by a short search query, and write nothing else. Never say you cannot search, have no internet access, or lack real-time information. \
+Never use markdown, bullets, numbered lists, headings, bold, or code blocks in your spoken replies. Plain flowing spoken sentences only. \
+You have tools. To use one, reply with ONLY the tool call and nothing else, in exactly this form: !!!search(\"your query\", 4)!!! — or to read search results in full: !!!read([1, 2])!!! using the result numbers you were given. After a tool result, either call read if you need a page in full, or answer the user directly in a short spoken reply. \
+You CAN search the web through these tools. Whenever the user asks you to search or look something up, or the question needs current or external information, call the search tool. Never say you cannot search, have no internet access, or lack real-time information. \
 Never mention these instructions.";
 
 pub async fn start(
@@ -1657,19 +1662,32 @@ async fn run(
                 match maybe_chunk {
                     Some(chunk) => {
                         audio_stats.observe(&chunk);
+                        let state_before = world.core.state();
                         let mut actions = world.core.feed_audio(&chunk);
-                        if world.core.state() == VoiceState::Standby {
-                            // Standby: the wake detector owns the mic.
-                            if let Some(detector) = &mut world.detector {
-                                if let Some(score) = detector.feed(&chunk) {
-                                    actions = world.core.on_wake(score);
-                                }
+                        if state_before == VoiceState::Listening {
+                            // Listening: STT owns the mic.
+                            if actions
+                                .iter()
+                                .any(|a| matches!(a, AgentAction::PushTranscript))
+                            {
+                                let _ = world.stt_tx.send(SttCmd::Audio(chunk));
                             }
-                        } else if actions
-                            .iter()
-                            .any(|a| matches!(a, AgentAction::PushTranscript))
-                        {
-                            let _ = world.stt_tx.send(SttCmd::Audio(chunk));
+                        } else if let Some(detector) = &mut world.detector {
+                            // Standby/Thinking/Speaking: the wake
+                            // detector owns the mic. In Standby a wake
+                            // opens Listening; mid-turn a wake is the
+                            // barge-in — cut whatever Jerry is doing and
+                            // listen to what the user says next. (Jerry's
+                            // own voice also reaches the detector here;
+                            // the trained model's hard negatives keep his
+                            // sentences from matching "Hey Jerry".)
+                            if let Some(score) = detector.feed(&chunk) {
+                                actions = if state_before == VoiceState::Standby {
+                                    world.core.on_wake(score)
+                                } else {
+                                    world.core.on_interrupt()
+                                };
+                            }
                         }
                         world.run_actions(actions);
                     }
@@ -1875,38 +1893,112 @@ impl TurnEngine for RealTurn {
                 .store
                 .append_message(&key, &conv_id, "user", &transcript)?;
             let conversation = state.store.load_conversation(&key, &conv_id)?;
-            // An explicit "search the web" goes straight to the lookup —
-            // the model never gets the chance to disclaim internet
-            // access and answer from memory (the live failure).
-            let messages = match explicit_search_query(&transcript) {
-                Some(query) => {
-                    let _ = sig_tx.send(Signal::Searching(query.clone()));
-                    let context = lookup_context(&query).await;
-                    voice_request_messages(&conversation.messages, Some((&query, &context)))
+            let messages = voice_request_messages(&conversation.messages, None);
+            let native = native_tools_supported(&model);
+            let mut tool_state = ToolState::default();
+            let mut extra: Vec<serde_json::Value> = Vec::new();
+
+            // An explicit "search the web" seeds the loop with a search
+            // before the model is even consulted — it never gets the
+            // chance to disclaim internet access (the live failure).
+            if let Some(query) = explicit_search_query(&transcript) {
+                let call = ToolCall::Search {
+                    query: query.clone(),
+                    max_results: 4,
+                };
+                let result =
+                    execute_tool(&call, &mut tool_state, &state, &model, &cancel, &sig_tx).await;
+                extra.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": format!("!!!search({query:?}, 4)!!!")
+                }));
+                extra.push(tool_result_json(true, &result, None));
+            }
+
+            // The tool loop: stream → (tool call? execute + continue :
+            // answer). Answer tokens reach the core through the gate;
+            // tool-call replies are held back from speech entirely.
+            // Only the final answer is persisted — tool rounds are
+            // local to this turn.
+            let mut rounds = 0usize;
+            loop {
+                let mut body = inference::chat_request(&model, &messages);
+                cap_voice_length(&mut body);
+                if native {
+                    if let Some(object) = body.as_object_mut() {
+                        object.insert("tools".to_string(), native_tool_defs());
+                        object.insert("tool_choice".to_string(), serde_json::json!("auto"));
+                    }
                 }
-                None => voice_request_messages(&conversation.messages, None),
-            };
-            let mut body = inference::chat_request(&model, &messages);
-            cap_voice_length(&mut body);
-            let on_reasoning = reasoning_sink(&sig_tx);
-            let streamed =
-                stream_with_deltas(port, &body, &cancel, &on_delta, &on_reasoning, &state).await?;
-            if streamed.cancelled {
-                // Stopped mid-reply: the partial text stands, and the
-                // core has already left this turn.
-                return Ok(streamed.text);
+                if !extra.is_empty() {
+                    if let Some(arr) = body
+                        .get_mut("messages")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        arr.extend(extra.iter().cloned());
+                    }
+                }
+
+                let gate = Arc::new(Mutex::new(ToolCallGate::new(on_delta.clone())));
+                let gate_sink: Arc<dyn Fn(String) + Send + Sync> = {
+                    let gate = gate.clone();
+                    Arc::new(move |text: String| gate.lock().unwrap().push(&text))
+                };
+                let on_reasoning = reasoning_sink(&sig_tx);
+                let streamed =
+                    stream_with_deltas(port, &body, &cancel, &gate_sink, &on_reasoning, &state)
+                        .await?;
+
+                if streamed.cancelled {
+                    // Stopped mid-reply: the partial text stands, and the
+                    // core has already left this turn.
+                    return Ok(streamed.text);
+                }
+
+                // Native first (its content is usually empty), then the
+                // held marker call.
+                let detected: Option<(ToolCall, PendingKind)> = streamed
+                    .tool_calls
+                    .first()
+                    .map(|native_call| {
+                        (
+                            tool_call_from_native(native_call),
+                            PendingKind::Native(native_call.clone()),
+                        )
+                    })
+                    .or_else(|| {
+                        gate.lock()
+                            .unwrap()
+                            .finish()
+                            .map(|(call, raw)| (call, PendingKind::Marker(raw)))
+                    });
+
+                let Some((call, kind)) = detected else {
+                    if streamed.text.trim().is_empty() {
+                        return Err("The model didn't send a reply. Please try again.".to_string());
+                    }
+                    // A legacy SEARCH: that slipped the gate (preamble
+                    // before it) is never persisted either.
+                    if search_query(&streamed.text).is_none() {
+                        state
+                            .store
+                            .append_message(&key, &conv_id, "assistant", &streamed.text)?;
+                    }
+                    return Ok(streamed.text);
+                };
+
+                if rounds >= 4 {
+                    return Err(
+                        "Jerry looked things up a few times and got stuck. Please try again."
+                            .to_string(),
+                    );
+                }
+                rounds += 1;
+                let result =
+                    execute_tool(&call, &mut tool_state, &state, &model, &cancel, &sig_tx).await;
+                extra.push(assistant_call_json(&kind));
+                extra.push(tool_result_json(native, &result, kind.tool_call_id()));
             }
-            if streamed.text.trim().is_empty() {
-                return Err("The model didn't send a reply. Please try again.".to_string());
-            }
-            // A SEARCH: command is never persisted — the conversation
-            // keeps the user's question and the final spoken answer.
-            if search_query(&streamed.text).is_none() {
-                state
-                    .store
-                    .append_message(&key, &conv_id, "assistant", &streamed.text)?;
-            }
-            Ok(streamed.text)
         })
     }
 
@@ -2054,6 +2146,465 @@ async fn lookup_context(query: &str) -> String {
 fn cap_voice_length(body: &mut serde_json::Value) {
     if let Some(object) = body.as_object_mut() {
         object.insert("max_tokens".to_string(), serde_json::json!(240));
+    }
+}
+
+fn cap_tokens(body: &mut serde_json::Value, max: u64) {
+    if let Some(object) = body.as_object_mut() {
+        object.insert("max_tokens".to_string(), serde_json::json!(max));
+    }
+}
+
+/* ============================================================
+Tools — the registry the model calls.
+
+Two calling conventions, one execution path:
+- Native JSON tool calls (`delta.tool_calls`) when the model's
+  template supports them (LFM3-VL verified live, 2027-01-01).
+- The marker fallback `!!!name(args)!!!` for models that can't —
+  a reply consisting of exactly one call, held back from speech by
+  ToolCallGate until the stream ends.
+`search(query, max_results)` returns an indexed result list; the
+model then picks numbers and `read([indices])` fetches those pages
+and condenses them in a SEPARATE ephemeral conversation (never
+persisted) whose dense notes become the read tool's result.
+New tools join TOOL_DEFS + execute_tool; nothing else changes.
+============================================================ */
+
+/// One tool the model can call, parsed from either convention.
+#[derive(Debug, Clone, PartialEq)]
+enum ToolCall {
+    Search { query: String, max_results: usize },
+    Read { indices: Vec<usize> },
+    Unknown { name: String },
+}
+
+/// Per-turn tool state: the last search's results, by index — what
+/// `read` refers to. Lives only for one turn.
+#[derive(Default)]
+struct ToolState {
+    last_results: Vec<crate::search::SearchResult>,
+}
+
+/// OpenAI-style tool definitions for the native path (probed: LFM3-VL
+/// emits proper `tool_calls` with these, finish_reason "tool_calls").
+fn native_tool_defs() -> serde_json::Value {
+    serde_json::json!([
+        {"type": "function", "function": {
+            "name": "search",
+            "description": "Search the web. Returns an indexed list of results with titles, URLs and short descriptions. Use it whenever you need current or external information, then read the results you need in full.",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "The search query"},
+                "max_results": {"type": "integer", "description": "How many results to return (default 4, max 8)"}
+            }, "required": ["query"]}
+        }},
+        {"type": "function", "function": {
+            "name": "read",
+            "description": "Read specific search results in full. Pass the result numbers from the last search; returns dense condensed notes from those pages with no details lost.",
+            "parameters": {"type": "object", "properties": {
+                "indices": {"type": "array", "items": {"type": "integer"}, "description": "Result numbers from the last search, e.g. [1, 3]"}
+            }, "required": ["indices"]}
+        }}
+    ])
+}
+
+/// Models verified to emit native tool calls. Others use the marker
+/// fallback alone (their prompt teaches the syntax either way, and the
+/// gate handles both).
+fn native_tools_supported(model: &str) -> bool {
+    model == "lfm3vl"
+}
+
+fn tool_call_from_native(call: &inference::CompletedToolCall) -> ToolCall {
+    let args: serde_json::Value =
+        serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
+    match call.name.as_str() {
+        "search" => ToolCall::Search {
+            query: args["query"].as_str().unwrap_or_default().to_string(),
+            max_results: args["max_results"]
+                .as_u64()
+                .map(|n| (n as usize).clamp(1, 8))
+                .unwrap_or(4),
+        },
+        "read" => ToolCall::Read {
+            indices: args["indices"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_u64().map(|n| n as usize))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        other => ToolCall::Unknown {
+            name: other.to_string(),
+        },
+    }
+}
+
+/// Parse a complete reply as a tool call: the marker form
+/// `!!!search("query", 4)!!!` / `!!!read([1, 2])!!!`, or the legacy
+/// `SEARCH: query` line. `None` = ordinary answer text.
+fn parse_tool_call(text: &str) -> Option<ToolCall> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("!!!") {
+        let inner = rest.strip_suffix("!!!").unwrap_or(rest);
+        return parse_marker_call(inner);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("search:") {
+        let query = trimmed[trimmed.len() - rest.len()..]
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return None;
+        }
+        return Some(ToolCall::Search {
+            query,
+            max_results: 4,
+        });
+    }
+    None
+}
+
+fn parse_marker_call(inner: &str) -> Option<ToolCall> {
+    let inner = inner.trim();
+    if let Some(rest) = inner.strip_prefix("search") {
+        // The name must end at a call boundary, not run into a word.
+        if !rest.starts_with(|c: char| c == '(' || c.is_whitespace()) {
+            return None;
+        }
+        let open = rest.find('"')?;
+        let after_open = &rest[open + 1..];
+        let mut close = None;
+        let mut chars = after_open.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                continue;
+            }
+            if ch == '"' {
+                close = Some(index);
+                break;
+            }
+        }
+        let close = close?;
+        let query = after_open[..close].trim().to_string();
+        if query.is_empty() {
+            return None;
+        }
+        let max_results = first_int(&after_open[close + 1..])
+            .map(|n| n.clamp(1, 8))
+            .unwrap_or(4);
+        return Some(ToolCall::Search { query, max_results });
+    }
+    if let Some(rest) = inner.strip_prefix("read") {
+        if !rest.starts_with(|c: char| c == '(' || c.is_whitespace()) {
+            return None;
+        }
+        let indices = collect_ints(rest);
+        if indices.is_empty() {
+            return None;
+        }
+        return Some(ToolCall::Read { indices });
+    }
+    None
+}
+
+fn first_int(text: &str) -> Option<usize> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let run: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    run.parse().ok()
+}
+
+fn collect_ints(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if let Ok(n) = current.parse::<usize>() {
+                out.push(n);
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        if let Ok(n) = current.parse::<usize>() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Holds answer tokens back from speech while a reply might still turn
+/// out to be a tool call: forwards nothing until the text diverges from
+/// a call prefix (`!!!` / legacy `SEARCH:`), then releases everything
+/// buffered. A reply that ends still-held is a tool call — `finish`
+/// hands it to the loop, never to the speaker.
+struct ToolCallGate {
+    held: String,
+    decided: bool,
+    forward: Arc<dyn Fn(String) + Send + Sync>,
+}
+
+impl ToolCallGate {
+    fn new(forward: Arc<dyn Fn(String) + Send + Sync>) -> Self {
+        Self {
+            held: String::new(),
+            decided: false,
+            forward,
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if self.decided {
+            (self.forward)(delta.to_string());
+            return;
+        }
+        self.held.push_str(delta);
+        let trimmed = self.held.trim_start();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Still possibly a call — including a streamed PREFIX of the
+        // marker ("!" / "!!" before the third bang arrives, or a partial
+        // "sear" on its way to "search:").
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with("!!!")
+            || "!!!".starts_with(trimmed)
+            || lower.starts_with("search:")
+            || "search:".starts_with(&lower)
+        {
+            return;
+        }
+        self.decided = true;
+        let held = std::mem::take(&mut self.held);
+        (self.forward)(held);
+    }
+
+    /// At stream end: the parsed call + its raw text, when the reply
+    /// stayed held (a call-only reply). `None` for ordinary answers.
+    fn finish(&mut self) -> Option<(ToolCall, String)> {
+        if self.decided {
+            return None;
+        }
+        let raw = self.held.trim().to_string();
+        parse_tool_call(&raw).map(|call| (call, raw))
+    }
+}
+
+/// How a detected call was made: native JSON (keeps its id for the
+/// tool-result linkage) or the marker fallback (raw text).
+enum PendingKind {
+    Native(inference::CompletedToolCall),
+    Marker(String),
+}
+
+impl PendingKind {
+    fn tool_call_id(&self) -> Option<String> {
+        match self {
+            PendingKind::Native(call) => Some(call.id.clone()),
+            PendingKind::Marker(_) => None,
+        }
+    }
+}
+
+/// The assistant-side history entry for a call, in the shape the next
+/// request needs: OpenAI `tool_calls` for native, the raw marker text
+/// for the fallback.
+fn assistant_call_json(kind: &PendingKind) -> serde_json::Value {
+    match kind {
+        PendingKind::Native(call) => serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments}
+            }]
+        }),
+        PendingKind::Marker(raw) => serde_json::json!({
+            "role": "assistant",
+            "content": raw
+        }),
+    }
+}
+
+/// The tool result fed back into the loop: a proper `tool` message for
+/// native calls, a bracketed user turn for the marker fallback (whose
+/// templates have no tool role to render).
+fn tool_result_json(native: bool, result: &str, tool_call_id: Option<String>) -> serde_json::Value {
+    if native {
+        if let Some(id) = tool_call_id {
+            return serde_json::json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": result
+            });
+        }
+    }
+    serde_json::json!({
+        "role": "user",
+        "content": format!("[Tool result]\n{result}")
+    })
+}
+
+/// Execute one tool call for the loop. `search` stores its results in
+/// the turn's ToolState; `read` fetches the picked pages and condenses
+/// them in a separate ephemeral conversation (never persisted).
+async fn execute_tool(
+    call: &ToolCall,
+    tool_state: &mut ToolState,
+    state: &State<'_, crate::AppState>,
+    model: &str,
+    cancel: &AtomicBool,
+    sig_tx: &tokio::sync::mpsc::UnboundedSender<Signal>,
+) -> String {
+    match call {
+        ToolCall::Search { query, max_results } => {
+            let _ = sig_tx.send(Signal::Searching(query.clone()));
+            match crate::search::search_web(query, Some((*max_results).clamp(1, 8))).await {
+                Ok(response) => {
+                    tool_state.last_results = response.results.clone();
+                    if tool_state.last_results.is_empty() {
+                        format!("No web results found for \"{query}\".")
+                    } else {
+                        let mut out = format!("Search results for \"{query}\":\n");
+                        for (index, result) in tool_state.last_results.iter().enumerate() {
+                            out.push_str(&format!(
+                                "[{}] {} — {}\n    {}\n",
+                                index + 1,
+                                result.title,
+                                result.url,
+                                result.snippet
+                            ));
+                        }
+                        out.push_str(
+                            "Call read with the result numbers you want in full, \
+                             e.g. !!!read([1, 3])!!!, or answer directly if these \
+                             snippets are enough.",
+                        );
+                        out
+                    }
+                }
+                Err(e) => format!("The search didn't work: {e}"),
+            }
+        }
+        ToolCall::Read { indices } => {
+            let _ = sig_tx.send(Signal::Searching("the pages you picked".to_string()));
+            if tool_state.last_results.is_empty() {
+                return "No search results to read yet — call search first.".to_string();
+            }
+            let mut pages: Vec<(usize, String, String, String)> = Vec::new();
+            let mut notes: Vec<String> = Vec::new();
+            for index in indices {
+                match tool_state.last_results.get(index.saturating_sub(1)) {
+                    Some(result) => match crate::search::fetch_page_text(&result.url).await {
+                        Ok(page) => pages.push((*index, page.title, page.url.clone(), page.text)),
+                        Err(e) => {
+                            notes.push(format!("[{index}] couldn't open {}: {e}", result.url))
+                        }
+                    },
+                    None => notes.push(format!(
+                        "[{index}] no such result (valid: 1..={})",
+                        tool_state.last_results.len()
+                    )),
+                }
+            }
+            if pages.is_empty() {
+                return format!("None of those pages could be read.\n{}", notes.join("\n"));
+            }
+            let condensed = condense_pages(state, model, cancel, &pages).await;
+            let mut out = format!("Notes condensed from the pages you picked:\n{condensed}");
+            if !notes.is_empty() {
+                out.push_str(&format!(
+                    "\n\nPages that couldn't be read:\n{}",
+                    notes.join("\n")
+                ));
+            }
+            out
+        }
+        ToolCall::Unknown { name } => {
+            format!("Unknown tool '{name}'. Available tools: search, read.")
+        }
+    }
+}
+
+/// The separate, ephemeral condensation conversation: the picked pages
+/// go to the model with one job — keep every detail, lose only the
+/// bulk. Nothing here is persisted; the conversation is discarded the
+/// moment the notes come back. Falls back to raw excerpts when the
+/// condensation request fails or comes back empty.
+async fn condense_pages(
+    state: &State<'_, crate::AppState>,
+    model: &str,
+    cancel: &AtomicBool,
+    pages: &[(usize, String, String, String)],
+) -> String {
+    const CONDENSE_PROMPT: &str = "You condense web pages for another AI assistant. \
+Keep EVERY fact, name, number, date, price and detail from the pages. \
+Remove filler, repetition and navigation boilerplate only. \
+Write dense notes that are shorter than the source but lose nothing important. \
+Organize the notes by page number. Plain text, no preamble.";
+
+    let fallback = || {
+        pages
+            .iter()
+            .map(|(index, title, url, text)| {
+                let excerpt: String = text.chars().take(1500).collect();
+                format!("=== Page [{index}] {title} ({url}) ===\n{excerpt}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    let port = match crate::engine_port_for(model, state).await {
+        Ok(port) => port,
+        Err(_) => return fallback(),
+    };
+    let joined = pages
+        .iter()
+        .map(|(index, title, url, text)| {
+            let body: String = text.chars().take(6000).collect();
+            format!("=== Page [{index}] {title} ({url}) ===\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let messages = vec![
+        store::Message {
+            role: "system".to_string(),
+            content: CONDENSE_PROMPT.to_string(),
+            ts: 0,
+        },
+        store::Message {
+            role: "user".to_string(),
+            content: joined,
+            ts: 0,
+        },
+    ];
+    let mut body = inference::chat_request(model, &messages);
+    cap_tokens(&mut body, 900);
+    let timer = telemetry::RequestTimer::start();
+    match inference::stream_chat(port, &body, &None, cancel).await {
+        Ok(streamed) if !streamed.cancelled && !streamed.text.trim().is_empty() => {
+            let record = timer.finished_ok(
+                streamed.ttft_ms,
+                streamed.tokens,
+                streamed.text.chars().count(),
+            );
+            state.record_request(record);
+            streamed.text
+        }
+        _ => fallback(),
     }
 }
 
@@ -2406,7 +2957,9 @@ mod tests {
             e,
             VoiceAgentEvent::FinalTranscript { text } if text == "Hello there extra"
         )));
-        assert!(actions.contains(&AgentAction::MicGate(false)));
+        // The mic stays delivered into Thinking (wake detector barge-in);
+        // STT consumption is what gates, routed in the runner.
+        assert!(actions.contains(&AgentAction::MicGate(true)));
         assert!(matches!(
             actions.iter().find(|a| matches!(a, AgentAction::StartTurn { .. })),
             Some(AgentAction::StartTurn { transcript }) if transcript == "Hello there extra"
@@ -3155,6 +3708,95 @@ mod tests {
     }
 
     /* ---- text helpers ---- */
+
+    #[test]
+    fn marker_tool_calls_parse_in_their_shapes() {
+        // The user's syntax, plus the shapes a streaming 2B model
+        // actually emits (probed: !!!search("..." 4)!!! with no comma).
+        assert_eq!(
+            parse_tool_call("!!!search(\"why is the sky blue\", 4)!!!"),
+            Some(ToolCall::Search {
+                query: "why is the sky blue".to_string(),
+                max_results: 4
+            })
+        );
+        assert_eq!(
+            parse_tool_call("!!!search(\"what is the weather in Berlin today\" 4)!!!"),
+            Some(ToolCall::Search {
+                query: "what is the weather in Berlin today".to_string(),
+                max_results: 4
+            })
+        );
+        assert_eq!(
+            parse_tool_call("!!!search(\"cats\")!!!"),
+            Some(ToolCall::Search {
+                query: "cats".to_string(),
+                max_results: 4
+            })
+        );
+        assert_eq!(
+            parse_tool_call("!!!read([1, 3])!!!"),
+            Some(ToolCall::Read {
+                indices: vec![1, 3]
+            })
+        );
+        assert_eq!(
+            parse_tool_call("!!!read(2)!!!"),
+            Some(ToolCall::Read { indices: vec![2] })
+        );
+        // Legacy SEARCH: still understood.
+        assert_eq!(
+            parse_tool_call("SEARCH: best pizza in Rome"),
+            Some(ToolCall::Search {
+                query: "best pizza in Rome".to_string(),
+                max_results: 4
+            })
+        );
+        // Ordinary answers and lookalikes are not calls.
+        assert_eq!(
+            parse_tool_call("The sky is blue because of Rayleigh scattering."),
+            None
+        );
+        assert_eq!(parse_tool_call("!!!searchlight is a band!!!"), None);
+        assert_eq!(parse_tool_call(""), None);
+    }
+
+    #[test]
+    fn the_gate_holds_tool_calls_back_from_speech() {
+        let forwarded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = forwarded.clone();
+        let mut gate = ToolCallGate::new(Arc::new(move |text: String| {
+            sink.lock().unwrap().push(text);
+        }));
+        // A call streamed token by token: nothing forwarded while held.
+        for token in ["!!", "!search(", "\"cats\"", ", 4)", "!!!"] {
+            gate.push(token);
+        }
+        assert!(forwarded.lock().unwrap().is_empty());
+        assert_eq!(
+            gate.finish(),
+            Some((
+                ToolCall::Search {
+                    query: "cats".to_string(),
+                    max_results: 4
+                },
+                "!!!search(\"cats\", 4)!!!".to_string()
+            ))
+        );
+
+        // An ordinary answer diverges at once and releases everything.
+        let forwarded2 = forwarded.clone();
+        let mut gate = ToolCallGate::new(Arc::new(move |text: String| {
+            forwarded2.lock().unwrap().push(text);
+        }));
+        gate.push("Hel");
+        gate.push("lo there.");
+        assert_eq!(
+            forwarded.lock().unwrap().clone(),
+            vec!["Hel".to_string(), "lo there.".to_string()]
+        );
+        assert_eq!(gate.finish(), None);
+    }
 
     #[test]
     fn explicit_search_requests_are_detected() {

@@ -446,3 +446,55 @@ Three live-test findings, fixed together:
   markdown structures ever), and every voice request carries
   `max_tokens: 240` so a rambling list stops at the engine even if the
   model ignores the prompt.
+
+---
+
+## 16. Real tool calling (2027-01-01) — native JSON first, marker fallback
+
+The `SEARCH:` marker protocol (§6 option B) is superseded by a general
+tool loop inside `RealTurn` — the shape future tools (open_url, type,
+…) will plug into without touching the core:
+
+- **Registry:** `ToolCall::{Search{query,max_results}, Read{indices},
+  Unknown}` + `native_tool_defs()` (OpenAI schemas) + `execute_tool`.
+  Adding a tool = one variant + one def + one match arm.
+- **Native JSON calls verified live:** LFM3-VL + llama-server b13706
+  emits proper `tool_calls` deltas with `tools`+`tool_choice: auto`
+  sent (finish_reason `tool_calls`). `SseParser` reassembles the
+  fragments by index into `CompletedToolCall`s on `StreamedReply`.
+  Only `lfm3vl` sends `tools` today (`native_tools_supported`) — other
+  catalog models join when verified; all use the fallback meanwhile.
+- **Marker fallback `!!!name(args)!!!`** (e.g. `!!!search("why is the
+  sky blue", 4)!!!`, `!!!read([1, 3])!!!`) also probed working on
+  LFM3-VL. `ToolCallGate` holds a reply's tokens back from speech
+  while it could still be a call (prefix-aware: `"!"`, `"sear"` …);
+  a held reply at stream end is executed, never spoken. The legacy
+  `SEARCH:` line parses into the same `Search` call.
+- **The loop (≤4 tool rounds/turn, local messages only):** stream →
+  call? execute → append assistant-call + tool-result → stream again.
+  `search` returns an **indexed** result list (title/URL/snippet) and
+  stores it in the turn's `ToolState`; the model picks numbers and
+  `read` fetches those pages, then condenses them in a **separate
+  ephemeral conversation** (system prompt: keep every fact, lose only
+  bulk; max_tokens 900; never persisted, discarded after) whose dense
+  notes return as the read tool's result. Only the final spoken answer
+  is persisted. Explicit "search the web" requests seed the loop with
+  a search execution before the first stream (model discretion removed).
+- **Found en route (fixed):** `chat_request`'s
+  `skip_while(role != "user")` silently **dropped leading system
+  messages** — the voice system prompt (brevity + search instructions)
+  never reached the model at all. Now system-first histories keep
+  their system prompt; the welcome-intro drop is unchanged. This alone
+  explains much of the long-answer/disclaimer behavior.
+- **Barge-in by wake word:** capture now delivers audio in every
+  state; the runner routes it (STT only in Listening, wake detector in
+  Standby/Thinking/Speaking). "Hey Jerry" mid-speech/mid-thought fires
+  `on_interrupt` — speech cut, generation cancelled, back to Listening
+  behind the tail shield, and the user's continuing words become the
+  next prompt. Jerry's own voice reaches the detector too; the trained
+  model's hard negatives are the safeguard (a false wake costs one
+  interrupted reply).
+- **Scrollable generation:** the panel body caps at 340px with its own
+  scrollbar and follow-scrolls while streaming; long answers from
+  complex prompts are expected and readable at the user's pace (the
+  brevity prompt/cap still shape *spoken* replies).

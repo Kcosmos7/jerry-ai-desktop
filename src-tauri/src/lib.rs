@@ -409,6 +409,7 @@ async fn run_chat_reply_loaded(
                 ttft_ms: None,
                 tokens: None,
                 cancelled: true,
+                tool_calls: Vec::new(),
             },
         ));
     }
