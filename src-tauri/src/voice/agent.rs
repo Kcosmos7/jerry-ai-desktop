@@ -277,6 +277,17 @@ const EOU_FINAL: f32 = 0.5;
 /// this. Expiry means the playback worker wedged.
 const STALL_FLOOR: Duration = Duration::from_secs(30);
 
+/// Chunks dropped when a **follow-up** Listening episode opens (5 ×
+/// 80 ms = 400 ms) — the speaker-tail shield. `player.empty()` fires
+/// when rodio's queue is drained, but the device output buffer and the
+/// room's reverb still hold Jerry's own voice for a few hundred
+/// milliseconds; opening the mic and the STT session at that instant
+/// would feed his tail back into recognition (false transcripts, or
+/// worse, Jerry answering himself). The wake/talk entry needs no shield:
+/// Jerry was silent in Standby, and the mic was already open. The real
+/// fix is echo cancellation / barge-in (future); this is the v1 shield.
+const EAR_OPEN_CHUNKS: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
     Keep,
@@ -463,6 +474,9 @@ pub struct AgentCore {
     finalizing: bool,
     pending_text: String,
     last_partial: String,
+    /// Chunks left to drop on a follow-up episode (the speaker-tail
+    /// shield — see `EAR_OPEN_CHUNKS`). Zero on wake/talk entries.
+    ear_open: usize,
 
     // --- Current turn ---
     reply_buf: String,
@@ -487,6 +501,7 @@ impl AgentCore {
             finalizing: false,
             pending_text: String::new(),
             last_partial: String::new(),
+            ear_open: 0,
             reply_buf: String::new(),
             splitter: SentenceSplitter::new(),
             search_checked: false,
@@ -561,6 +576,7 @@ impl AgentCore {
         self.last_partial.clear();
         self.finalizing = false;
         self.stall.clear();
+        self.ear_open = 0;
     }
 
     /// The machine's exit to Standby, with the trigger that earned it.
@@ -653,6 +669,13 @@ impl AgentCore {
                 if self.finalizing {
                     // The episode is flushing; this chunk belongs to the
                     // past.
+                    return Vec::new();
+                }
+                if self.ear_open > 0 {
+                    // The speaker-tail shield: drop the chunk entirely —
+                    // the gate must not see Jerry's own voice as speech
+                    // energy, and the STT session must not hear it.
+                    self.ear_open -= 1;
                     return Vec::new();
                 }
                 let rms = chunk_rms(chunk);
@@ -944,6 +967,10 @@ impl AgentCore {
                         self.pending_text.clear();
                         self.last_partial.clear();
                         self.finalizing = false;
+                        // The speaker is still ringing from this very
+                        // reply — the follow-up episode opens behind the
+                        // shield, not at full volume.
+                        self.ear_open = EAR_OPEN_CHUNKS;
                         actions.push(AgentAction::Emit(VoiceAgentEvent::State {
                             state: VoiceState::Listening,
                         }));
@@ -1330,8 +1357,14 @@ async fn run(
                         }
                         world.run_actions(actions);
                     }
-                    // The capture channel closed: the mic is gone.
-                    None => exit = true,
+                    // The capture channel closed: the mic is gone (the
+                    // stream died without even firing the error callback).
+                    // Report it plainly instead of exiting silently.
+                    None => {
+                        let actions = world.core.on_mic_died();
+                        world.run_actions(actions);
+                        exit = true;
+                    }
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -1363,18 +1396,37 @@ async fn run(
                 }
             }
             stt = stt_rx.recv() => {
-                if let Some(msg) = stt {
-                    let fatal = matches!(msg, SttMsg::Failed(_));
-                    let actions = match msg {
-                        SttMsg::Recognized(events) => world.core.on_recognized(events),
-                        SttMsg::Closed => world.core.on_transcript_closed(),
-                        SttMsg::Failed(e) => world.core.on_error(e),
-                        SttMsg::Ready => Vec::new(),
-                    };
-                    world.run_actions(actions);
-                    if fatal {
-                        // Speech recognition is dead — the agent can
-                        // never listen again. Stop cleanly.
+                match stt {
+                    Some(msg) => {
+                        let fatal = matches!(msg, SttMsg::Failed(_));
+                        let actions = match msg {
+                            SttMsg::Recognized(events) => world.core.on_recognized(events),
+                            SttMsg::Closed => world.core.on_transcript_closed(),
+                            SttMsg::Failed(e) => world.core.on_error(e),
+                            SttMsg::Ready => Vec::new(),
+                        };
+                        world.run_actions(actions);
+                        if fatal {
+                            // Speech recognition is dead — the agent can
+                            // never listen again. Stop cleanly.
+                            let actions = world.core.on_stop();
+                            world.run_actions(actions);
+                            exit = true;
+                        }
+                    }
+                    // The channel closed without a message: the worker
+                    // panicked or died mid-episode. Left alone, the core
+                    // would sit in Listening forever (a Flush that never
+                    // answers, audio that goes nowhere) — the only exit
+                    // would be the mode switch. Say so and stop cleanly;
+                    // the session-identity slot cleanup frees the agent
+                    // for a restart.
+                    None => {
+                        let actions = world.core.on_error(
+                            "Speech recognition stopped running. Please start the voice agent again."
+                                .to_string(),
+                        );
+                        world.run_actions(actions);
                         let actions = world.core.on_stop();
                         world.run_actions(actions);
                         exit = true;
@@ -2032,7 +2084,11 @@ mod tests {
         // word, and a wake now would be ignored.
         assert_eq!(core.state(), VoiceState::Listening);
         assert!(core.on_wake(0.9).is_empty());
-        // The next utterance goes straight through STT again.
+        // The follow-up episode opens behind the speaker-tail shield:
+        // the first moments are dropped, then the utterance flows.
+        for _ in 0..EAR_OPEN_CHUNKS {
+            assert!(core.feed_audio(&loud_samples()).is_empty());
+        }
         core.feed_audio(&loud_samples());
         core.on_recognized(vec![commit(&["and", "again"])]);
         for _ in 0..20 {
@@ -2040,6 +2096,39 @@ mod tests {
         }
         core.on_transcript_closed();
         assert_eq!(core.state(), VoiceState::Thinking);
+    }
+
+    #[test]
+    fn the_speaker_tail_shield_drops_the_first_follow_up_chunks() {
+        // The room-side half of the follow-up transition: loud chunks
+        // (Jerry's own tail still ringing out of the speakers) are
+        // dropped for the whole window, the gate never sees them as
+        // speech, and audio flows again right after it.
+        let mut core = AgentCore::new(12);
+        to_thinking(&mut core, &["hi"]);
+        let actions = core.on_reply_delta("Done.");
+        let speaks = has_speaks(&actions);
+        core.on_reply_done(Ok("Done.".to_string()));
+        core.on_tts_done(speaks[0].0, TtsOutcome::Finished);
+        assert_eq!(core.state(), VoiceState::Listening);
+        for _ in 0..EAR_OPEN_CHUNKS {
+            assert!(core.feed_audio(&loud_samples()).is_empty());
+        }
+        assert!(core
+            .feed_audio(&loud_samples())
+            .contains(&AgentAction::PushTranscript));
+    }
+
+    #[test]
+    fn the_wake_entry_has_no_speaker_tail_shield() {
+        // Jerry was silent in Standby and the mic was already open — the
+        // user is mid-utterance, so their first chunks must NOT be
+        // dropped (that would eat the start of their sentence).
+        let mut core = AgentCore::new(12);
+        wake(&mut core);
+        assert!(core
+            .feed_audio(&loud_samples())
+            .contains(&AgentAction::PushTranscript));
     }
 
     /* ---- the SEARCH: protocol (plan §6, option B) ---- */

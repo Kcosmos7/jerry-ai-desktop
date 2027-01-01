@@ -24,6 +24,20 @@ pub const SAMPLE_RATE: u32 = livekit_wakeword::SAMPLE_RATE as u32;
 /// 80 ms of 16 kHz audio: the model's frame size.
 pub const FRAME_SAMPLES: usize = livekit_wakeword::FRAME_SAMPLES;
 
+// Compile-time framing contract (review finding, 2027-01-01): the
+// capture thread must emit exactly what this detector consumes. The
+// crate's `predict` tolerates any chunk length (it frames internally),
+// but the constants must not drift apart silently across a dependency
+// bump — a build failure is the cheapest place to catch that.
+const _: () = assert!(
+    livekit_wakeword::FRAME_SAMPLES == crate::voice::capture::FRAME_SAMPLES,
+    "capture frame size must match livekit-wakeword's FRAME_SAMPLES"
+);
+const _: () = assert!(
+    livekit_wakeword::SAMPLE_RATE as u32 == crate::voice::capture::SAMPLE_RATE,
+    "capture sample rate must match livekit-wakeword's SAMPLE_RATE"
+);
+
 /// Loads a wake-word model and turns mic audio into detections.
 pub struct WakeDetector {
     model: WakeWordModel,

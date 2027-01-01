@@ -32,6 +32,15 @@ use crate::download::{DownloadProgress, FileCheck};
 /// pack selection / tinylid detection is future work (plan §11).
 pub const STT_LANGUAGE: &str = "en";
 
+// Compile-time framing contract (review finding, 2027-01-01): TinyASR
+// eats 16 kHz mono f32 — exactly what the capture thread emits. Its
+// `push` accepts any chunk length (it frames internally at 40 ms), so
+// only the rate must never drift.
+const _: () = assert!(
+    tinyasr::SAMPLE_RATE == crate::voice::capture::SAMPLE_RATE,
+    "capture sample rate must match TinyASR's SAMPLE_RATE"
+);
+
 /// Asset filenames in `data_dir/voice/stt/`.
 pub const STT_PACK_FILE: &str = "en-es-it-pt.tzf.gz";
 pub const STT_VAD_FILE: &str = "silero_vad.onnx.gz";

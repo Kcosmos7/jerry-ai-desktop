@@ -57,6 +57,7 @@ mic → wake-word ONNX (livekit-wakeword v2) → TinyASR streaming STT
 ### 2.4 Mic capture
 
 - `cpal` is already in the dependency tree via `rodio 0.23` — add it as a direct dependency for input. Continuous 16 kHz mono f32 capture on a dedicated thread (`jerry-mic-in`), feeding a channel/ring buffer consumed by the wake detector and the STT session. No new native dependency.
+- **Review amendment (2027-01-01, §13.2):** requesting 16 kHz is the right *first* plan but not a safe *only* plan — advertised ranges can fail to activate on real hardware (Windows laptops, WASAPI shared-mode mix mismatches, beamforming arrays). The implementation opens in two plans: native 16 kHz first; on any build/play failure, the device default + the in-callback resampler. Capture only hard-fails when no plan works or the device delivers a format outside {F32, I16}.
 
 ---
 
@@ -99,6 +100,12 @@ Listening --user stops---------------> Standby
 ```
 
 The inactivity timer is configurable (default **12 s**), reset on every wake, final transcript, and finished reply. `Listening`/`Speaking` are the only states where the timer runs.
+
+**Review amendments (2027-01-01, §13.3–13.4):**
+
+- The table's `Speaking --inactivity timeout--> Standby` row is implemented as a **playback stall guard**: a Speaking-only timer of `max(inactivity, 30 s)`, reset by every sentence's `finished` event; expiry means the playback worker wedged, so it reports a plain-language error before returning to Standby (a literal user-inactivity timeout makes no sense while Jerry is the one making sound). Long replies cannot trip it: the splitter caps sentences at 180 chars (~12–15 s of speech), always under the guard floor.
+- `Thinking` has **no timer by design**: the first turn legitimately includes the engine download/start, `stream_chat`'s 600 s cap covers hangs, and Stop always works — the same contract the chat path has.
+- A **follow-up** Listening episode (Speaking → Listening, no wake word) opens behind a **speaker-tail shield**: its first 5 chunks (400 ms) are dropped before the gate sees energy and the STT session hears anything, because `player.empty()` fires while the device buffer and the room's reverb still hold Jerry's own voice. The wake/talk entry has no shield (Jerry was silent in Standby, and the mic was already open).
 
 ### 3.2 Event wire format
 
@@ -214,6 +221,8 @@ Deferred. Sketch: the model emits structured intents (`ACTION: open_url <url>`, 
 - **STT language:** one language per session; English-only v1. Pack selection / tinylid is future work.
 - **LFM3-VL tool calling** is unknown (Phase 2 probe).
 - **Mic permissions** on Linux are generally granted by default, but the capture thread must surface a plain-language failure if the device is missing or busy.
+- **Speaker tail / echo (added by the 2027-01-01 review):** without echo cancellation, anything the speakers play can come back through the mic. v1's half-duplex gate covers Thinking/Speaking, and the follow-up Listening episode's 400 ms shield (§3.1 amendments) covers the device-buffer/reverb tail at the transition — but a loud room and a fast talker can still beat it. The real fix is acoustic echo cancellation or barge-in; both are future work, and the shield's chunk count is the knob.
+- **STT worker death (added by the 2027-01-01 review):** a panicked recognition worker used to leave the agent wedged in Listening (a Flush that never answers). The runner now treats a closed STT channel as fatal — plain-language error, clean stop, the session-identity slot freed for an immediate restart.
 
 ---
 
@@ -299,3 +308,41 @@ Observed on the fixture wavs: `positive.wav` max score **0.947**, `negative.wav`
 | `silero_vad.onnx.gz` | same | 1,936,861 B → 2,204,103 B | Silero VAD v5/v6 ONNX |
 
 The Stage 3 `voice/stt.rs` downloader targets the two `models/` files into `data_dir/voice/stt/` (existing `download::save_response_to` + `FileCheck::Any`, since neither is a GGUF). The wake `.onnx` is **never** downloaded by Jerry — the user supplies the path (§4.1); `hey_livekit.onnx` stays a dev-only fixture.
+
+---
+
+## 13. Post-implementation review (2027-01-01) — four audits, verdicts, fixes
+
+A critical review of the implemented pipeline against the real crate APIs and real hardware behavior, run before the feature called itself done. Three areas produced real fixes (all in code, all test-covered — 192 unit tests pass); one confirmed the design safe and added hardening.
+
+### 13.1 Data types & framing — SAFE (verified against sources, hardened)
+
+Checked against the crate sources, not memory:
+
+- `livekit-wakeword 0.2.0` (`wakeword.rs`): `predict(&mut self, audio_chunk: &[i16])` accepts **any chunk length** — the crate frames internally at `FRAME_SAMPLES` (1280) and keeps sub-frame samples for the next call ("Samples that do not fill a step are kept for the next call"). It re-normalizes i16 → f32 itself (`÷ 32768.0`), so Jerry's f32→i16 (×32767) round-trips at 0.003% loss — irrelevant to ML scoring. `SAMPLE_RATE`/`FRAME_SAMPLES` are `usize` consts (16000/1280).
+- `tinyasr` (rev `388ffb2eb7d3`, `session.rs`): `push(&[f32])` — "Feed 16 kHz audio (any length)"; internal 40 ms (640-sample) frames, so 1280-sample chunks are exactly two internal frames. `SAMPLE_RATE: u32 = 16_000` is public.
+- `capture.rs` emits 16 kHz mono f32 in [-1, 1] in exact 1280-sample frames — the intersection of both contracts. The two live tests (real fixture wavs, real models, real worker) are the end-to-end proof.
+
+**Hardening added:** compile-time `const assert`s tie `capture::FRAME_SAMPLES`/`SAMPLE_RATE` to both crates' constants — a dependency bump that changes either fails the build instead of drifting silently. (`wake.rs`'s manual frame carry is belt-and-braces: the crate frames internally anyway.)
+
+### 13.2 16 kHz on real hardware — REAL ISSUE, FIXED
+
+Requesting 16 kHz via `supported_input_configs` + `try_with_sample_rate(16000)` is the right *first* plan (the OS daemon resamples with proper filtering), but an advertised range is a promise, not a guarantee: Windows laptops, shared-mode WASAPI mix mismatches, and beamforming mic arrays report ranges they cannot activate. The original code treated a failed `build_input_stream`/`play` on the preferred config as **fatal** — capture hard-failed on hardware the device-default path would have handled fine.
+
+**Fix:** `start_capture` runs two opening plans — (1) native 16 kHz; on any build/play failure, (2) `default_input_config` + the in-callback resampler (box-average for integer ratios, linear otherwise). The failure is logged and only surfaced if the second plan fails too.
+
+### 13.3 The Speaking → Listening moment — REAL ISSUE, FIXED
+
+`player.empty()` fires when rodio's queue is drained — but the **device output buffer and the room's reverb** still hold Jerry's own voice for a few hundred milliseconds. Opening the mic and the STT session at that instant fed his tail back into recognition: false transcripts, or Jerry answering himself. The wake/talk entry has no such risk (Jerry was silent in Standby, mic already open).
+
+**Fix:** a speaker-tail shield — a follow-up Listening episode drops its first **5 chunks (400 ms)** before the gate sees energy and the STT session hears anything. Counted in chunks, not wall-clock, so it stays deterministic under test. 400 ms + TinyASR's VAD covers the device tail and most reverb; the real fix is echo cancellation / barge-in (§11).
+
+### 13.4 State machine & timers — AUDITED, ONE REAL GAP FIXED
+
+Every edge of the §3.1 table was re-checked against the implementation:
+
+- **Long replies cannot cut Jerry off:** the Speaking stall guard (`max(inactivity, 30 s)`) resets on every sentence's `finished` event; the splitter caps sentences at 180 chars (~12–15 s of speech), so a healthy sentence always beats the guard.
+- **The plan's "Speaking --inactivity timeout--> Standby" row** is the stall guard → `Error` → Standby (see §3.1 amendments) — the table and the code now agree in writing.
+- **Thinking has no timer by design** — same contract as chat (§3.1 amendments).
+- **REAL GAP fixed:** a panicked STT worker closed its channel silently and the core sat in Listening-finalizing forever — no Flush answer, no audio path, no exit but the mode switch. The runner now treats a closed STT channel as fatal (plain-language error, clean stop, session-identity slot freed). A closed audio channel is likewise reported as mic death instead of exiting silently.
+- **Verified no stale-signal paths:** `TurnDone` always precedes the `ReplyFinished` that follows it; `TtsDone` fires exactly once per sentence; `outstanding_tts` is saturating and reset per turn; wake/Talk are ignored outside Standby; `ReplyDone` emits once per turn; the finalize path is single-entry (`finalizing` flag).

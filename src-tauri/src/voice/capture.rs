@@ -75,6 +75,20 @@ impl CaptureHandle {
 /// the agent is behind — dropping the newest frames is correct (a stale
 /// transcript is worse than a missing one).
 ///
+/// Two opening plans, in order:
+///
+/// 1. **Native 16 kHz** — the best path: the OS audio daemon (PipeWire,
+///    PulseAudio, WASAPI, CoreAudio) resamples the mic with proper
+///    filtering before it ever reaches us.
+/// 2. **Device default + our resampler** — taken when no supported range
+///    contains 16 kHz, *and* when a 16 kHz range **fails to activate**.
+///    That second case is the one that matters on real hardware: plenty
+///    of Windows laptops and USB mic arrays advertise ranges they cannot
+///    actually open (shared-mode mix mismatches, exclusive holds,
+///    beamforming arrays). An advertised range is a promise, not a
+///    guarantee — so a failed build or `play` falls through to the
+///    default config instead of ending the session with a raw cpal error.
+///
 /// Errors are plain language — the voice stage shows them verbatim.
 pub fn start_capture(
     gated: Arc<AtomicBool>,
@@ -87,45 +101,101 @@ pub fn start_capture(
     let device_error = Arc::new(AtomicBool::new(false));
     let dropped_frames = Arc::new(AtomicU64::new(0));
 
-    // Prefer a native 16 kHz config (mono, then stereo — the callback
-    // downmixes); fall back to the device default and resample here.
-    // (Each build arm below creates its own error callback from the
-    // shared flag — cpal's error callback is consumed by `build_*`.)
+    // Plan 1: a native 16 kHz config (mono before stereo — the callback
+    // downmixes; f32 before i16).
     let chosen: Option<(SupportedStreamConfig, CapturedFormat)> = device
         .supported_input_configs()
         .ok()
         .map(|ranges| ranges.collect::<Vec<_>>())
         .and_then(|ranges| pick_config(&ranges));
 
-    let (config, captured, resampler) = match chosen {
-        Some((sc, format)) => (sc.config(), format, None),
-        None => {
-            let default = device
-                .default_input_config()
-                .map_err(|e| format!("Jerry couldn't open the microphone: {e}"))?;
-            let captured = match default.sample_format() {
-                SampleFormat::F32 => CapturedFormat::F32,
-                SampleFormat::I16 => CapturedFormat::I16,
-                other => {
-                    return Err(format!(
-                        "Jerry couldn't open the microphone: it delivers {other:?} audio, \
-                         which Jerry can't read yet. Try a different microphone."
-                    ))
-                }
-            };
-            let rate = default.sample_rate();
-            let resampler = (rate != SAMPLE_RATE).then(|| Resampler::new(rate, SAMPLE_RATE));
-            (default.config(), captured, resampler)
+    if let Some((sc, format)) = chosen {
+        match open_stream(
+            &device,
+            sc.config(),
+            format,
+            None,
+            gated.clone(),
+            tx.clone(),
+            dropped_frames.clone(),
+            device_error.clone(),
+        ) {
+            Ok(stream) => {
+                return Ok(CaptureHandle {
+                    stream: Box::new(stream),
+                    device_error,
+                    dropped_frames,
+                })
+            }
+            Err(e) => {
+                // The advertised 16 kHz range would not open. Say so in
+                // the log and try the device default — the user only
+                // hears about it if that fails too.
+                eprintln!("capture: native 16 kHz config refused ({e}); falling back to the device default")
+            }
+        }
+    }
+
+    // Plan 2: the device default (whatever the OS says the mic really
+    // runs at), resampled here when it is not 16 kHz.
+    let default = device
+        .default_input_config()
+        .map_err(|e| format!("Jerry couldn't open the microphone: {e}"))?;
+    let format = match default.sample_format() {
+        SampleFormat::F32 => CapturedFormat::F32,
+        SampleFormat::I16 => CapturedFormat::I16,
+        other => {
+            return Err(format!(
+                "Jerry couldn't open the microphone: it delivers {other:?} audio, \
+                 which Jerry can't read yet. Try a different microphone."
+            ))
         }
     };
+    let rate = default.sample_rate();
+    let resampler = (rate != SAMPLE_RATE).then(|| Resampler::new(rate, SAMPLE_RATE));
+    let stream = open_stream(
+        &device,
+        default.config(),
+        format,
+        resampler,
+        gated,
+        tx,
+        dropped_frames.clone(),
+        device_error.clone(),
+    )?;
 
+    Ok(CaptureHandle {
+        stream: Box::new(stream),
+        device_error,
+        dropped_frames,
+    })
+}
+
+/// Build one input stream and start it. The pump (conversion, optional
+/// resampling, frame assembly, queue) is owned by the callback. An error
+/// here means the configuration did not activate — the caller decides
+/// whether to fall back to another plan or surface it.
+// Eight arguments, four of them the callback's plumbing (gate, queue,
+// two diagnostic flags) — one struct per caller would be more ceremony
+// than clarity. Same call `run()` makes.
+#[allow(clippy::too_many_arguments)]
+fn open_stream(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    format: CapturedFormat,
+    resampler: Option<Resampler>,
+    gated: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::Sender<Vec<f32>>,
+    dropped: Arc<AtomicU64>,
+    device_error: Arc<AtomicBool>,
+) -> Result<cpal::Stream, String> {
     let mut pump = Pump {
-        gated: gated.clone(),
+        gated,
         channels: config.channels,
         converted: Vec::new(),
         frames: Frames {
             tx,
-            dropped: dropped_frames.clone(),
+            dropped,
             resampler,
             resampled: Vec::new(),
             carry: Vec::new(),
@@ -133,7 +203,7 @@ pub fn start_capture(
     };
 
     let timeout = Some(Duration::from_millis(100));
-    let stream = match captured {
+    let stream = match format {
         CapturedFormat::F32 => {
             let err_flag = device_error.clone();
             let err_cb = move |err: cpal::Error| {
@@ -184,16 +254,13 @@ pub fn start_capture(
     };
 
     // Streams are created stopped — `play` is what actually starts the
-    // callback (true for input streams too, despite the name).
+    // callback (true for input streams too, despite the name). A play
+    // failure is an activation failure like any other: it returns Err so
+    // the caller can fall back.
     stream
         .play()
         .map_err(|e| format!("Jerry couldn't start the microphone: {e}"))?;
-
-    Ok(CaptureHandle {
-        stream: Box::new(stream),
-        device_error,
-        dropped_frames,
-    })
+    Ok(stream)
 }
 
 /// Is a microphone present at all? Cheap enough to call from the status
