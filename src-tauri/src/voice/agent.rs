@@ -1946,21 +1946,14 @@ impl TurnEngine for RealTurn {
             let mut tool_state = ToolState::default();
             let mut extra: Vec<serde_json::Value> = Vec::new();
 
-            // An explicit "search the web" seeds the loop with a search
-            // before the model is even consulted — it never gets the
-            // chance to disclaim internet access (the live failure).
-            if let Some(query) = explicit_search_query(&transcript) {
-                let call = ToolCall::Search {
-                    query: query.clone(),
-                    max_results: 4,
-                };
-                let result =
-                    execute_tool(&call, &mut tool_state, &state, &model, &cancel, &sig_tx).await;
-                extra.push(serde_json::json!({
-                    "role": "assistant",
-                    "content": format!("!!!search({query:?}, 4)!!!")
-                }));
-                extra.push(tool_result_json(true, &result, None));
+            // An explicit "search the web" appends an instruction telling
+            // the model to formulate the query itself: one short search
+            // sentence, then call the tool. Searching the raw transcript
+            // ("can you search the web and tell me…") makes poor queries
+            // and teaches the model nothing; the formulated query is both
+            // better search input and the model's own words.
+            if let Some(instruction) = explicit_search_instruction(&transcript) {
+                messages.push(instruction);
             }
 
             // The tool loop: stream → (tool call? execute + continue :
@@ -1972,6 +1965,7 @@ impl TurnEngine for RealTurn {
             let mut retry_cap: Option<u64> = None;
             let mut empty_retried = false;
             let mut fake_retried = false;
+            let mut final_mode = false;
             loop {
                 let mut body = inference::chat_request(&model, &messages);
                 match retry_cap {
@@ -1979,7 +1973,7 @@ impl TurnEngine for RealTurn {
                     None => cap_voice_length(&mut body),
                 }
                 retry_cap = None;
-                if native {
+                if native && !final_mode {
                     if let Some(object) = body.as_object_mut() {
                         object.insert("tools".to_string(), native_tool_defs());
                         object.insert("tool_choice".to_string(), serde_json::json!("auto"));
@@ -2083,6 +2077,32 @@ impl TurnEngine for RealTurn {
                     return Ok(streamed.text);
                 };
 
+                // A detected call, logged by name — the log is the only
+                // witness to how a tool loop spent its rounds.
+                let call_name = match &call {
+                    ToolCall::Search { .. } => "search",
+                    ToolCall::Read { .. } => "read",
+                    ToolCall::Unknown { name } => name.as_str(),
+                };
+                eprintln!("turn: tool call {call_name} (round {})", rounds + 1);
+
+                if rounds >= 4 && !final_mode {
+                    // Out of tool rounds: don't die mid-search. One last
+                    // stream with tools OFF and a direct instruction to
+                    // answer from what it already has — the user gets an
+                    // answer from the snippets/notes gathered so far
+                    // instead of an error drop to Standby.
+                    eprintln!("turn: tool limit reached — final answer stream");
+                    final_mode = true;
+                    extra.push(assistant_call_json(&kind));
+                    extra.push(tool_result_json(
+                        native,
+                        "Tool limit reached. Do not call any more tools — answer \
+                         the user directly now, briefly, using what you have.",
+                        kind.tool_call_id(),
+                    ));
+                    continue;
+                }
                 if rounds >= 4 {
                     return Err(
                         "Jerry looked things up a few times and got stuck. Please try again."
@@ -2181,6 +2201,21 @@ fn voice_request_messages(
 /// failure was a model that disclaimed internet access and answered
 /// from memory at length. Returns the transcript as the query (search
 /// engines cope fine with a natural-language query).
+/// The instruction appended when the user explicitly asked for a web
+/// search: the model formulates ONE short query sentence itself and
+/// calls the tool with it — never the raw transcript as the query.
+fn explicit_search_instruction(transcript: &str) -> Option<store::Message> {
+    explicit_search_query(transcript)?;
+    Some(store::Message {
+        role: "user".to_string(),
+        content: "[Instruction] The user asked you to search the web. Call the \
+                  search tool now with ONE short search query sentence that \
+                  captures exactly what they want to know, and nothing else."
+            .to_string(),
+        ts: 0,
+    })
+}
+
 fn explicit_search_query(transcript: &str) -> Option<String> {
     const TRIGGERS: &[&str] = &[
         "search the web",
@@ -2389,21 +2424,7 @@ fn tool_call_from_native(call: &inference::CompletedToolCall) -> ToolCall {
                 .unwrap_or(4),
         },
         "read" => ToolCall::Read {
-            // Flat-primitive schema: result numbers as one comma-separated
-            // string ("1,3"). An indices array is also accepted — some
-            // templates emit it unprompted.
-            indices: match args["results"].as_str() {
-                Some(text) => collect_ints(text),
-                None => args["indices"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|item| item.as_u64().map(|n| n as usize))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            },
+            indices: read_indices_from(&args),
         },
         other => ToolCall::Unknown {
             name: other.to_string(),
@@ -2418,6 +2439,35 @@ fn tool_call_from_native(call: &inference::CompletedToolCall) -> ToolCall {
 fn looks_like_fake_tool_output(text: &str) -> bool {
     let lower = text.trim_start().to_ascii_lowercase();
     lower.starts_with("[tool result]") || lower.starts_with("<result>") || text.contains("<result>")
+}
+
+/// Result numbers from a native `read` call's arguments, in every shape
+/// templates actually emit: the flat string schema ("1,3"), an array
+/// under either key, or a bare number. Anything else is empty — and an
+/// empty read must explain itself (see execute_tool), never loop.
+fn read_indices_from(args: &serde_json::Value) -> Vec<usize> {
+    fn ints(value: &serde_json::Value) -> Vec<usize> {
+        match value {
+            serde_json::Value::String(text) => collect_ints(text),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .filter_map(|item| item.as_u64().map(|n| n as usize))
+                .collect(),
+            serde_json::Value::Number(number) => number
+                .as_u64()
+                .map(|n| vec![n as usize])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+    let mut indices = ints(&args["results"]);
+    if indices.is_empty() {
+        indices = ints(&args["indices"]);
+    }
+    if indices.is_empty() {
+        indices = ints(&args["index"]);
+    }
+    indices
 }
 
 /// Parse a complete reply as a tool call: the marker form
@@ -2688,6 +2738,12 @@ async fn execute_tool(
             let _ = sig_tx.send(Signal::Searching("the pages you picked".to_string()));
             if tool_state.last_results.is_empty() {
                 return "No search results to read yet — call search first.".to_string();
+            }
+            if indices.is_empty() {
+                return format!(
+                    "Read needs result numbers (e.g. results=1,3). Valid now: 1..={}.",
+                    tool_state.last_results.len()
+                );
             }
             let mut pages: Vec<(usize, String, String, String)> = Vec::new();
             let mut notes: Vec<String> = Vec::new();
@@ -4157,6 +4213,65 @@ mod tests {
                 indices: vec![2, 4]
             }
         );
+    }
+
+    #[test]
+    fn explicit_search_instruction_asks_for_one_query_sentence() {
+        // The user-visible fix: the raw transcript is NEVER the search
+        // query — the model formulates one short query sentence itself.
+        let instruction = explicit_search_instruction(
+            "can you search the web and tell me what are some good photography techniques",
+        )
+        .expect("explicit request produces an instruction");
+        assert_eq!(instruction.role, "user");
+        assert!(
+            instruction
+                .content
+                .contains("ONE short search query sentence"),
+            "instruction: {}",
+            instruction.content
+        );
+        assert!(
+            instruction.content.contains("search the web"),
+            "instruction names the request: {}",
+            instruction.content
+        );
+        // Ordinary turns get no instruction.
+        assert!(explicit_search_instruction("what's the weather like today?").is_none());
+    }
+
+    #[test]
+    fn native_read_call_parses_every_argument_shape() {
+        // Templates emit read numbers many ways; a mis-parse that yields
+        // an empty read previously looped the model until rounds ran out.
+        let from_args = |arguments: &str| {
+            tool_call_from_native(&inference::CompletedToolCall {
+                id: "c".to_string(),
+                name: "read".to_string(),
+                arguments: arguments.to_string(),
+            })
+        };
+        assert_eq!(
+            from_args("{\"results\": \"1,3\"}"),
+            ToolCall::Read {
+                indices: vec![1, 3]
+            }
+        );
+        assert_eq!(
+            from_args("{\"results\": [1, 3]}"),
+            ToolCall::Read {
+                indices: vec![1, 3]
+            }
+        );
+        assert_eq!(
+            from_args("{\"indices\": [2]}"),
+            ToolCall::Read { indices: vec![2] }
+        );
+        assert_eq!(
+            from_args("{\"index\": 4}"),
+            ToolCall::Read { indices: vec![4] }
+        );
+        assert_eq!(from_args("{}"), ToolCall::Read { indices: vec![] });
     }
 
     #[test]

@@ -542,3 +542,12 @@ Hardening the tool layer for a 1.9B model and for the tools that follow:
   content), byte-for-byte the same behavior as without it, but now via
   the jinja template path that translates LFM3's native XML tool
   output into standard OpenAI JSON.
+- **Explicit searches are instructed, not seeded; rounds recover.** The raw
+  transcript was previously executed as the search query — poor queries,
+  nothing learned. Now an instruction message tells the model to formulate
+  ONE short query sentence itself and call search. And exhausting the
+  tool rounds (a mis-parsed `read` looping — five 0-char native streams in
+  the log) no longer errors the turn to Standby: `read` parses numbers
+  from every emitted shape, empty reads explain the valid range, calls
+  log by name, and the round limit forces one final tools-off answer
+  stream ("answer from what you have") before any failure is allowed.
