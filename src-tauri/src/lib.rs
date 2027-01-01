@@ -1309,69 +1309,6 @@ async fn get_voice_agent_status(
     ))
 }
 
-/// Pick the wake-word model (.onnx) through the native dialog, validate
-/// it by loading, and persist the path. Jerry never downloads or bundles
-/// a wake model — the user supplies it (plan §2.1).
-#[tauri::command]
-async fn pick_wake_word_model(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<voice::agent::VoiceAgentStatus, String> {
-    let _key = state.unlocked_key()?;
-
-    let dialog_app = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        dialog_app
-            .dialog()
-            .file()
-            .add_filter("Wake word model", &["onnx"])
-            .blocking_pick_file()
-    })
-    .await
-    .map_err(|error| format!("Jerry couldn't open the file chooser: {error}"))?;
-
-    let Some(file) = picked else {
-        // Cancelled — hand back the current status unchanged.
-        let config = state.store.read_config()?;
-        let running = state
-            .voice_agent
-            .lock()
-            .map(|slot| slot.is_some())
-            .unwrap_or(false);
-        return Ok(voice::agent::build_status(
-            &state.store.data_dir,
-            &config,
-            running,
-        ));
-    };
-    let path = file
-        .into_path()
-        .map_err(|error| format!("Jerry couldn't read that file: {error}"))?;
-
-    // Validate by loading: the v2 streaming contract is checked at load,
-    // so a v1 classifier or a random ONNX is refused here, in plain
-    // words, before anything is persisted.
-    let probe = path.clone();
-    tauri::async_runtime::spawn_blocking(move || voice::wake::WakeDetector::load(&probe, 0.5))
-        .await
-        .map_err(|error| format!("Jerry couldn't check that file: {error}"))??;
-
-    let mut config = state.store.read_config()?;
-    config.wake_word_model = Some(path.to_string_lossy().to_string());
-    state.store.save_config(&config)?;
-
-    let running = state
-        .voice_agent
-        .lock()
-        .map(|slot| slot.is_some())
-        .unwrap_or(false);
-    Ok(voice::agent::build_status(
-        &state.store.data_dir,
-        &config,
-        running,
-    ))
-}
-
 /// Download the speech-recognition assets (~35 MB) with progress. The
 /// one voice asset set Jerry downloads for the user — the stage offers
 /// it before the agent can start.
@@ -1493,7 +1430,6 @@ pub fn run() {
             stop_voice_agent,
             voice_agent_talk,
             get_voice_agent_status,
-            pick_wake_word_model,
             ensure_stt_assets,
             cancel_stt_download,
             set_voice_agent_config,

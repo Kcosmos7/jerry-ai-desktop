@@ -632,6 +632,58 @@ mod tests {
 
     // ---- the frame pump's gating contract (pure part) ----
 
+    /// The live-mic probe: opens the real device and reports what it
+    /// actually delivers. Speak during the window — the mean RMS against
+    /// the 0.012 speech floor is the first thing to check when "nothing
+    /// happens" after talking. Opt-in:
+    /// `cargo test live_capture_probe -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "opens the real microphone — speak during the 12 s window"]
+    async fn live_capture_probe_reports_mic_levels() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let gated = Arc::new(AtomicBool::new(false));
+        let handle = start_capture(gated, tx).expect("capture should open on this machine");
+
+        let seconds = 12.0f64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+        let mut chunks = 0usize;
+        let mut sum_rms = 0f64;
+        let mut max_rms = 0f32;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    chunks += 1;
+                    let rms = if chunk.is_empty() {
+                        0.0
+                    } else {
+                        (chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32).sqrt()
+                    };
+                    sum_rms += rms as f64;
+                    max_rms = max_rms.max(rms);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        handle.stop();
+
+        let mean = if chunks > 0 {
+            sum_rms / chunks as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "capture probe: {chunks} chunks in {seconds}s, mean rms {mean:.4}, max rms {max_rms:.4} (speech floor {SPEECH_RMS_FLOOR})"
+        );
+        assert!(
+            chunks > 0,
+            "the microphone delivered NO audio at all — capture is structurally broken here"
+        );
+    }
+
+    /// Mirror of the agent's speech floor, for the probe's log line.
+    const SPEECH_RMS_FLOOR: f32 = 0.012;
+
     #[tokio::test]
     async fn gated_capture_drops_audio_and_clears_the_buffer() {
         // The gate lives in the cpal callback, which cannot run here —

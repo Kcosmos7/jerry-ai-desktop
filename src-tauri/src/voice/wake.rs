@@ -15,9 +15,44 @@
 //! keys**, never a hardcoded name.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use livekit_wakeword::WakeWordModel;
+
+/// The bundled wake model: the user's own trained `hey_jerry.onnx`
+/// (Apache-2.0, owned by the user — the licence concern that bars
+/// bundling third-party pre-trained wake models does not apply to this
+/// one; see `assets/wake/README.md`). Embedded with `include_bytes!` so
+/// it ships inside every build: no download, no first-run wait, works
+/// offline — and 7.4 MB is nothing next to the rest of the app. The
+/// crate loads models from paths, so it is materialised into the data
+/// dir on demand (`ensure_wake_model`).
+pub const BUNDLED_WAKE_MODEL: &[u8] = include_bytes!("../../../assets/wake/hey_jerry.onnx");
+
+/// Where the bundled model lives on disk: `data_dir/voice/wake/hey_jerry.onnx`.
+pub fn bundled_wake_model_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("voice").join("wake").join("hey_jerry.onnx")
+}
+
+/// Write the embedded model to the data dir when it is missing, or when
+/// the embedded bytes changed size — an app update carrying a retrained
+/// model replaces the old materialised copy. Returns the path to load.
+pub fn ensure_wake_model(data_dir: &Path) -> Result<PathBuf, String> {
+    let path = bundled_wake_model_path(data_dir);
+    let needs_write = match std::fs::metadata(&path) {
+        Ok(meta) => meta.len() != BUNDLED_WAKE_MODEL.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Jerry couldn't set up the wake word: {e}"))?;
+        }
+        std::fs::write(&path, BUNDLED_WAKE_MODEL)
+            .map_err(|e| format!("Jerry couldn't set up the wake word: {e}"))?;
+    }
+    Ok(path)
+}
 
 /// 16 kHz — the rate the v2 streaming models are trained at.
 pub const SAMPLE_RATE: u32 = livekit_wakeword::SAMPLE_RATE as u32;
@@ -184,6 +219,33 @@ mod tests {
         assert_eq!(crossed(0.5, 0.5), Some(0.5)); // exactly at it: wake
         assert_eq!(crossed(0.4999, 0.5), None);
         assert_eq!(crossed(0.0, 0.5), None);
+    }
+
+    #[test]
+    fn the_bundled_model_materialises_into_the_data_dir() {
+        let dir = std::env::temp_dir().join(format!("jerry-wake-test-{}", crate::store::now_ms()));
+        let path = ensure_wake_model(&dir).expect("materialise");
+        assert!(path.exists());
+        let written = std::fs::read(&path).expect("read back");
+        assert_eq!(written, BUNDLED_WAKE_MODEL);
+        // A second call finds the file in place — no rewrite, same bytes.
+        let again = ensure_wake_model(&dir).expect("materialise again");
+        assert_eq!(path, again);
+        assert_eq!(std::fs::read(&again).expect("read"), BUNDLED_WAKE_MODEL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_bundled_model_loads_as_a_v2_streaming_model() {
+        // The real contract check: the embedded bytes — the user's
+        // trained hey_jerry.onnx, straight out of the binary — must load
+        // through the production loader. A wrong include_bytes! path
+        // fails at compile time; a stale or empty file fails here.
+        let dir = std::env::temp_dir().join(format!("jerry-wake-load-{}", crate::store::now_ms()));
+        let path = ensure_wake_model(&dir).expect("materialise");
+        let _detector = WakeDetector::load(&path, 0.5)
+            .expect("the embedded model must be a valid v2 streaming model");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

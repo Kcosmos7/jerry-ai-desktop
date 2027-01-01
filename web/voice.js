@@ -1,9 +1,15 @@
 /* Jerry AI Desktop — the Voice Agent stage.
  *
  * Renders the full-screen voice stage and mirrors agent events onto it:
- * the status orb, the phase line, the live transcript, the streaming
- * reply, and the one-time setup cards (speech recognition, Jerry's
- * voice, the optional wake word).
+ * the status orb, the microphone badge, the phase line, the live
+ * transcript, the streaming reply, and the one-time setup cards (speech
+ * recognition, Jerry's voice).
+ *
+ * The wake word ships with the app (the user's own trained model,
+ * bundled in the binary) — there is no wake-model picker any more. The
+ * microphone badge is the one-glance answer to "when does Hey Jerry
+ * work?": on means the agent is running and the wake word (or Talk)
+ * will be heard.
  *
  * This module NEVER calls invoke() — app.js stays the only invoke
  * caller (the same contract spectrum.js / ambient.js / welcome.js
@@ -15,24 +21,24 @@
 
   const $ = (id) => document.getElementById(id);
 
-  /* Plain-language phase lines. The wake-word variant is chosen by the
-     caller from the backend status (`ready()`), because whether the
-     user can say "Hey Jerry" depends on their model file. */
+  /* Plain-language phase lines. */
   const PHASE_TEXT = {
     starting: "Getting ready…",
-    standbyWake: 'Say "Hey Jerry" to talk',
-    standbyTalk: "Press Talk when you're ready",
+    setup: "One moment — finish the setup below.",
+    off: "The voice agent is off. Press Start to turn the microphone on.",
+    nomic: "No microphone found.",
+    standby: 'Say "Hey Jerry" — or press Talk',
     listening: "Listening…",
     thinking: "Thinking…",
     searching: "Searching the web…",
     speaking: "Speaking…",
-    off: "The voice agent is off",
   };
 
   let handlers = null;
-  let wakeReady = false;
   let phase = "starting";
   let running = false;
+  let booting = false; // a start is in flight: don't flash the off state
+  let micOk = true;
   let lastError = "";
   let flashTimer = null;
 
@@ -44,40 +50,49 @@
     const label = $("voicePhase");
     if (!orb || !label) return;
     // The orb's data-phase drives its color/animation (styles.css);
-    // the text is the plain-language line.
-    const orbPhase =
-      next === "standbyWake" || next === "standbyTalk"
+    // setup/nomic get the inactive "off" look.
+    const orbPhase = ["listening", "thinking", "searching", "speaking"].includes(next)
+      ? next
+      : next === "standby"
         ? "standby"
-        : next === "off"
-          ? "off"
-          : next;
+        : "off";
     orb.dataset.phase = orbPhase;
     label.textContent = PHASE_TEXT[next] || PHASE_TEXT.starting;
     updateControls();
+  }
+
+  function updateBadge() {
+    const badge = $("voiceMicBadge");
+    const text = $("voiceMicBadgeText");
+    if (!badge) return;
+    badge.dataset.on = String(running);
+    if (text) text.textContent = running ? "Microphone on" : "Microphone off";
+  }
+
+  // Only the BLOCKING cards (speech recognition, Jerry's voice) hide the
+  // controls — without them the agent cannot run.
+  function setupCardsVisible() {
+    const stt = $("voiceSttCard");
+    const tts = $("voiceTtsCard");
+    return (stt && !stt.hidden) || (tts && !tts.hidden);
   }
 
   function updateControls() {
     const talk = $("voiceTalkBtn");
     const stop = $("voiceStopBtn");
     if (!talk || !stop) return;
-    // One primary button, two roles: "Start voice agent" while off,
-    // "Talk" while the agent waits for the user. Setup cards and mic
-    // problems hide both — the cards own the screen in that case.
     const setupShowing = setupCardsVisible();
-    const micBroken = !!lastError && !$("voiceTranscript");
-    talk.hidden = setupShowing || micBroken || (running && phase !== "standbyTalk" && phase !== "standbyWake");
-    talk.textContent = running ? "Talk" : "Start voice agent";
     stop.hidden = !running;
-  }
-
-  // Only the BLOCKING cards (speech recognition, Jerry's voice) hide
-  // the controls — without them the agent cannot run. The wake-word
-  // card is optional setup: Talk works right alongside it, so its
-  // visibility must never gate the buttons.
-  function setupCardsVisible() {
-    const stt = $("voiceSttCard");
-    const tts = $("voiceTtsCard");
-    return (stt && !stt.hidden) || (tts && !tts.hidden);
+    if (!running) {
+      // Off: the primary button starts the agent (setup blocks it).
+      talk.hidden = setupShowing || !micOk;
+      talk.textContent = "Start voice agent";
+    } else {
+      // Running: Talk is offered only in Standby — the wake word is the
+      // other way in.
+      talk.hidden = setupShowing || !micOk || phase !== "standby";
+      talk.textContent = "Talk";
+    }
   }
 
   function showError(message) {
@@ -128,40 +143,27 @@
 
   function renderStatus(status) {
     if (!status) return;
-    wakeReady = !!status.wake_word_ready;
+    micOk = status.mic_available !== false;
 
     const sttCard = $("voiceSttCard");
     const ttsCard = $("voiceTtsCard");
-    const wakeCard = $("voiceWakeCard");
     if (sttCard) sttCard.hidden = !!status.stt_ready;
     if (ttsCard) ttsCard.hidden = !!status.voice_ready;
-    if (wakeCard) {
-      // The wake word is optional: the card is a hint while it is
-      // missing, and a quiet confirmation once it is there.
-      wakeCard.hidden = !!status.wake_word_ready;
-      const wakeStatus = $("voiceWakeStatus");
-      if (wakeStatus && status.wake_word_model && status.wake_word_ready) {
-        wakeStatus.textContent = "";
-      }
-    }
     const setup = $("voiceSetup");
-    if (setup) {
-      setup.hidden = status.stt_ready && status.voice_ready && status.wake_word_ready;
-    }
+    if (setup) setup.hidden = status.stt_ready && status.voice_ready;
 
-    if (!status.mic_available) {
+    if (!micOk) {
       showError(
-        "Jerry couldn't find a microphone. Check that one is connected and allowed, then restart the voice agent."
+        "Jerry couldn't find a microphone. Check that one is connected and allowed, then press Start."
       );
-    } else if (lastError && lastError.indexOf("microphone") === -1) {
-      // A stale error from an earlier attempt: clear it when the setup
-      // state changed underneath (fresh status = fresh start).
-      clearError();
     }
 
-    if (!running) {
-      setPhase(status.stt_ready && status.voice_ready && status.mic_available ? "off" : "starting");
+    if (!running && !booting) {
+      if (!micOk) setPhase("nomic");
+      else if (setupCardsVisible()) setPhase("setup");
+      else setPhase("off");
     }
+    updateBadge();
     updateControls();
   }
 
@@ -171,10 +173,8 @@
     if (!event || typeof event !== "object") return;
     switch (event.event) {
       case "state": {
-        // The agent's four states. Standby picks the wake-word variant
-        // of the hint line once the previous turn is over.
         if (event.state === "standby") {
-          setPhase(wakeReady ? "standbyWake" : "standbyTalk");
+          setPhase("standby");
           resetConversation();
         } else if (event.state === "listening") {
           setPhase("listening");
@@ -250,22 +250,34 @@
 
   /* ---- lifecycle hooks app.js calls ---- */
 
-  // The agent started cleanly: show the standby hint for the user's
-  // setup (wake word or Talk) and the controls.
-  function ready(status) {
-    running = true;
-    if (status) renderStatus(status);
-    resetConversation();
-    setPhase(wakeReady ? "standbyWake" : "standbyTalk");
+  // A start is in flight (status check + agent start): show "Getting
+  // ready…" so the off state never flashes during a fast start.
+  function starting() {
+    booting = true;
+    setPhase("starting");
   }
 
-  // The agent stopped (user pressed Stop, or the mode switched away).
+  // The agent started cleanly: microphone on, standby hint, controls.
+  function ready(status) {
+    if (status) renderStatus(status);
+    running = true;
+    booting = false;
+    resetConversation();
+    setPhase("standby");
+    updateBadge();
+    updateControls();
+  }
+
+  // The agent stopped (user pressed Turn off, or the mode switched away).
   function stopped() {
     running = false;
+    booting = false;
     setPhase("off");
+    updateBadge();
+    updateControls();
   }
 
-  // Download UI for the speech-recognition card (app.js drives it).
+  // Download UI for the setup cards (app.js drives them).
   function sttProgress(text, showCancel) {
     const el = $("voiceSttProgress");
     const cancel = $("voiceSttCancel");
@@ -294,11 +306,6 @@
     }
   }
 
-  function wakeStatus(text) {
-    const el = $("voiceWakeStatus");
-    if (el) el.textContent = text || "";
-  }
-
   /* ---- wiring ---- */
 
   function init(h) {
@@ -308,7 +315,6 @@
     const sttDownload = $("voiceSttDownload");
     const sttCancel = $("voiceSttCancel");
     const ttsDownload = $("voiceTtsDownload");
-    const wakePick = $("voiceWakePick");
     if (talk) talk.addEventListener("click", () => handlers.onTalk && handlers.onTalk());
     if (stop) stop.addEventListener("click", () => handlers.onStop && handlers.onStop());
     if (sttDownload)
@@ -317,8 +323,6 @@
       sttCancel.addEventListener("click", () => handlers.onCancelStt && handlers.onCancelStt());
     if (ttsDownload)
       ttsDownload.addEventListener("click", () => handlers.onDownloadTts && handlers.onDownloadTts());
-    if (wakePick)
-      wakePick.addEventListener("click", () => handlers.onPickWake && handlers.onPickWake());
     setPhase("starting");
   }
 
@@ -326,12 +330,12 @@
     init,
     renderStatus,
     handleEvent,
+    starting,
     ready,
     stopped,
     showError,
     clearError,
     sttProgress,
     ttsProgress,
-    wakeStatus,
   };
 })();

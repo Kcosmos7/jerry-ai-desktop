@@ -192,6 +192,13 @@
         <span class="voice-orb-halo"></span>
         <span class="voice-orb-core"></span>
       </div>
+      <!-- Microphone badge: the one-glance answer to "when does Hey
+           Jerry work?" — on means the agent is running and the wake word
+           (or Talk) will be heard. -->
+      <div id="voiceMicBadge" class="voice-mic-badge" data-on="false">
+        <span class="voice-mic-dot" aria-hidden="true"></span>
+        <span id="voiceMicBadgeText">Microphone off</span>
+      </div>
       <p id="voicePhase" class="voice-phase" role="status">Getting ready…</p>
       <p id="voiceTranscript" class="voice-transcript" aria-live="polite" hidden></p>
       <p id="voiceReply" class="voice-reply" aria-live="polite" hidden></p>
@@ -217,19 +224,11 @@
           </div>
           <p id="voiceTtsProgress" class="voice-card-status" hidden></p>
         </div>
-        <div id="voiceWakeCard" class="voice-card" hidden>
-          <p class="voice-card-title">Wake word</p>
-          <p class="voice-card-text">The Talk button works right away. To say &ldquo;Hey Jerry&rdquo; instead, pick the wake-word model file you trained with the LiveKit wake-word tools.</p>
-          <div class="voice-card-row">
-            <button id="voiceWakePick" class="btn-ghost" type="button">Choose wake word model…</button>
-          </div>
-          <p id="voiceWakeStatus" class="voice-card-status"></p>
-        </div>
       </div>
 
       <div class="voice-controls">
         <button id="voiceTalkBtn" class="btn-primary" type="button" hidden>Talk</button>
-        <button id="voiceStopBtn" class="btn-ghost" type="button" hidden>Stop voice agent</button>
+        <button id="voiceStopBtn" class="btn-ghost" type="button" hidden>Turn off</button>
       </div>
     </div>
   </section>

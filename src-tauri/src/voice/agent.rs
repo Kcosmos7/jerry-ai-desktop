@@ -31,7 +31,7 @@ use tauri::{AppHandle, Manager, State};
 use super::capture;
 use super::state::{transition, InactivityTimer, Trigger, VoiceState};
 use super::stt::{SttCmd, SttMsg, STT_LANGUAGE};
-use super::wake::WakeDetector;
+use super::wake::{ensure_wake_model, WakeDetector};
 use crate::inference;
 use crate::store;
 use crate::telemetry;
@@ -338,6 +338,13 @@ impl TurnGate {
 
     pub fn on_committed(&mut self) {
         self.had_commit = true;
+        // A committed sentence is the recognizer's own Silero VAD saying
+        // speech happened — stronger evidence than this gate's crude RMS
+        // floor. A quiet mic (RMS below `SPEECH_RMS`) must not be able
+        // to hear a commit and still refuse to finalize the turn; before
+        // this, such an episode could only end at the 12 s inactivity
+        // timeout — "I said something and nothing happened."
+        self.voiced = true;
     }
 
     pub fn on_eou_finished(&mut self) {
@@ -1019,10 +1026,6 @@ Status + handle (frontend-facing).
 /// Everything the voice stage needs to decide what to show.
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceAgentStatus {
-    /// The configured wake-word model path, if any.
-    pub wake_word_model: Option<String>,
-    /// A path is configured AND the file is there.
-    pub wake_word_ready: bool,
     /// The TinyASR pack + VAD are downloaded.
     pub stt_ready: bool,
     /// Always `"en"` in v1.
@@ -1038,14 +1041,7 @@ pub struct VoiceAgentStatus {
 }
 
 pub fn build_status(data_dir: &Path, config: &store::Config, running: bool) -> VoiceAgentStatus {
-    let wake_word_ready = config
-        .wake_word_model
-        .as_deref()
-        .map(|path| Path::new(path).exists())
-        .unwrap_or(false);
     VoiceAgentStatus {
-        wake_word_model: config.wake_word_model.clone(),
-        wake_word_ready,
         stt_ready: super::stt::stt_assets_ready(data_dir),
         stt_language: STT_LANGUAGE.to_string(),
         inactivity_secs: config.voice_inactivity_secs,
@@ -1129,22 +1125,16 @@ pub async fn start(
     let threshold = config.voice_threshold;
     let inactivity_secs = config.voice_inactivity_secs;
 
-    // 4. The wake model is optional, but a configured one must load.
-    let mut detector = None;
-    if let Some(path) = config.wake_word_model.as_deref() {
-        let path = Path::new(path).to_path_buf();
-        if !path.exists() {
-            return Err(
-                "The wake word model file is gone — pick it again from the voice stage."
-                    .to_string(),
-            );
-        }
-        let loaded =
-            tauri::async_runtime::spawn_blocking(move || WakeDetector::load(&path, threshold))
-                .await
-                .map_err(|e| format!("Jerry couldn't check the wake word model: {e}"))?;
-        detector = Some(loaded?);
-    }
+    // 4. The wake model is bundled (the user's own trained model,
+    // Apache-2.0): materialise it into the data dir and load it. The
+    // stage has no model picker any more — `Config::wake_word_model` is
+    // legacy (kept so old configs parse) and no longer consulted.
+    let wake_path = ensure_wake_model(&state.store.data_dir)?;
+    let detector = Some(
+        tauri::async_runtime::spawn_blocking(move || WakeDetector::load(&wake_path, threshold))
+            .await
+            .map_err(|e| format!("Jerry couldn't check the wake word model: {e}"))??,
+    );
 
     // 5. The standing voice conversation.
     let key = state.unlocked_key()?;
@@ -1278,14 +1268,35 @@ impl World {
     fn run_actions(&mut self, actions: Vec<AgentAction>) {
         for action in actions {
             match action {
-                AgentAction::Emit(event) => (self.emit)(event),
+                AgentAction::Emit(event) => {
+                    // Lifecycle logs — states, word counts, and counts of
+                    // what happened. Transcript and reply TEXT never goes
+                    // to the log; the dev instance streams stderr and the
+                    // logs are the only witness to a live run.
+                    match &event {
+                        VoiceAgentEvent::State { state } => eprintln!("agent: state {state:?}"),
+                        VoiceAgentEvent::FinalTranscript { text } => {
+                            eprintln!(
+                                "turn: final transcript ({} words)",
+                                text.split_whitespace().count()
+                            );
+                        }
+                        VoiceAgentEvent::Error { message } => {
+                            eprintln!("agent: error: {message}");
+                        }
+                        _ => {}
+                    }
+                    (self.emit)(event)
+                }
                 AgentAction::MicGate(open) => self.gated.store(!open, Ordering::Relaxed),
                 AgentAction::OpenTranscript => {
+                    eprintln!("stt: opening a session");
                     let _ = self.stt_tx.send(SttCmd::Start {
                         language: STT_LANGUAGE.to_string(),
                     });
                 }
                 AgentAction::FlushTranscript => {
+                    eprintln!("stt: flushing the session");
                     let _ = self.stt_tx.send(SttCmd::Flush);
                 }
                 AgentAction::PushTranscript => {
@@ -1293,17 +1304,28 @@ impl World {
                     // already in hand there).
                 }
                 AgentAction::StartTurn { transcript } => {
+                    eprintln!(
+                        "turn: starting ({} words)",
+                        transcript.split_whitespace().count()
+                    );
                     self.spawn_turn(false, transcript, String::new())
                 }
-                AgentAction::Search { query } => self.spawn_turn(true, String::new(), query),
+                AgentAction::Search { query } => {
+                    eprintln!("turn: searching the web");
+                    self.spawn_turn(true, String::new(), query)
+                }
                 AgentAction::Speak { id, sentence } => {
+                    eprintln!("tts: queued sentence #{id}");
                     let sig = self.sig_tx.clone();
                     let on_done: Arc<dyn Fn(TtsOutcome) + Send + Sync> = Arc::new(move |outcome| {
                         let _ = sig.send(Signal::TtsDone { id, outcome });
                     });
                     self.tts.speak(id, &sentence, on_done);
                 }
-                AgentAction::StopTts => self.tts.stop(),
+                AgentAction::StopTts => {
+                    eprintln!("tts: stop");
+                    self.tts.stop()
+                }
                 AgentAction::CancelTurn => self.turn_cancel.store(true, Ordering::Relaxed),
                 AgentAction::WakeReset => {
                     if let Some(detector) = &mut self.detector {
@@ -1332,6 +1354,67 @@ impl World {
     }
 }
 
+/// Mic-level telemetry: the first chunk is logged the moment it arrives,
+/// then a summary every ~10 s of audio. "Is the microphone actually
+/// delivering sound, and how loud?" is the first question every live
+/// voice bug asks, and the logs are the only witness. Counts and RMS
+/// only — audio content is never logged.
+#[derive(Default)]
+struct AudioStats {
+    chunks: u64,
+    sum_rms: f64,
+    next_summary: u64,
+    started: Option<Instant>,
+}
+
+/// ~10 s of 80 ms frames.
+const SUMMARY_EVERY_CHUNKS: u64 = 125;
+
+impl AudioStats {
+    fn observe(&mut self, chunk: &[f32]) {
+        let rms = chunk_rms(chunk);
+        if self.started.is_none() {
+            self.started = Some(Instant::now());
+            eprintln!("agent: first audio chunk (rms {rms:.4})");
+        }
+        self.chunks += 1;
+        self.sum_rms += rms as f64;
+        if self.chunks >= self.next_summary {
+            let elapsed = self
+                .started
+                .map(|s| s.elapsed().as_secs_f64())
+                .unwrap_or_default();
+            let mean = self.sum_rms / self.chunks as f64;
+            eprintln!(
+                "agent: audio {} chunks in {:.0}s, mean rms {mean:.4} (speech floor {SPEECH_RMS})",
+                self.chunks, elapsed
+            );
+            self.next_summary += SUMMARY_EVERY_CHUNKS;
+        }
+    }
+}
+
+/// Recognition-event logging: commit counts and end-of-turn heads only —
+/// partials are the live UI's business, and transcript text never goes
+/// to the log.
+fn log_recognized(events: &[Recognized]) {
+    let commits = events
+        .iter()
+        .filter(|e| matches!(e, Recognized::Committed(_)))
+        .count();
+    if commits > 0 {
+        eprintln!("stt: {commits} sentence(s) committed");
+    }
+    for event in events {
+        if let Recognized::EndOfTurn { p, .. } = event {
+            if *p >= EOU_FINAL {
+                eprintln!("stt: end-of-turn head (p={p:.2})");
+                break;
+            }
+        }
+    }
+}
+
 async fn run(
     mut world: World,
     mut audio_rx: tokio::sync::mpsc::Receiver<Vec<f32>>,
@@ -1342,6 +1425,7 @@ async fn run(
     on_exit: Box<dyn FnOnce() + Send>,
 ) {
     let mut exit = false;
+    let mut audio_stats = AudioStats::default();
     // The machine decides the initial gate: Standby keeps the mic open
     // for the wake detector (start_capture began with it open too — this
     // is the same truth, stated once).
@@ -1370,6 +1454,7 @@ async fn run(
             maybe_chunk = audio_rx.recv() => {
                 match maybe_chunk {
                     Some(chunk) => {
+                        audio_stats.observe(&chunk);
                         let mut actions = world.core.feed_audio(&chunk);
                         if world.core.state() == VoiceState::Standby {
                             // Standby: the wake detector owns the mic.
@@ -1428,6 +1513,9 @@ async fn run(
                 match stt {
                     Some(msg) => {
                         let fatal = matches!(msg, SttMsg::Failed(_));
+                        if let SttMsg::Recognized(events) = &msg {
+                            log_recognized(events);
+                        }
                         let actions = match msg {
                             SttMsg::Recognized(events) => world.core.on_recognized(events),
                             SttMsg::Closed => world.core.on_transcript_closed(),
@@ -1517,6 +1605,7 @@ impl TurnEngine for RealTurn {
             // The engine starts (and downloads, on the very first turn)
             // through the same path chat uses — restart rules included.
             let port = crate::engine_port_for(&model, &state).await?;
+            eprintln!("turn: engine on port {port}");
             state
                 .store
                 .append_message(&key, &conv_id, "user", &transcript)?;
@@ -1569,6 +1658,7 @@ impl TurnEngine for RealTurn {
             let state = app.state::<crate::AppState>();
             let key = state.unlocked_key()?;
             let port = crate::engine_port_for(&model, &state).await?;
+            eprintln!("turn: engine on port {port} (search follow-up)");
             let conversation = state.store.load_conversation(&key, &conv_id)?;
             let messages = voice_request_messages(&conversation.messages, Some((&query, &context)));
             let body = inference::chat_request(&model, &messages);
@@ -1677,11 +1767,18 @@ async fn stream_with_deltas(
     let streamed = match inference::stream_chat(port, body, &Some(channel), cancel).await {
         Ok(streamed) => streamed,
         Err(e) => {
+            eprintln!("turn: failed: {e}");
             let record = timer.finished_err(&e);
             state.record_request(record);
             return Err(e);
         }
     };
+    eprintln!(
+        "turn: streamed {} chars (ttft {:?}, cancelled {})",
+        streamed.text.chars().count(),
+        streamed.ttft_ms,
+        streamed.cancelled
+    );
     let record = timer.finished_ok(
         streamed.ttft_ms,
         streamed.tokens,
@@ -1744,6 +1841,7 @@ impl SpeechSink for NativeTts {
                         None if stopped => TtsOutcome::Stopped,
                         None => TtsOutcome::Finished,
                     };
+                    eprintln!("tts: sentence ended ({outcome:?})");
                     sink(outcome);
                 }
                 _ => {}
@@ -2420,6 +2518,40 @@ mod tests {
         assert_eq!(gate.decide(), GateDecision::Keep);
         gate.observe_energy(0.0, chunk); // 12.0s
         assert_eq!(gate.decide(), GateDecision::Standby);
+    }
+
+    #[test]
+    fn a_commit_counts_as_speech_even_on_a_quiet_mic() {
+        let mut gate = TurnGate::new(Duration::from_secs(12));
+        let chunk = Duration::from_millis(80);
+        // Audio below the speech floor the whole way — a quiet mic...
+        for _ in 0..10 {
+            gate.observe_energy(0.001, chunk);
+        }
+        assert_eq!(gate.decide(), GateDecision::Keep);
+        // ...but the recognizer commits a sentence: that IS speech, and
+        // the commit-settle rule must be able to fire on it.
+        gate.on_committed();
+        for _ in 0..10 {
+            gate.observe_energy(0.001, chunk);
+        }
+        assert_eq!(gate.decide(), GateDecision::Finalize);
+    }
+
+    #[test]
+    fn a_quiet_mic_still_finalizes_on_commits() {
+        // The full path the live bug hit: wake, speak into a mic whose
+        // RMS stays under the floor, and the recognizer still commits —
+        // the turn must reach Thinking, not sit until the inactivity
+        // timeout.
+        let mut core = AgentCore::new(12);
+        wake(&mut core);
+        core.on_recognized(vec![commit(&["Hello", "there"])]);
+        for _ in 0..20 {
+            core.feed_audio(&quiet_samples());
+        }
+        core.on_transcript_closed();
+        assert_eq!(core.state(), VoiceState::Thinking);
     }
 
     #[test]

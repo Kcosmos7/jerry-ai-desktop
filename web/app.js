@@ -1699,6 +1699,9 @@
   // Check what is set up, then start the agent — or surface the one-time
   // setup cards and wait.
   async function ensureVoiceAgent() {
+    // "Getting ready…" first: the status check + start take a moment,
+    // and the off state must never flash in between.
+    window.JerryVoice.starting();
     let status;
     try {
       status = await invoke("get_voice_agent_status");
@@ -1871,23 +1874,7 @@
     }
   }
 
-  async function pickWakeWord() {
-    window.JerryVoice.wakeStatus("Choose the .onnx file you trained…");
-    try {
-      const status = await invoke("pick_wake_word_model");
-      voiceAgent.status = status;
-      window.JerryVoice.renderStatus(status);
-      window.JerryVoice.wakeStatus("");
-      toast(status.wake_word_ready ? "Wake word model set. Say \"Hey Jerry\" to talk." : "Wake word model saved.");
-      // If the agent is running it keeps its session; the new model is
-      // picked up on the next start.
-    } catch (error) {
-      window.JerryVoice.wakeStatus("");
-      toast(
-        typeof error === "string" ? error : "That file couldn't be used. Please pick the trained wake-word model."
-      );
-    }
-  }
+
 
   function showEmpty() {
     app.current = null;
@@ -4260,7 +4247,6 @@
         onDownloadStt: downloadSttAssets,
         onCancelStt: cancelSttDownload,
         onDownloadTts: downloadTtsAssets,
-        onPickWake: pickWakeWord,
       });
     }
 
@@ -4757,15 +4743,12 @@
     const mockVoice = {
       running: false,
       stt: true, // the preview pretends the one-time downloads happened
-      wake: null,
       channel: null,
       timers: [],
       sttCancelled: false,
     };
     function mockVoiceStatus() {
       return {
-        wake_word_model: mockVoice.wake,
-        wake_word_ready: !!mockVoice.wake,
         stt_ready: mockVoice.stt,
         stt_language: "en",
         inactivity_secs: 12,
@@ -5220,10 +5203,6 @@
               mockVoiceLap();
             }
             return null;
-          case "pick_wake_word_model":
-            await sleep(240);
-            mockVoice.wake = "/home/you/hey_jerry.onnx";
-            return mockVoiceStatus();
           case "ensure_stt_assets": {
             const total = 35_000_000; // the real pack + VAD, rounded
             const ticks = 10;

@@ -1,0 +1,15 @@
+wakeword: hey jerry
+language: en
+hard_negatives:
+- hey terry
+- hey gerry
+- hey larry
+- hey perry
+output_dir: .
+plan: build
+n_positive: 500
+n_confusable: 500
+n_sentence: 150
+steps: 5000
+micro_steps: 5000
+target_fpph: 0.5

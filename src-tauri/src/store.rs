@@ -148,10 +148,11 @@ pub struct Config {
     pub welcome_tour_enabled: bool,
 
     // ---- Voice Agent (Stage 16+) ----
-    /// Path to a livekit-wakeword v2 `.onnx` wake-word model. User-supplied:
-    /// Jerry never downloads or bundles one (every pre-trained wake model
-    /// is non-commercial). `None` = no wake word configured; the voice
-    /// stage's Talk button still works without it.
+    /// LEGACY — no longer read. The wake model is now the user's own
+    /// trained `hey_jerry.onnx` (Apache-2.0), bundled into the binary
+    /// and materialised into `voice/wake/` on demand. The field stays
+    /// so configs written by earlier builds keep parsing; a value here
+    /// is simply ignored.
     #[serde(default)]
     pub wake_word_model: Option<String>,
     /// Seconds the voice agent waits with nothing happening before it

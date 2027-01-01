@@ -39,7 +39,7 @@ mic → wake-word ONNX (livekit-wakeword v2) → TinyASR streaming STT
 - **Crate:** `livekit-wakeword 0.2.0` on crates.io (repo: `livekit/rust-sdks`), Apache-2.0. API verified from source: `WakeWordModel::new(&[paths], sample_rate)`, `predict(&mut self, audio_chunk: &[i16]) -> Result<HashMap<String, f32>>`, `predict_clip`, `reset`, `model_names`.
 - **v2 streaming models only.** The crate rejects v1 classifier models (`WakeWordError::NotStreamingModel`) — old models must be retrained. The model runs at 16 kHz in 80 ms frames (1280 samples; `SAMPLE_RATE = 16_000`, `FRAME_SAMPLES = 1280`).
 - **Pure-Rust inference.** The crate's `build.rs` auto-selects the tract backend (`use_tract` cfg) on every target except aarch64-Windows, via `ort::set_api(ort_tract::api())` — no C++ ONNX Runtime is linked. The standard model is ~7 MB.
-- **Model is user-supplied.** Jerry never downloads or bundles a wake-word model (openWakeWord's pre-trained models are CC BY-NC-SA 4.0 — non-commercial; the standard `hey_livekit.onnx` from the LiveKit release is a usable stand-in while developing). The `.onnx` path is stored in the app config (§4.1); the user trains `hey_jerry.onnx` with the livekit-wakeword CLI (speech generated with LiveKit Inference TTS, ~11 min on an RTX PRO 6000 for the standard model).
+- **Model: bundled, user-trained.** *Original design:* Jerry never downloads or bundles a wake-word model (openWakeWord's pre-trained models are CC BY-NC-SA 4.0 — non-commercial), the path lived in the app config, and the user trained `hey_jerry.onnx` with the livekit-wakeword CLI. *Resolved 2027-01-01:* the user trained `hey_jerry.onnx` themselves (Colab T4; Apache-2.0, owned by the user — the restriction that bars bundling **third-party** pre-trained models does not apply to a self-trained one), so the file now ships **inside the binary** (`include_bytes!`, provenance in `assets/wake/README.md`) and is materialised into `voice/wake/` on demand — no download, no first-run wait, works offline. The picker command/UI and `Config::wake_word_model` are legacy (the field stays so old configs parse; it is never read).
 - **Wake trigger:** max score over models ≥ threshold (default `0.5`).
 
 ### 2.2 Speech-to-text: TinyASR (Apache-2.0)
@@ -139,8 +139,8 @@ The agent reports through a `Channel<VoiceAgentEvent>` registered by `start_voic
 All fields `#[serde(default)]` so existing configs keep parsing (the established migration pattern):
 
 ```rust
-/// Path to a livekit-wakeword v2 .onnx model (user-supplied; Jerry never
-/// downloads or bundles one). None = no wake word configured.
+/// LEGACY (2027-01-01): the wake model is bundled in the binary
+/// (§2.1) — this field is kept so old configs parse and is never read.
 #[serde(default)]
 pub wake_word_model: Option<String>,
 /// Inactivity timer before returning to Standby (seconds; default 12).
@@ -216,7 +216,7 @@ Deferred. Sketch: the model emits structured intents (`ACTION: open_url <url>`, 
 
 ## 11. Risks / open questions
 
-- **Wake model training:** "Hey Jerry" does not exist pre-trained; training needs the livekit-wakeword CLI (GPU + LiveKit Inference TTS). Until then, development uses `hey_livekit.onnx` and/or the Talk button. **Resolved 2027-01-01:** the user trained `hey_jerry.onnx` themselves (Colab T4; Apache-2.0, owned by the user — the non-commercial-licence concern does not apply to a self-trained model, and Jerry still never downloads or bundles it). Validated same day: v2 format loads, synthesized phrases score 0.56–0.94 (both Phonon voices), training hard negatives ≤ 0.18, threshold 0.5 sits in a wide gap.
+- **Wake model training:** "Hey Jerry" does not exist pre-trained; training needs the livekit-wakeword CLI (GPU + LiveKit Inference TTS). Until then, development uses `hey_livekit.onnx` and/or the Talk button. **Resolved 2027-01-01:** the user trained `hey_jerry.onnx` themselves (Colab T4; Apache-2.0, owned by the user) and it is now **bundled in the binary** (§2.1). Validated same day: v2 format loads, synthesized phrases score 0.56–0.94 (both Phonon voices), training hard negatives ≤ 0.18, threshold 0.5 sits in a wide gap.
 - **TinyASR pinning:** the git dependency may churn; pin a rev and re-verify the `Event` shape at each bump. **Pinned: `388ffb2eb7d3`.**
 - **STT language:** one language per session; English-only v1. Pack selection / tinylid is future work.
 - **LFM3-VL tool calling** is unknown (Phase 2 probe).
