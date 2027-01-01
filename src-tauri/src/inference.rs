@@ -93,6 +93,13 @@ pub fn build_server_args(model_path: &str, port: u16, cfg: &EngineConfig) -> Vec
         "--ctx-size".to_string(),
         cfg.ctx_size.to_string(),
         "--metrics".to_string(),
+        // Jinja chat templates: llama-server translates each model's
+        // native tool-call dialect (LFM3-VL's XML) into standard OpenAI
+        // JSON tool_calls. Verified live on b13706 + LFM3-VL (2027-01-01):
+        // native tool calls and separate reasoning_content both survive
+        // the flag; without it the template conversion is the server's
+        // older built-in path.
+        "--jinja".to_string(),
     ];
     if let Some(quant) = &cfg.kv_quant {
         args.push("--cache-type-k".to_string());
@@ -1053,7 +1060,11 @@ mod tests {
         assert_eq!(args[6], "--ctx-size");
         assert_eq!(args[7], "4096");
         assert_eq!(args[8], "--metrics", "the stats sidebar needs /metrics");
-        assert_eq!(args.len(), 9);
+        assert_eq!(
+            args[9], "--jinja",
+            "jinja templates translate native tool calls"
+        );
+        assert_eq!(args.len(), 10);
         assert!(
             !args.iter().any(|arg| arg == "--cache-type-k"),
             "with no quality chosen, no cache flags are passed"

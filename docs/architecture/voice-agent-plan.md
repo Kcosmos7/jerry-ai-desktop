@@ -515,3 +515,30 @@ tool loop inside `RealTurn` — the shape future tools (open_url, type,
   `<result>` prefixes; and `looks_like_fake_tool_output` discards a held
   fake reply at stream end with one corrective retry — fake output is
   never persisted or spoken.
+
+---
+
+## 17. Registry discipline + `--jinja` (2027-01-01)
+
+Hardening the tool layer for a 1.9B model and for the tools that follow:
+
+- **Registry-first:** `TOOL_REGISTRY` (`ToolSpec{name, description,
+  parameters}`) is the single source for the native `tools` payload —
+  `native_tool_defs()` generates the OpenAI schemas from it, so the
+  schema the model sees can never drift from what execution accepts.
+  Adding a tool = one registry row + one `ToolCall` variant + parser
+  arms (native/marker) + one `execute_tool` arm. Unknown native names
+  resolve through the registry to `ToolCall::Unknown`.
+- **1.9B sizing rules, test-enforced:** every tool description under
+  15 words; parameters flat primitives only (string/integer/number/
+  boolean — `read` takes result numbers as one comma-separated
+  *string*, not an array); compact returns (search results are
+  single-line `[i] title | snippet | url` rows; `read` returns dense
+  condensed notes). Tests walk the registry and fail any violation.
+- **`--jinja` enabled on the engine** (`build_server_args`): verified
+  live on b13706 + LFM3-VL before enabling — with the flag, native
+  `tool_calls` still emit (8 fragments) and reasoning still arrives as
+  separate `reasoning_content` (343 deltas, no `<think>` leakage into
+  content), byte-for-byte the same behavior as without it, but now via
+  the jinja template path that translates LFM3's native XML tool
+  output into standard OpenAI JSON.

@@ -2298,24 +2298,69 @@ struct ToolState {
 
 /// OpenAI-style tool definitions for the native path (probed: LFM3-VL
 /// emits proper `tool_calls` with these, finish_reason "tool_calls").
+/// One registered tool: its name, its (deliberately tiny) description,
+/// and its flat-primitive parameter schema. This table is the single
+/// source for the native `tools` payload; adding a tool is a spec
+/// row here + a `ToolCall` variant + an `execute_tool` arm + parsers
+/// in `tool_call_from_native` / `parse_marker_call`.
+///
+/// Sizing rules for a 1.9B model (enforced by tests where cheap):
+/// description under 15 words, parameters flat primitives only
+/// (string / integer / number / boolean / enum — no nested objects,
+/// no arrays), and compact single-line results so tool outputs don't
+/// blow the context window.
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    parameters: fn() -> serde_json::Value,
+}
+
+fn search_parameters() -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": {
+        "query": {"type": "string", "description": "Search query"},
+        "max_results": {"type": "integer", "description": "Result count, default 4"}
+    }, "required": ["query"]})
+}
+
+fn read_parameters() -> serde_json::Value {
+    serde_json::json!({"type": "object", "properties": {
+        "results": {"type": "string", "description": "Result numbers, comma-separated, e.g. 1,3"}
+    }, "required": ["results"]})
+}
+
+const TOOL_REGISTRY: &[ToolSpec] = &[
+    ToolSpec {
+        name: "search",
+        description: "Search the web; returns numbered results with URLs and snippets.",
+        parameters: search_parameters,
+    },
+    ToolSpec {
+        name: "read",
+        description: "Read picked search results; returns dense notes with all details.",
+        parameters: read_parameters,
+    },
+];
+
+fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_REGISTRY.iter().find(|spec| spec.name == name)
+}
+
+/// The OpenAI `tools` payload, generated from the registry so the
+/// schema the model sees can never drift from what execution accepts.
 fn native_tool_defs() -> serde_json::Value {
-    serde_json::json!([
-        {"type": "function", "function": {
-            "name": "search",
-            "description": "Search the web. Returns an indexed list of results with titles, URLs and short descriptions. Use it whenever you need current or external information, then read the results you need in full.",
-            "parameters": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "The search query"},
-                "max_results": {"type": "integer", "description": "How many results to return (default 4, max 8)"}
-            }, "required": ["query"]}
-        }},
-        {"type": "function", "function": {
-            "name": "read",
-            "description": "Read specific search results in full. Pass the result numbers from the last search; returns dense condensed notes from those pages with no details lost.",
-            "parameters": {"type": "object", "properties": {
-                "indices": {"type": "array", "items": {"type": "integer"}, "description": "Result numbers from the last search, e.g. [1, 3]"}
-            }, "required": ["indices"]}
-        }}
-    ])
+    serde_json::json!(TOOL_REGISTRY
+        .iter()
+        .map(|spec| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": (spec.parameters)()
+                }
+            })
+        })
+        .collect::<Vec<_>>())
 }
 
 /// Models verified to emit native tool calls. Others use the marker
@@ -2326,6 +2371,13 @@ fn native_tools_supported(model: &str) -> bool {
 }
 
 fn tool_call_from_native(call: &inference::CompletedToolCall) -> ToolCall {
+    // Registry is the authority: a name that isn't registered is an
+    // Unknown call (its result tells the model what exists).
+    if tool_spec(&call.name).is_none() {
+        return ToolCall::Unknown {
+            name: call.name.clone(),
+        };
+    }
     let args: serde_json::Value =
         serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
     match call.name.as_str() {
@@ -2337,15 +2389,21 @@ fn tool_call_from_native(call: &inference::CompletedToolCall) -> ToolCall {
                 .unwrap_or(4),
         },
         "read" => ToolCall::Read {
-            indices: args["indices"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_u64().map(|n| n as usize))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // Flat-primitive schema: result numbers as one comma-separated
+            // string ("1,3"). An indices array is also accepted — some
+            // templates emit it unprompted.
+            indices: match args["results"].as_str() {
+                Some(text) => collect_ints(text),
+                None => args["indices"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_u64().map(|n| n as usize))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
         },
         other => ToolCall::Unknown {
             name: other.to_string(),
@@ -2604,20 +2662,21 @@ async fn execute_tool(
                     if tool_state.last_results.is_empty() {
                         format!("No web results found for \"{query}\".")
                     } else {
-                        let mut out = format!("Search results for \"{query}\":\n");
+                        // Compact one-line results: index, title, snippet,
+                        // URL — the 1.9B model's context budget matters.
+                        let mut out = format!("Results for \"{query}\":\n");
                         for (index, result) in tool_state.last_results.iter().enumerate() {
                             out.push_str(&format!(
-                                "[{}] {} — {}\n    {}\n",
+                                "[{}] {} | {} | {}\n",
                                 index + 1,
                                 result.title,
-                                result.url,
-                                result.snippet
+                                result.snippet,
+                                result.url
                             ));
                         }
                         out.push_str(
-                            "Call read with the result numbers you want in full, \
-                             e.g. !!!read([1, 3])!!!, or answer directly if these \
-                             snippets are enough.",
+                            "Call read with result numbers for full pages, \
+                             or answer directly if snippets suffice.",
                         );
                         out
                     }
@@ -2664,7 +2723,12 @@ async fn execute_tool(
             out
         }
         ToolCall::Unknown { name } => {
-            format!("Unknown tool '{name}'. Available tools: search, read.")
+            let available = TOOL_REGISTRY
+                .iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Unknown tool '{name}'. Available tools: {available}.")
         }
     }
 }
@@ -4028,6 +4092,71 @@ mod tests {
         // Both keep the shared brevity base.
         assert!(native.contains("50 words"));
         assert!(marker.contains("50 words"));
+    }
+
+    #[test]
+    fn every_tool_description_is_under_15_words() {
+        // The 1.9B constraint: every registered tool (and every parameter
+        // description) stays tiny, or the model stops calling reliably.
+        for spec in TOOL_REGISTRY {
+            let words = spec.description.split_whitespace().count();
+            assert!(
+                words < 15,
+                "tool {} description is {words} words (>= 15): {:?}",
+                spec.name,
+                spec.description
+            );
+            let params = (spec.parameters)();
+            assert_eq!(params["type"], "object", "{} params", spec.name);
+            for (key, schema) in params["properties"].as_object().expect("properties object") {
+                let kind = schema["type"].as_str().unwrap_or_default();
+                assert!(
+                    ["string", "integer", "number", "boolean"].contains(&kind),
+                    "{} param {key} is {kind:?} — flat primitives only",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_defs_are_generated_from_the_registry() {
+        let defs = native_tool_defs();
+        let arr = defs.as_array().expect("tools array");
+        assert_eq!(arr.len(), TOOL_REGISTRY.len());
+        for (index, spec) in TOOL_REGISTRY.iter().enumerate() {
+            assert_eq!(arr[index]["function"]["name"], spec.name);
+            assert_eq!(arr[index]["function"]["description"], spec.description);
+        }
+        assert!(tool_spec("search").is_some());
+        assert!(tool_spec("bogus").is_none());
+    }
+
+    #[test]
+    fn native_read_call_parses_flat_string_numbers() {
+        let call = inference::CompletedToolCall {
+            id: "c1".to_string(),
+            name: "read".to_string(),
+            arguments: "{\"results\": \"1, 3\"}".to_string(),
+        };
+        assert_eq!(
+            tool_call_from_native(&call),
+            ToolCall::Read {
+                indices: vec![1, 3]
+            }
+        );
+        // The array form some templates emit unprompted still works.
+        let call = inference::CompletedToolCall {
+            id: "c2".to_string(),
+            name: "read".to_string(),
+            arguments: "{\"indices\": [2, 4]}".to_string(),
+        };
+        assert_eq!(
+            tool_call_from_native(&call),
+            ToolCall::Read {
+                indices: vec![2, 4]
+            }
+        );
     }
 
     #[test]
