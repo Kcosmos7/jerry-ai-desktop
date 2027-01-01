@@ -117,8 +117,16 @@ The agent reports through a `Channel<VoiceAgentEvent>` registered by `start_voic
 {"event": "partial_transcript", "text": "what time is it"}
 {"event": "final_transcript", "text": "What time is it?"}
 {"event": "reply", "text": "It is…"}
+{"event": "generation", "text": "Hmm", "reasoning": true}
+{"event": "generation", "text": "It is", "reasoning": false}
+{"event": "searching", "query": "the time"}
+{"event": "rms", "value": 0.42}
 {"event": "error", "message": "Couldn't hear you. Try again."}
 ```
+
+(`generation` streams the model's output token by token — `reasoning: true`
+marks the model's thinking, shown muted and separate from the answer; see
+§14. `rms` feeds the orb's pulse while Jerry speaks.)
 
 `voice:state` payloads use the four `VoiceState` names; the frontend maps them onto the existing `setAppState` (Standby→`idle`, Listening→`receiving`, Thinking→`thinking`, Speaking→`speaking`).
 
@@ -347,3 +355,58 @@ Every edge of the §3.1 table was re-checked against the implementation:
 - **REAL GAP fixed:** a panicked STT worker closed its channel silently and the core sat in Listening-finalizing forever — no Flush answer, no audio path, no exit but the mode switch. The runner now treats a closed STT channel as fatal (plain-language error, clean stop, session-identity slot freed). A closed audio channel is likewise reported as mic death instead of exiting silently.
 - **Verified no stale-signal paths:** `TurnDone` always precedes the `ReplyFinished` that follows it; `TtsDone` fires exactly once per sentence; `outstanding_tts` is saturating and reset per turn; wake/Talk are ignored outside Standby; `ReplyDone` emits once per turn; the finalize path is single-entry (`finalizing` flag).
 - **BUG #4, found while building the integration test (§9): a short reply could wedge the agent in Speaking.** If a sentence's playback finished *before* the LLM stream ended, its `TtsDone` arrived while `turn_done` was still false — and once the stream ended with `outstanding_tts == 0`, no further `TtsDone` would ever come, so the `ReplyFinished` edge (which lived only in `on_tts_done`) never fired. Jerry sat gated in Speaking until the 30 s stall guard errored him out. `complete_turn` now runs the follow-up transition itself when the stream ends with everything already played; both paths share `begin_follow_up_listening()`. Unit-tested (`a_short_reply_that_finished_playing_before_the_stream_still_follows_up`).
+
+---
+
+## 14. The live generation view (2027-01-01) — reasoning separated from the answer
+
+A user-facing addition after the first live test: **the stage shows the model
+generating, token by token** — the same live cadence as the transcript shows
+what Jerry heard — in a collapsible panel (`#voiceGeneration`):
+
+- **Reasoning block** (muted, italic, set apart by a rule): the model's
+  thinking, when it emits any. **Answer block**: the reply text, streaming.
+- The panel clears at every new turn; the user's fold choice is respected
+  for the session (a fold never force-opens on the next generation).
+- The old sentence-level `#voiceReply` line was replaced by this panel —
+  the answer streams here earlier and finer; the `reply` wire event still
+  exists (contract + mock) but the stage no longer renders it separately.
+
+### 14.1 The wire fact that made it possible (probed, not assumed)
+
+LFM3-VL is a reasoning model, and the question was where its thinking goes.
+Probed the real engine + model directly (llama-server **b13706**, the exact
+binary Jerry downloads): the server sends the thinking as a **separate
+`delta.reasoning_content` field** in the SSE stream, with `content: null`
+during the reasoning phase, and the server log confirms *"chat template
+supports preserving reasoning, it is enabled by default (may use more
+tokens, disable via --no-reasoning-preserve)"*. No engine-flag change was
+needed.
+
+### 14.2 What changed
+
+- `inference.rs`: `SseParser::push` now yields `StreamDelta { text,
+  reasoning }` for both delta fields (reasoning first when a chunk carries
+  both; null/empty skipped). `stream_chat` is unchanged for chat (a wrapper
+  over `stream_chat_inner` with no reasoning sink); the voice path uses
+  `stream_chat_with_reasoning`, whose sink forwards reasoning tokens as
+  they arrive.
+- `voice/agent.rs`: `Signal::ReasoningDelta` → the runner emits
+  `VoiceAgentEvent::Generation { text, reasoning }` per token. **Reasoning
+  never enters the core**: the splitter, the SEARCH protocol, speech, and
+  persistence only ever see the answer — a model that "thinks" about
+  searching cannot trigger a search, and reasoning is never spoken.
+- `RealTurn` holds the signal sender (the `TurnEngine` trait and its test
+  stubs are unchanged — only the production engine cares about reasoning).
+- Frontend: the collapsible panel; the mock lap streams reasoning + answer
+  chunks; the driver asserts the split and the fold (43/43).
+
+### 14.3 Follow-up this unlocked (not done)
+
+The chat view's collapsible "Thinking" block (`message.reasoning` in
+app.js) has existed since Stage 12 but was **never fed** — nothing set the
+field, because the parser discarded `reasoning_content`. The extraction now
+exists; wiring chat to persist and show reasoning (a `reasoning` field on
+`Message` + the chat render path + the store round trip) is a small,
+self-contained task. Voice turns deliberately do not persist reasoning in
+v1 — the conversation keeps the question and the spoken answer.

@@ -1819,9 +1819,59 @@ body.voice-mode .composer-wrap { display: none; }
   font-style: italic;
 }
 .voice-transcript.final { color: var(--text); font-weight: 500; font-style: normal; }
-.voice-reply {
-  font-family: var(--font-ui); font-size: 16.5px; font-weight: 500; line-height: 1.6;
-  color: var(--text); margin: 0; max-width: 620px;
+/* ---- Generation panel (collapsible live view) ---- */
+
+.voice-generation {
+  width: min(620px, 100%);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  text-align: left;
+  overflow: hidden;
+}
+.voice-gen-toggle {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%;
+  padding: 8px 14px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-ui); font-size: 12.5px; font-weight: 700;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background var(--t-hover) var(--ease);
+}
+.voice-gen-toggle:hover { background: var(--hover); }
+.voice-gen-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.voice-gen-caret {
+  font-size: 10px;
+  transition: transform var(--t-hover) var(--ease);
+}
+.voice-gen-toggle[aria-expanded="false"] .voice-gen-caret { transform: rotate(-90deg); }
+.voice-gen-body { padding: 0 14px 12px; }
+.voice-gen-body[hidden] { display: none; }
+.voice-gen-label {
+  font-family: var(--font-ui); font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin: 10px 0 2px;
+}
+.voice-gen-text {
+  font-family: var(--font-ui); font-size: 14px; line-height: 1.55;
+  color: var(--text); margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Reasoning: muted, italic, set apart by a rule — it is the model's
+   thinking, not what Jerry says out loud. */
+.voice-gen-reasoning {
+  border-left: 2px solid var(--border);
+  padding-left: 12px;
+  margin-top: 2px;
+}
+.voice-gen-reasoning .voice-gen-text {
+  color: var(--text-2);
+  font-style: italic;
+  font-size: 13px;
 }
 .voice-error {
   font-family: var(--font-ui); font-size: 14px; font-weight: 500; line-height: 1.5;

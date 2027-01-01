@@ -201,7 +201,25 @@
       </div>
       <p id="voicePhase" class="voice-phase" role="status">Getting ready…</p>
       <p id="voiceTranscript" class="voice-transcript" aria-live="polite" hidden></p>
-      <p id="voiceReply" class="voice-reply" aria-live="polite" hidden></p>
+      <!-- Live generation view (collapsible): the model's reasoning in a
+           muted block, the answer below it — streaming token by token,
+           the same way the transcript streams what Jerry heard. -->
+      <div id="voiceGeneration" class="voice-generation" hidden>
+        <button id="voiceGenToggle" class="voice-gen-toggle" type="button" aria-expanded="true" aria-controls="voiceGenBody">
+          <span class="voice-gen-caret" aria-hidden="true">▾</span>
+          <span>Generation</span>
+        </button>
+        <div id="voiceGenBody" class="voice-gen-body">
+          <div id="voiceGenReasoningBlock" class="voice-gen-reasoning" hidden>
+            <p class="voice-gen-label">Reasoning</p>
+            <p id="voiceGenReasoningText" class="voice-gen-text"></p>
+          </div>
+          <div class="voice-gen-answer">
+            <p class="voice-gen-label">Reply</p>
+            <p id="voiceGenAnswerText" class="voice-gen-text"></p>
+          </div>
+        </div>
+      </div>
       <div id="voiceError" class="voice-error" role="alert" hidden></div>
 
       <!-- One-time setup cards. STT + voice assets block the agent;

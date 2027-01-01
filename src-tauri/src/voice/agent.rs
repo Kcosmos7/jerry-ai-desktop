@@ -84,6 +84,11 @@ pub enum VoiceAgentEvent {
     Searching { query: String },
     /// One sentence of the reply (streaming cadence — speech-sized).
     Reply { text: String },
+    /// One piece of the model's generation, as it streams: `reasoning`
+    /// marks the model's thinking (the stage shows it muted, separate
+    /// from the answer); `false` marks the answer text. Token-level —
+    /// this is the live "watch Jerry generate" view.
+    Generation { text: String, reasoning: bool },
     /// The full reply text has been handed to speech.
     ReplyDone {},
     /// Loudness of Jerry's voice right now (~30×/s) — the stage orb
@@ -118,6 +123,9 @@ pub enum TtsOutcome {
 pub enum Signal {
     /// One token of the reply, as it streams.
     Delta(String),
+    /// One token of the model's reasoning (shown live, kept out of the
+    /// reply text — the core never sees these).
+    ReasoningDelta(String),
     /// The turn finished: the full text, or a plain-language failure.
     TurnDone(Result<String, String>),
     /// A queued sentence's playback ended.
@@ -1175,6 +1183,7 @@ pub async fn start(
         model: model.clone(),
         conv_id,
         cancel: turn_cancel.clone(),
+        sig_tx: sig_tx.clone(),
     });
     let tts: Arc<dyn SpeechSink> = Arc::new(NativeTts {
         voice: voice_name,
@@ -1498,7 +1507,22 @@ async fn run(
             sig = sig_rx.recv() => {
                 if let Some(signal) = sig {
                     let actions = match signal {
-                        Signal::Delta(text) => world.core.on_reply_delta(&text),
+                        Signal::Delta(text) => {
+                            // The live generation view: answer tokens
+                            // stream straight to the stage as they arrive.
+                            (world.emit)(VoiceAgentEvent::Generation {
+                                text: text.clone(),
+                                reasoning: false,
+                            });
+                            world.core.on_reply_delta(&text)
+                        }
+                        Signal::ReasoningDelta(text) => {
+                            (world.emit)(VoiceAgentEvent::Generation {
+                                text,
+                                reasoning: true,
+                            });
+                            Vec::new()
+                        }
                         Signal::TurnDone(result) => world.core.on_reply_done(result),
                         Signal::TtsDone { id, outcome } => world.core.on_tts_done(id, outcome),
                         Signal::Rms(value) => {
@@ -1591,6 +1615,10 @@ struct RealTurn {
     model: String,
     conv_id: String,
     cancel: Arc<AtomicBool>,
+    /// Where reasoning tokens go as they stream (the stage shows them
+    /// live). Held here so the `TurnEngine` trait — and its test stubs —
+    /// stay unchanged: only the production engine cares about reasoning.
+    sig_tx: tokio::sync::mpsc::UnboundedSender<Signal>,
 }
 
 impl TurnEngine for RealTurn {
@@ -1599,6 +1627,7 @@ impl TurnEngine for RealTurn {
         let model = self.model.clone();
         let conv_id = self.conv_id.clone();
         let cancel = self.cancel.clone();
+        let sig_tx = self.sig_tx.clone();
         Box::pin(async move {
             let state = app.state::<crate::AppState>();
             let key = state.unlocked_key()?;
@@ -1612,7 +1641,9 @@ impl TurnEngine for RealTurn {
             let conversation = state.store.load_conversation(&key, &conv_id)?;
             let messages = voice_request_messages(&conversation.messages, None);
             let body = inference::chat_request(&model, &messages);
-            let streamed = stream_with_deltas(port, &body, &cancel, &on_delta, &state).await?;
+            let on_reasoning = reasoning_sink(&sig_tx);
+            let streamed =
+                stream_with_deltas(port, &body, &cancel, &on_delta, &on_reasoning, &state).await?;
             if streamed.cancelled {
                 // Stopped mid-reply: the partial text stands, and the
                 // core has already left this turn.
@@ -1641,6 +1672,7 @@ impl TurnEngine for RealTurn {
         let model = self.model.clone();
         let conv_id = self.conv_id.clone();
         let cancel = self.cancel.clone();
+        let sig_tx = self.sig_tx.clone();
         Box::pin(async move {
             // 1. Look it up — the fetched page text is the payload
             //    (Stage 18 behavior), never a citation list.
@@ -1662,7 +1694,9 @@ impl TurnEngine for RealTurn {
             let conversation = state.store.load_conversation(&key, &conv_id)?;
             let messages = voice_request_messages(&conversation.messages, Some((&query, &context)));
             let body = inference::chat_request(&model, &messages);
-            let streamed = stream_with_deltas(port, &body, &cancel, &on_delta, &state).await?;
+            let on_reasoning = reasoning_sink(&sig_tx);
+            let streamed =
+                stream_with_deltas(port, &body, &cancel, &on_delta, &on_reasoning, &state).await?;
             if streamed.cancelled {
                 return Ok(streamed.text);
             }
@@ -1742,14 +1776,29 @@ fn search_context_empty(query: &str) -> String {
     )
 }
 
+/// The reasoning sink for a production turn: reasoning tokens go straight
+/// to the signal channel, where the runner shows them on the stage. They
+/// never reach the core — the splitter, the SEARCH protocol, and speech
+/// only ever see the answer.
+fn reasoning_sink(
+    sig_tx: &tokio::sync::mpsc::UnboundedSender<Signal>,
+) -> Arc<dyn Fn(String) + Send + Sync> {
+    let sig = sig_tx.clone();
+    Arc::new(move |text: String| {
+        let _ = sig.send(Signal::ReasoningDelta(text));
+    })
+}
+
 /// Stream one chat request, forwarding every delta to `on_delta` through
-/// a loopback channel, and file the real measurements in the dashboard
-/// history (voice turns are real requests — the dashboard stays honest).
+/// a loopback channel (and every reasoning token to `on_reasoning`), and
+/// file the real measurements in the dashboard history (voice turns are
+/// real requests — the dashboard stays honest).
 async fn stream_with_deltas(
     port: u16,
     body: &serde_json::Value,
     cancel: &AtomicBool,
     on_delta: &Arc<dyn Fn(String) + Send + Sync>,
+    on_reasoning: &Arc<dyn Fn(String) + Send + Sync>,
     state: &State<'_, crate::AppState>,
 ) -> Result<inference::StreamedReply, String> {
     let sink = on_delta.clone();
@@ -1763,8 +1812,18 @@ async fn stream_with_deltas(
         }
         Ok(())
     });
+    let reasoning = on_reasoning.clone();
+    let mut reasoning_cb = move |text: String| reasoning(text);
     let timer = telemetry::RequestTimer::start();
-    let streamed = match inference::stream_chat(port, body, &Some(channel), cancel).await {
+    let streamed = match inference::stream_chat_with_reasoning(
+        port,
+        body,
+        &Some(channel),
+        &mut reasoning_cb,
+        cancel,
+    )
+    .await
+    {
         Ok(streamed) => streamed,
         Err(e) => {
             eprintln!("turn: failed: {e}");
@@ -2680,6 +2739,22 @@ mod tests {
             })
             .unwrap(),
             r#"{"event":"reply","text":"hi"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::Generation {
+                text: "Hmm".to_string(),
+                reasoning: true,
+            })
+            .unwrap(),
+            r#"{"event":"generation","text":"Hmm","reasoning":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::Generation {
+                text: "Hi".to_string(),
+                reasoning: false,
+            })
+            .unwrap(),
+            r#"{"event":"generation","text":"Hi","reasoning":false}"#
         );
         assert_eq!(
             serde_json::to_string(&VoiceAgentEvent::ReplyDone {}).unwrap(),

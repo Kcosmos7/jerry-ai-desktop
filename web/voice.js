@@ -41,6 +41,9 @@
   let micOk = true;
   let lastError = "";
   let flashTimer = null;
+  // Once the user folds the generation panel, respect it for the rest of
+  // the session — new turns arrive expanded again only if they unfold it.
+  let genUserCollapsed = false;
 
   /* ---- rendering ---- */
 
@@ -121,21 +124,24 @@
     el.classList.toggle("final", !!final);
   }
 
-  function appendReply(text) {
-    const el = $("voiceReply");
-    if (!el) return;
-    const current = el.textContent.trim();
-    el.textContent = current ? current + " " + text : text;
-    el.hidden = false;
+  // The generation view: reasoning (muted, separate) + answer, streaming
+  // token by token. Cleared at the start of every turn — the panel always
+  // shows what Jerry is generating right now. The user's fold choice is
+  // kept (genUserCollapsed); only the content resets.
+  function clearGeneration() {
+    const panel = $("voiceGeneration");
+    if (panel) panel.hidden = true;
+    const block = $("voiceGenReasoningBlock");
+    if (block) block.hidden = true;
+    const reasoning = $("voiceGenReasoningText");
+    if (reasoning) reasoning.textContent = "";
+    const answer = $("voiceGenAnswerText");
+    if (answer) answer.textContent = "";
   }
 
   function resetConversation() {
     setTranscript("", false);
-    const el = $("voiceReply");
-    if (el) {
-      el.textContent = "";
-      el.hidden = true;
-    }
+    clearGeneration();
     clearError();
   }
 
@@ -181,6 +187,8 @@
           clearError();
         } else if (event.state === "thinking") {
           setPhase("thinking");
+          // A new turn: last turn's generation makes way for this one's.
+          clearGeneration();
         } else if (event.state === "speaking") {
           setPhase("speaking");
         }
@@ -210,21 +218,37 @@
         break;
       case "final_transcript":
         setTranscript(event.text || "", true);
-        // A new turn: Jerry's last reply makes way for the new one.
-        {
-          const el = $("voiceReply");
-          if (el) {
-            el.textContent = "";
-            el.hidden = true;
-          }
-        }
         break;
       case "searching":
         setPhase("searching");
         break;
       case "reply":
-        appendReply(event.text || "");
+        // The sentence-level reply event still arrives (wire contract),
+        // but the generation panel is the stage's text view now — the
+        // answer streams there token by token.
         break;
+      case "generation": {
+        const text = event.text || "";
+        if (!text) break;
+        const panel = $("voiceGeneration");
+        if (panel) panel.hidden = false;
+        if (!genUserCollapsed) {
+          const toggle = $("voiceGenToggle");
+          const body = $("voiceGenBody");
+          if (toggle) toggle.setAttribute("aria-expanded", "true");
+          if (body) body.hidden = false;
+        }
+        if (event.reasoning) {
+          const block = $("voiceGenReasoningBlock");
+          const el = $("voiceGenReasoningText");
+          if (block) block.hidden = false;
+          if (el) el.textContent += text;
+        } else {
+          const el = $("voiceGenAnswerText");
+          if (el) el.textContent += text;
+        }
+        break;
+      }
       case "reply_done":
         // The text is complete; the orb keeps speaking until the
         // state event says otherwise.
@@ -323,6 +347,19 @@
       sttCancel.addEventListener("click", () => handlers.onCancelStt && handlers.onCancelStt());
     if (ttsDownload)
       ttsDownload.addEventListener("click", () => handlers.onDownloadTts && handlers.onDownloadTts());
+
+    // The generation panel folds/unfolds; a user fold is respected for
+    // the session (new turns don't force it open again).
+    const genToggle = $("voiceGenToggle");
+    if (genToggle) {
+      genToggle.addEventListener("click", () => {
+        const expanded = genToggle.getAttribute("aria-expanded") === "true";
+        genUserCollapsed = expanded;
+        genToggle.setAttribute("aria-expanded", String(!expanded));
+        const body = $("voiceGenBody");
+        if (body) body.hidden = expanded;
+      });
+    }
     setPhase("starting");
   }
 

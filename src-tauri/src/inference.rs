@@ -205,8 +205,10 @@ impl SseParser {
         Self::default()
     }
 
-    /// Feed raw bytes; returns the text deltas that completed in this chunk.
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+    /// Feed raw bytes; returns the deltas that completed in this chunk —
+    /// answer text (`delta.content`) and, for reasoning models, the
+    /// model's thinking (`delta.reasoning_content`), each tagged.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<StreamDelta> {
         self.buffer.push_str(&String::from_utf8_lossy(bytes));
 
         let mut deltas = Vec::new();
@@ -222,8 +224,8 @@ impl SseParser {
                 self.done = true;
                 continue;
             }
-            if let Some(text) = extract_delta(data) {
-                deltas.push(text);
+            if let Some(mut chunk_deltas) = extract_deltas(data) {
+                deltas.append(&mut chunk_deltas);
             }
             if let Some(counts) = extract_token_counts(data) {
                 // The final chunk carries it; if a stream ever sent more
@@ -244,16 +246,46 @@ impl SseParser {
     }
 }
 
-/// Pull `choices[0].delta.content` out of one `data:` payload.
-fn extract_delta(data: &str) -> Option<String> {
+/// One streamed piece of a reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamDelta {
+    pub text: String,
+    /// `true` = the model's reasoning (`delta.reasoning_content` — what
+    /// reasoning models like LFM3-VL think before answering; llama.cpp's
+    /// server emits it as its own delta field, verified against b13706),
+    /// `false` = the answer (`delta.content`).
+    pub reasoning: bool,
+}
+
+/// Pull `choices[0].delta` out of one `data:` payload: reasoning first,
+/// then the answer — one chunk can carry both fields at once. Null and
+/// empty fields yield nothing (the reasoning phase sends
+/// `{"role":"assistant","content":null}` chunks).
+fn extract_deltas(data: &str) -> Option<Vec<StreamDelta>> {
     let value: Value = serde_json::from_str(data).ok()?;
-    value
-        .get("choices")?
-        .get(0)?
-        .get("delta")?
-        .get("content")?
-        .as_str()
-        .map(str::to_string)
+    let delta = value.get("choices")?.get(0)?.get("delta")?;
+    let mut out = Vec::new();
+    if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str) {
+        if !text.is_empty() {
+            out.push(StreamDelta {
+                text: text.to_string(),
+                reasoning: true,
+            });
+        }
+    }
+    if let Some(text) = delta.get("content").and_then(Value::as_str) {
+        if !text.is_empty() {
+            out.push(StreamDelta {
+                text: text.to_string(),
+                reasoning: false,
+            });
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Pull the engine's own `timings` measurement out of a `data:` payload.
@@ -461,6 +493,32 @@ pub async fn stream_chat(
     on_delta: &Option<tauri::ipc::Channel<String>>,
     cancel: &AtomicBool,
 ) -> Result<StreamedReply, String> {
+    stream_chat_inner(port, body, on_delta, None, cancel).await
+}
+
+/// The voice-agent variant: the model's reasoning (`delta.reasoning_content`)
+/// is forwarded to `on_reasoning` as it arrives — the voice stage shows it
+/// live, kept visually separate from the answer. Answer deltas flow exactly
+/// as in [`stream_chat`] (channel + `StreamedReply.text`); reasoning never
+/// joins the reply text, so speech, persistence, and the SEARCH protocol
+/// only ever see the answer.
+pub async fn stream_chat_with_reasoning(
+    port: u16,
+    body: &Value,
+    on_delta: &Option<tauri::ipc::Channel<String>>,
+    on_reasoning: &mut (dyn FnMut(String) + Send),
+    cancel: &AtomicBool,
+) -> Result<StreamedReply, String> {
+    stream_chat_inner(port, body, on_delta, Some(on_reasoning), cancel).await
+}
+
+async fn stream_chat_inner(
+    port: u16,
+    body: &Value,
+    on_delta: &Option<tauri::ipc::Channel<String>>,
+    mut on_reasoning: Option<&mut (dyn FnMut(String) + Send)>,
+    cancel: &AtomicBool,
+) -> Result<StreamedReply, String> {
     // "Request dispatch" for time-to-first-token: from here to the first
     // delta the UI receives.
     let dispatched = Instant::now();
@@ -516,7 +574,16 @@ pub async fn stream_chat(
         match outcome {
             WaitOutcome::Chunk(bytes) => {
                 for delta in parser.push(&bytes) {
-                    text.push_str(&delta);
+                    if delta.reasoning {
+                        // Reasoning never joins the reply text: it is
+                        // not spoken, persisted, or searched over — the
+                        // voice stage shows it, and that is all it does.
+                        if let Some(sink) = on_reasoning.as_mut() {
+                            sink(delta.text);
+                        }
+                        continue;
+                    }
+                    text.push_str(&delta.text);
                     if let Some(channel) = on_delta {
                         // The first token the UI actually sees — stamped
                         // once, on the way to the channel. The quiet path
@@ -525,7 +592,7 @@ pub async fn stream_chat(
                         if ttft_ms.is_none() {
                             ttft_ms = Some(dispatched.elapsed().as_millis() as u64);
                         }
-                        let _ = channel.send(delta);
+                        let _ = channel.send(delta.text);
                     }
                 }
                 if parser.saw_done() {
@@ -1298,8 +1365,76 @@ llamacpp:prompt_tokens_total 16
         deltas.extend(parser.push(second));
         deltas.extend(parser.push(third));
 
-        assert_eq!(deltas, vec!["Hello", " there"]);
+        assert_eq!(
+            deltas,
+            vec![
+                StreamDelta {
+                    text: "Hello".to_string(),
+                    reasoning: false
+                },
+                StreamDelta {
+                    text: " there".to_string(),
+                    reasoning: false
+                },
+            ]
+        );
         assert!(parser.saw_done());
+    }
+
+    #[test]
+    fn the_parser_splits_reasoning_from_the_answer() {
+        // Verified shape against llama-server b13706 with LFM3-VL: the
+        // model's thinking arrives as `delta.reasoning_content`, the
+        // answer as `delta.content`, and the reasoning phase sends
+        // `content: null` chunks.
+        let mut parser = SseParser::new();
+        let line = |json: &str| format!("data: {json}\n").into_bytes();
+
+        let deltas = parser.push(&line(
+            r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
+        ));
+        assert!(
+            deltas.is_empty(),
+            "the role/announcement chunk yields nothing"
+        );
+
+        let deltas = parser.push(&line(
+            r#"{"choices":[{"delta":{"reasoning_content":"We need to compute 17 * 23."}}]}"#,
+        ));
+        assert_eq!(
+            deltas,
+            vec![StreamDelta {
+                text: "We need to compute 17 * 23.".to_string(),
+                reasoning: true
+            }]
+        );
+
+        let deltas = parser.push(&line(r#"{"choices":[{"delta":{"content":"391."}}]}"#));
+        assert_eq!(
+            deltas,
+            vec![StreamDelta {
+                text: "391.".to_string(),
+                reasoning: false
+            }]
+        );
+
+        // A chunk carrying both fields yields both, reasoning first.
+        let deltas = parser.push(&line(
+            r#"{"choices":[{"delta":{"reasoning_content":"done.","content":"Hi"}}]}"#,
+        ));
+        assert_eq!(
+            deltas,
+            vec![
+                StreamDelta {
+                    text: "done.".to_string(),
+                    reasoning: true
+                },
+                StreamDelta {
+                    text: "Hi".to_string(),
+                    reasoning: false
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1322,7 +1457,13 @@ llamacpp:prompt_tokens_total 16
         );
         // Streaming behavior is unchanged: the deltas come out exactly as
         // before, the measurement rides along beside them.
-        assert_eq!(deltas, vec!["Hi"]);
+        assert_eq!(
+            deltas,
+            vec![StreamDelta {
+                text: "Hi".to_string(),
+                reasoning: false
+            }]
+        );
         assert_eq!(
             parser.take_token_counts(),
             Some(TokenCounts {

@@ -4773,9 +4773,9 @@
       mockVoice.running = false;
       mockVoice.channel = null;
     }
-    // One demo turn: wake → partials → final → thinking → search →
-    // answer streaming (with loudness ticks for the orb) → follow-up
-    // listening. Timed so every stage rendering path gets seen.
+    // One demo turn: wake → partials → final → thinking → reasoning →
+    // search → answer streaming (with loudness ticks for the orb) →
+    // follow-up listening. Timed so every stage rendering path gets seen.
     function mockVoiceLap() {
       const send = (event) => {
         if (mockVoice.channel && typeof mockVoice.channel.onmessage === "function") {
@@ -4791,6 +4791,20 @@
           }, t)
         );
       };
+      // Token-ish chunks for the generation view — the mock streams in
+      // small pieces, like the real engine does.
+      const sendGeneration = (text, reasoning) => {
+        const words = text.split(" ");
+        let buf = "";
+        for (const w of words) {
+          buf += (buf ? " " : "") + w;
+          if (buf.length >= 14) {
+            send({ event: "generation", text: buf, reasoning });
+            buf = "";
+          }
+        }
+        if (buf) send({ event: "generation", text: buf, reasoning });
+      };
       at(50, () => send({ event: "wake_detected", score: 0.87 }));
       at(0, () => send({ event: "state", state: "listening" }));
       at(400, () => send({ event: "partial_transcript", text: "hey jerry what's" }));
@@ -4799,13 +4813,22 @@
         send({ event: "final_transcript", text: "Hey Jerry, what's the weather like today?" })
       );
       at(500, () => send({ event: "state", state: "thinking" }));
+      at(300, () =>
+        sendGeneration("Let me think about that. Checking the current weather…", true)
+      );
       at(1100, () => send({ event: "searching", query: "weather today" }));
       at(1400, () => send({ event: "state", state: "speaking" }));
-      at(300, () => send({ event: "reply", text: "It's a bright, crisp day —" }));
+      at(300, () => {
+        sendGeneration("It's a bright, crisp day —", false);
+        send({ event: "reply", text: "It's a bright, crisp day —" });
+      });
       for (let i = 0; i < 16; i++) {
         at(60, () => send({ event: "rms", value: 0.2 + Math.random() * 0.5 }));
       }
-      at(700, () => send({ event: "reply", text: "about eight degrees and sunny." }));
+      at(700, () => {
+        sendGeneration("about eight degrees and sunny.", false);
+        send({ event: "reply", text: "about eight degrees and sunny." });
+      });
       at(400, () => send({ event: "reply_done" }));
       at(1800, () => send({ event: "state", state: "listening" }));
     }
