@@ -498,3 +498,10 @@ tool loop inside `RealTurn` — the shape future tools (open_url, type,
   scrollbar and follow-scrolls while streaming; long answers from
   complex prompts are expected and readable at the user's pace (the
   brevity prompt/cap still shape *spoken* replies).
+- **Reasoning counts against `max_tokens` (live bug, §16 follow-up):** the
+  first tool-loop test searched and read successfully, then the final
+  stream produced 0 chars (`ttft None`) and the turn died to Standby —
+  the model spent its whole 240-token budget on `reasoning_content`
+  after the tool results. Voice cap raised to 768 (prompt does brevity;
+  cap is a backstop), plus a one-time empty-reply retry at 2048 before
+  a turn may fail.

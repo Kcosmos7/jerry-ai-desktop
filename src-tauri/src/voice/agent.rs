@@ -1921,9 +1921,15 @@ impl TurnEngine for RealTurn {
             // Only the final answer is persisted — tool rounds are
             // local to this turn.
             let mut rounds = 0usize;
+            let mut retry_cap: Option<u64> = None;
+            let mut empty_retried = false;
             loop {
                 let mut body = inference::chat_request(&model, &messages);
-                cap_voice_length(&mut body);
+                match retry_cap {
+                    Some(cap) => cap_tokens(&mut body, cap),
+                    None => cap_voice_length(&mut body),
+                }
+                retry_cap = None;
                 if native {
                     if let Some(object) = body.as_object_mut() {
                         object.insert("tools".to_string(), native_tool_defs());
@@ -1975,6 +1981,16 @@ impl TurnEngine for RealTurn {
 
                 let Some((call, kind)) = detected else {
                     if streamed.text.trim().is_empty() {
+                        // No answer and no call: the model spent its whole
+                        // budget reasoning (or was cut off mid-thought).
+                        // One retry of the same request with a much larger
+                        // budget before giving up on the turn.
+                        if !empty_retried {
+                            empty_retried = true;
+                            retry_cap = Some(EMPTY_RETRY_MAX_TOKENS);
+                            eprintln!("turn: empty reply — retrying with a larger budget");
+                            continue;
+                        }
                         return Err("The model didn't send a reply. Please try again.".to_string());
                     }
                     // A legacy SEARCH: that slipped the gate (preamble
@@ -2143,10 +2159,19 @@ async fn lookup_context(query: &str) -> String {
 /// Cap a voice reply's length at the engine level: ~240 tokens is far
 /// more than a short spoken answer needs and stops a rambling list
 /// cold even when the model ignores the prompt's brevity rules.
+/// The default voice reply budget. Reasoning tokens (`reasoning_content`)
+/// count against `max_tokens`, and a post-tool round can spend hundreds
+/// thinking before it answers — the original 240 cap starved exactly
+/// those rounds into empty replies (live bug: search+read succeeded,
+/// the final stream produced 0 chars, turn died, back to Standby).
+/// 768 leaves room to think and answer while still bounding a ramble;
+/// the prompt does the brevity work, this is only the backstop.
+const VOICE_MAX_TOKENS: u64 = 768;
+/// The one empty-reply retry budget (see the turn loop).
+const EMPTY_RETRY_MAX_TOKENS: u64 = 2048;
+
 fn cap_voice_length(body: &mut serde_json::Value) {
-    if let Some(object) = body.as_object_mut() {
-        object.insert("max_tokens".to_string(), serde_json::json!(240));
-    }
+    cap_tokens(body, VOICE_MAX_TOKENS);
 }
 
 fn cap_tokens(body: &mut serde_json::Value, max: u64) {
@@ -3796,6 +3821,20 @@ mod tests {
             vec!["Hel".to_string(), "lo there.".to_string()]
         );
         assert_eq!(gate.finish(), None);
+    }
+
+    #[test]
+    fn the_voice_length_cap_leaves_room_for_reasoning() {
+        // Live bug: a 240-token cap let a post-tool round spend its whole
+        // budget reasoning and answer with 0 chars. The cap must stay
+        // well above a reasoning burst; brevity is the prompt's job.
+        let mut body = serde_json::json!({"model": "lfm3vl"});
+        cap_voice_length(&mut body);
+        assert_eq!(body["max_tokens"], serde_json::json!(VOICE_MAX_TOKENS));
+        const {
+            assert!(VOICE_MAX_TOKENS >= 768);
+            assert!(EMPTY_RETRY_MAX_TOKENS > VOICE_MAX_TOKENS);
+        }
     }
 
     #[test]
