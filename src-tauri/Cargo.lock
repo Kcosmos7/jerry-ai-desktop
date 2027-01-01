@@ -2551,6 +2551,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hound",
+ "libc",
  "livekit-wakeword",
  "once_cell",
  "ptts",

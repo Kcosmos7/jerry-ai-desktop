@@ -1400,6 +1400,17 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
+            // Clean up after a previous run that was hard-killed (a
+            // SIGKILL leaves kill_on_drop no chance — `cargo tauri dev`
+            // rebuilds leak an engine every time, and they used to
+            // accumulate until RAM was too tight to start any engine).
+            // Its own thread: the reap must never delay the UI.
+            {
+                let data_dir = data_dir.clone();
+                std::thread::spawn(move || {
+                    inference::reap_stale_engine(&data_dir);
+                });
+            }
             let store = Store::new(data_dir).map_err(std::io::Error::other)?;
             app.manage(AppState {
                 store,

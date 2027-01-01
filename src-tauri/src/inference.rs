@@ -10,7 +10,7 @@
 //! from the engine is written to `server.log` in the app data directory and
 //! only used to pick the right friendly message.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -47,6 +47,193 @@ impl Engine {
     pub async fn stop(&mut self) {
         let _ = self.child.kill().await;
     }
+}
+
+/* ---------------- orphaned-engine reaping ---------------- */
+
+/// Where the app records the PID of the engine it just spawned, so a
+/// later launch can clean up after a hard kill. `kill_on_drop` never
+/// runs when the process is SIGKILLed or SIGTERM'd without a handler
+/// (every `cargo tauri dev` rebuild does exactly that), and orphaned
+/// servers used to accumulate — seven stale 81920-context engines once
+/// filled RAM and swap until the gate refused to start any engine at
+/// all ("can't free up enough memory", 2027-01-01).
+pub fn engine_pid_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("engine.pid")
+}
+
+/// Remember the engine's PID right after spawn. Best-effort: a pid file
+/// we can't write only costs a future reap, never this launch.
+fn record_engine_pid(data_dir: &Path, pid: u32) {
+    let _ = std::fs::write(engine_pid_file(data_dir), pid.to_string());
+}
+
+/// Kill an engine a previous run left behind, if it is still alive and
+/// is really one of ours. Called once at app startup on its own thread —
+/// it must never delay the UI. Returns true when a stale engine was
+/// found and stopped. The pid file is removed on every path: a record
+/// we refused (dead pid, reused pid, not our binary) is a record that
+/// must not be retried forever.
+pub fn reap_stale_engine(data_dir: &Path) -> bool {
+    let pid_file = engine_pid_file(data_dir);
+    let Ok(contents) = std::fs::read_to_string(&pid_file) else {
+        return false;
+    };
+    let pid: u32 = match contents.trim().parse() {
+        Ok(pid) => pid,
+        Err(_) => {
+            let _ = std::fs::remove_file(&pid_file);
+            return false;
+        }
+    };
+    // Never chase pid 0, ourselves, or a pid that has already exited.
+    if pid == 0 || pid == std::process::id() || !pid_alive(pid) {
+        let _ = std::fs::remove_file(&pid_file);
+        return false;
+    }
+    // The recorded pid may have been reused by an unrelated process
+    // since we wrote it — only kill when the live process really is a
+    // Jerry engine (its executable lives under our llama/ directory;
+    // on Windows, where paths aren't readable this way, the image name
+    // must be llama-server.exe).
+    if !process_is_our_engine(pid, data_dir) {
+        let _ = std::fs::remove_file(&pid_file);
+        return false;
+    }
+    terminate(pid, false); // SIGTERM: llama-server shuts down cleanly
+    if wait_until_dead(pid, Duration::from_millis(1500)) {
+        let _ = std::fs::remove_file(&pid_file);
+        eprintln!("engine: reaped stale engine (pid {pid})");
+        return true;
+    }
+    terminate(pid, true); // didn't budge — force it
+    if wait_until_dead(pid, Duration::from_millis(500)) {
+        let _ = std::fs::remove_file(&pid_file);
+        eprintln!("engine: reaped stale engine (pid {pid})");
+        return true;
+    }
+    // Still alive after a forced kill — a process wedged in
+    // uninterruptible I/O (heavy swap) can delay death past any wait.
+    // Keep the record so the NEXT launch tries again instead of
+    // leaking this engine forever.
+    eprintln!("engine: stale engine (pid {pid}) would not stop - retrying next launch");
+    false
+}
+
+/// Poll `pid_alive` until the process is gone or the budget runs out.
+fn wait_until_dead(pid: u32, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    while pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// The directory our engines live in (`<data>/llama`), resolved so it
+/// compares equal to the fully-resolved path the OS reports.
+fn engine_root(data_dir: &Path) -> PathBuf {
+    let root = data_dir.join("llama");
+    std::fs::canonicalize(&root).unwrap_or(root)
+}
+
+/// Is the process at `pid` live (a zombie counts as dead)?
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // "<pid> (<comm>) <state> …" — comm may contain spaces and parens,
+    // so the state is what follows the LAST ')'. 'Z' is a zombie: the
+    // process is over, only its exit record lingers.
+    match stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.trim().chars().next())
+    {
+        Some(Some('Z')) | Some(None) | None => false,
+        Some(Some(_)) => true,
+    }
+}
+
+/// Is the process at `pid` live? `kill(pid, 0)` probes without signaling.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pid_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// Is the process at `pid` live? `tasklist` answers with one line per
+/// match and "INFO: No tasks" when the pid doesn't exist.
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    tasklist_image(pid).is_some()
+}
+
+/// Send `pid` a polite stop, or a forced one when it refused.
+#[cfg(unix)]
+fn terminate(pid: u32, force: bool) {
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    unsafe {
+        libc::kill(pid as i32, signal);
+    }
+}
+
+/// Windows consoles have no graceful close — `taskkill /F` it is.
+#[cfg(windows)]
+fn terminate(pid: u32, _force: bool) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status();
+}
+
+/// Would killing `pid` hit one of our engines? Verified against the
+/// live process, never against the record alone: pids get reused.
+#[cfg(target_os = "linux")]
+fn process_is_our_engine(pid: u32, data_dir: &Path) -> bool {
+    // /proc/<pid>/exe is the fully-resolved executable path.
+    let root = engine_root(data_dir);
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|exe| exe.starts_with(root))
+        .unwrap_or(false)
+}
+
+/// BSD `ps -o comm=` prints the executable's full path.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_our_engine(pid: u32, data_dir: &Path) -> bool {
+    let root = engine_root(data_dir);
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+    else {
+        return false;
+    };
+    let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    out.status.success() && !comm.is_empty() && comm.starts_with(root)
+}
+
+/// Windows: `tasklist` exposes only the image name — enough here, since
+/// we only ever record pids of processes we spawned ourselves.
+#[cfg(windows)]
+fn process_is_our_engine(pid: u32, _data_dir: &Path) -> bool {
+    tasklist_image(pid)
+        .map(|name| name.eq_ignore_ascii_case("llama-server.exe"))
+        .unwrap_or(false)
+}
+
+/// The image name of `pid` on Windows, or None when it isn't running.
+#[cfg(windows)]
+fn tasklist_image(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.contains("INFO: No tasks") || !out.status.success() {
+        return None;
+    }
+    // CSV row: "name.exe","1234","Console","1","1,234 K"
+    text.trim().split('"').next().map(str::to_string)
 }
 
 /// How the engine is launched: the context window it gets and the KV-cache
@@ -491,6 +678,10 @@ pub async fn start(
     let mut child = command
         .spawn()
         .map_err(|err| format!("Jerry couldn't start the model engine. ({err})"))?;
+    // Leave a trail: if this process is hard-killed later, the next
+    // launch reaps the engine instead of letting it pile up (see
+    // `reap_stale_engine`).
+    record_engine_pid(data_dir, child.id().unwrap_or(0));
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
@@ -1069,6 +1260,142 @@ mod tests {
             !args.iter().any(|arg| arg == "--cache-type-k"),
             "with no quality chosen, no cache flags are passed"
         );
+    }
+
+    /// A decoy "engine": a real long-lived process whose executable
+    /// sits under the engine root, exactly where a real orphan's would.
+    /// The caller always reaps it — the test polls `try_wait` until the
+    /// decoy is gone (that poll IS the assertion).
+    #[cfg(unix)]
+    #[allow(clippy::zombie_processes)]
+    fn spawn_decoy(dir: &Path) -> std::process::Child {
+        let llama = dir.join("llama");
+        std::fs::create_dir_all(&llama).expect("llama dir");
+        let decoy = llama.join("llama-server");
+        std::fs::copy("/bin/sleep", &decoy).expect("copy sleep");
+        // A fork can fail transiently while the machine is under strain
+        // (a rebuild running alongside the tests, a full disk, swap at
+        // 100% — observed only in those windows, never in 150+ calm
+        // runs). Retry, and keep the real OS error if every attempt
+        // fails so the next occurrence is diagnosable.
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match std::process::Command::new(&decoy).arg("300").spawn() {
+                Ok(child) => return child,
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        }
+        panic!(
+            "spawn decoy after 3 attempts: {}",
+            last_err.expect("at least one attempt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_engine_is_reaped_on_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = spawn_decoy(dir.path());
+        record_engine_pid(dir.path(), child.id());
+
+        let reaped = reap_stale_engine(dir.path());
+
+        // A delivered signal can take a moment to land on a loaded
+        // machine — poll before calling it a failure, and report what
+        // the reaper decided so any real failure is diagnosable. No
+        // panics between spawn and the reap below: every path ends by
+        // killing (no-op on an already-reaped child) and waiting.
+        let mut stopped = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().is_ok_and(|status| status.is_some()) {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            stopped,
+            "the decoy engine must be stopped (reaper said reaped={reaped})"
+        );
+        // A successful reap consumes the record; a refused or failed one
+        // keeps it for the next launch (never here — see the poll above).
+        if reaped {
+            assert!(
+                !engine_pid_file(dir.path()).exists(),
+                "a successful reap consumes the record"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_never_kills_a_stranger_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Outside the engine root: what a reused pid looks like when an
+        // unrelated process happens to inherit it.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn stranger");
+        record_engine_pid(dir.path(), child.id());
+
+        // Observe first, reap the child, THEN assert — so no panic path
+        // can leave the stranger behind un-waited.
+        let refused = !reap_stale_engine(dir.path());
+        let untouched = child.try_wait().is_ok_and(|status| status.is_none());
+        let record_gone = !engine_pid_file(dir.path()).exists();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(refused, "a stranger is never ours");
+        assert!(untouched, "the stranger must be untouched");
+        assert!(record_gone, "the refusal consumes the record");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reaper_clears_a_dead_pid_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("0.05")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        child.wait().expect("wait for exit");
+
+        record_engine_pid(dir.path(), pid);
+        assert!(
+            !reap_stale_engine(dir.path()),
+            "a dead pid is nothing to reap"
+        );
+        assert!(!engine_pid_file(dir.path()).exists());
+    }
+
+    #[test]
+    fn reaper_refuses_to_kill_the_app_itself() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        record_engine_pid(dir.path(), std::process::id());
+
+        assert!(!reap_stale_engine(dir.path()));
+        assert!(!engine_pid_file(dir.path()).exists());
+        // Reaching here alive IS the assertion.
+    }
+
+    #[test]
+    fn reaper_ignores_a_malformed_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(engine_pid_file(dir.path()), "not a pid").expect("write");
+
+        assert!(!reap_stale_engine(dir.path()));
+        assert!(!engine_pid_file(dir.path()).exists());
     }
 
     #[test]

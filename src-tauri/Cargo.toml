@@ -26,7 +26,6 @@ rand = "0.8"
 getrandom = "0.2"
 base64 = "0.22"
 hex = "0.4"
-tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 scraper = "0.20"
 urlencoding = "2.1"
@@ -55,7 +54,17 @@ livekit-wakeword = "0.2"
 # input, where rodio only ever used it for output.
 cpal = "0.18"
 
+# Signals for the startup engine reaper (`kill`/`kill 0` on unix).
+# Already in the tree transitively; declared directly because we call
+# it ourselves. Windows reaps through taskkill/tasklist instead.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+# Temporary dirs for tests (moved out of [dependencies] 2027-01-01 —
+# test-only, and the manifest's unused-dependencies lint flagged it on
+# every rebuild).
+tempfile = "3"
 # WAV reading for the ignored live voice-agent tests (the app itself
 # never reads wav files — the mic feeds it directly).
 hound = "3"
