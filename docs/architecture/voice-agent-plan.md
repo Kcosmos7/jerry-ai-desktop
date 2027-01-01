@@ -505,3 +505,13 @@ tool loop inside `RealTurn` — the shape future tools (open_url, type,
   after the tool results. Voice cap raised to 768 (prompt does brevity;
   cap is a backstop), plus a one-time empty-reply retry at 2048 before
   a turn may fail.
+- **Simulated tool output (live bug, same day):** with both syntaxes taught
+  at once (marker text in the prompt + native `tools` sent), LFM3-VL
+  *invented* `[Tool result] <result>…` blocks as answer content — fake
+  result lists read aloud (~2800 chars, ~45 sentences). Fixes, layered:
+  the system prompt splits by model class (`voice_system_prompt(native)` —
+  native models never see `!!!` syntax, the exact probe configuration that
+  produced clean native calls); `ToolCallGate` also holds `[tool result]`/
+  `<result>` prefixes; and `looks_like_fake_tool_output` discards a held
+  fake reply at stream end with one corrective retry — fake output is
+  never persisted or spoken.
