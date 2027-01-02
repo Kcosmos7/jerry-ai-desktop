@@ -45,6 +45,23 @@
   // the session — new turns arrive expanded again only if they unfold it.
   let genUserCollapsed = false;
 
+  /* ---- Search-details pane state ----
+   * The pane follows one search cycle: query → split (results/page over
+   * info/condensing) → merged notes → auto-close. `searchDismissed`
+   * remembers a manual × for the rest of the cycle — late events from
+   * that search don't reopen it; the next `searching` event starts a
+   * fresh cycle and clears the flag. The close countdown only runs in
+   * the merged shape, and hovering the pane pauses it (the remaining
+   * time is kept, not reset). */
+  let searchPanelSecs = 2;
+  let searchDismissed = false;
+  let paneOpen = false;
+  let notesShown = false;
+  let searchTimer = null;
+  let searchTimerStartedAt = 0;
+  let searchTimerRemaining = 0;
+  let searchHideTimer = null;
+
   /* ---- rendering ---- */
 
   function setPhase(next) {
@@ -148,6 +165,280 @@
     setTranscript("", false);
     clearGeneration();
     clearError();
+    closeSearchPane();
+  }
+
+  /* ---- Search-details pane ---- */
+
+  function setSearchPanelSecs(seconds) {
+    const value = Number(seconds);
+    searchPanelSecs = Number.isFinite(value)
+      ? Math.min(10, Math.max(2, Math.round(value)))
+      : 2;
+  }
+
+  function clearSearchTimer() {
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+  }
+
+  function startCloseTimer() {
+    clearSearchTimer();
+    searchTimerRemaining = searchPanelSecs * 1000;
+    searchTimerStartedAt = Date.now();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      closeSearchPane();
+    }, searchTimerRemaining);
+  }
+
+  function pauseCloseTimer() {
+    if (searchTimer === null) return;
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    const elapsed = Date.now() - searchTimerStartedAt;
+    searchTimerRemaining = Math.max(0, searchTimerRemaining - elapsed);
+  }
+
+  function resumeCloseTimer() {
+    if (searchTimer !== null || !paneOpen || !notesShown) return;
+    if (searchTimerRemaining <= 0) {
+      closeSearchPane();
+      return;
+    }
+    searchTimerStartedAt = Date.now();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      closeSearchPane();
+    }, searchTimerRemaining);
+  }
+
+  function stopFrame() {
+    const frame = $("voiceSearchFrame");
+    if (frame) frame.removeAttribute("src");
+  }
+
+  function resetSearchPaneContent() {
+    const list = $("voiceSearchResults");
+    if (list) {
+      list.hidden = false;
+      list.replaceChildren();
+    }
+    const page = $("voiceSearchPage");
+    if (page) page.hidden = true;
+    stopFrame();
+    const frame = $("voiceSearchFrame");
+    if (frame) frame.hidden = true;
+    const text = $("voiceSearchPageText");
+    if (text) text.textContent = "";
+    const wrap = $("voiceSearchPageTextWrap");
+    if (wrap) wrap.hidden = true;
+    const notice = $("voiceSearchPageNotice");
+    if (notice) {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
+    const toggle = $("voiceSearchTextToggle");
+    if (toggle) {
+      toggle.hidden = true;
+      toggle.textContent = "Show the text Jerry read";
+      toggle.setAttribute("aria-expanded", "false");
+    }
+    const info = $("voiceSearchInfo");
+    if (info) {
+      info.hidden = true;
+      info.textContent = "";
+    }
+    const condensing = $("voiceSearchCondensing");
+    if (condensing) {
+      condensing.hidden = true;
+      condensing.textContent = "";
+    }
+    const notes = $("voiceSearchNotes");
+    if (notes) notes.textContent = "";
+    const label = $("voiceSearchBottomLabel");
+    if (label) label.textContent = "Sent to Jerry";
+  }
+
+  function openSearchPane(query) {
+    const pane = $("voiceSearchPane");
+    const stage = $("voiceStage");
+    if (!pane || !stage) return;
+    searchDismissed = false;
+    notesShown = false;
+    clearSearchTimer();
+    if (searchHideTimer !== null) {
+      clearTimeout(searchHideTimer);
+      searchHideTimer = null;
+    }
+    resetSearchPaneContent();
+    pane.dataset.mode = "query";
+    const title = $("voiceSearchTitle");
+    if (title) title.textContent = "Searching the web…";
+    const queryEl = $("voiceSearchQuery");
+    if (queryEl) queryEl.textContent = query || "";
+    pane.hidden = false;
+    // Let the pane lay out at flex-basis 0 first, so adding the class
+    // animates the slide instead of jumping straight to half width.
+    void pane.offsetWidth;
+    stage.classList.add("search-open");
+    paneOpen = true;
+  }
+
+  function closeSearchPane() {
+    const pane = $("voiceSearchPane");
+    const stage = $("voiceStage");
+    clearSearchTimer();
+    stopFrame();
+    if (paneOpen) {
+      paneOpen = false;
+      if (stage) stage.classList.remove("search-open");
+      // Keep the pane in layout until the slide-back finishes, then
+      // hide it (a reopen clears this timer).
+      if (searchHideTimer !== null) clearTimeout(searchHideTimer);
+      searchHideTimer = setTimeout(() => {
+        searchHideTimer = null;
+        if (!paneOpen && pane) pane.hidden = true;
+      }, 480);
+    } else if (pane) {
+      pane.hidden = true;
+    }
+  }
+
+  function mergeSearchPane(finalText) {
+    const pane = $("voiceSearchPane");
+    if (!pane || searchDismissed) return;
+    pane.dataset.mode = "merged";
+    const title = $("voiceSearchTitle");
+    if (title) title.textContent = "Notes Jerry is using";
+    const notes = $("voiceSearchNotes");
+    if (notes) {
+      notes.textContent = finalText || "";
+      notes.scrollTop = 0;
+    }
+    stopFrame();
+    notesShown = true;
+    startCloseTimer();
+  }
+
+  // If Jerry answers without a read (snippets-only), no SearchNotes
+  // event ever arrives: the pane merges into whatever the lower half
+  // already holds — the exact text the model was given, or the notes
+  // streamed so far.
+  function mergeSearchPaneFromBottom() {
+    const pane = $("voiceSearchPane");
+    if (!pane || !paneOpen || notesShown || pane.dataset.mode !== "split") return;
+    const condensing = $("voiceSearchCondensing");
+    const info = $("voiceSearchInfo");
+    const text =
+      (condensing && condensing.textContent) || (info && info.textContent) || "";
+    if (text) mergeSearchPane(text);
+  }
+
+  function renderSearchResults(results) {
+    const list = $("voiceSearchResults");
+    if (!list) return;
+    list.hidden = false;
+    list.replaceChildren();
+    if (!results || !results.length) {
+      const empty = document.createElement("li");
+      empty.className = "vs-result";
+      const note = document.createElement("p");
+      note.className = "vs-result-snippet";
+      note.textContent = "No results came back.";
+      empty.appendChild(note);
+      list.appendChild(empty);
+      return;
+    }
+    for (const result of results) {
+      const item = document.createElement("li");
+      item.className = "vs-result";
+      item.dataset.index = String(result.index);
+
+      const head = document.createElement("div");
+      head.className = "vs-result-head";
+      const badge = document.createElement("span");
+      badge.className = "vs-result-index";
+      badge.textContent = String(result.index);
+      const title = document.createElement("span");
+      title.className = "vs-result-title";
+      title.textContent = result.title || result.url || "";
+      head.appendChild(badge);
+      head.appendChild(title);
+
+      const snippet = document.createElement("p");
+      snippet.className = "vs-result-snippet";
+      snippet.textContent = result.snippet || "";
+
+      const url = document.createElement("p");
+      url.className = "vs-result-url";
+      url.textContent = result.url || "";
+
+      const pickedNote = document.createElement("p");
+      pickedNote.className = "vs-result-picked-note";
+      pickedNote.textContent = "Jerry is reading this one";
+
+      item.appendChild(head);
+      item.appendChild(snippet);
+      item.appendChild(url);
+      item.appendChild(pickedNote);
+      list.appendChild(item);
+    }
+  }
+
+  function showSearchPage(event) {
+    const pane = $("voiceSearchPane");
+    if (!pane || searchDismissed) return;
+    pane.dataset.mode = "split";
+    const title = $("voiceSearchTitle");
+    if (title) title.textContent = `Reading page ${event.index}…`;
+
+    const list = $("voiceSearchResults");
+    if (list) list.hidden = true;
+    const page = $("voiceSearchPage");
+    if (page) page.hidden = false;
+
+    const pageTitle = $("voiceSearchPageTitle");
+    if (pageTitle) pageTitle.textContent = event.title || event.url || "";
+    const pageUrl = $("voiceSearchPageUrl");
+    if (pageUrl) pageUrl.textContent = event.url || "";
+
+    const text = $("voiceSearchPageText");
+    if (text) text.textContent = event.text || "";
+    const wrap = $("voiceSearchPageTextWrap");
+    const notice = $("voiceSearchPageNotice");
+    const frame = $("voiceSearchFrame");
+    const toggle = $("voiceSearchTextToggle");
+    const canEmbed = !event.embed_refused && /^https?:\/\//i.test(event.url || "");
+
+    if (notice) {
+      notice.hidden = canEmbed;
+      notice.textContent = canEmbed
+        ? ""
+        : "This page refused a live view — showing the text Jerry read instead.";
+    }
+    if (frame) {
+      if (canEmbed) {
+        frame.hidden = false;
+        frame.src = event.url;
+      } else {
+        frame.hidden = true;
+        frame.removeAttribute("src");
+      }
+    }
+    if (wrap) wrap.hidden = canEmbed;
+    if (toggle) {
+      toggle.hidden = !canEmbed;
+      toggle.textContent = "Show the text Jerry read";
+      toggle.setAttribute("aria-expanded", "false");
+    }
+    const label = $("voiceSearchBottomLabel");
+    const condensing = $("voiceSearchCondensing");
+    if (label && (!condensing || !condensing.textContent)) {
+      label.textContent = "Fetching the pages Jerry picked…";
+    }
   }
 
   /* ---- status (what the backend says is set up) ---- */
@@ -196,6 +487,9 @@
           clearGeneration();
         } else if (event.state === "speaking") {
           setPhase("speaking");
+          // Backstop: if Jerry started speaking with the pane still in
+          // its split shape (snippets-only answer), merge now.
+          mergeSearchPaneFromBottom();
         }
         break;
       }
@@ -226,6 +520,70 @@
         break;
       case "searching":
         setPhase("searching");
+        openSearchPane(event.query || "");
+        break;
+      case "search_results": {
+        if (searchDismissed) break;
+        const pane = $("voiceSearchPane");
+        if (pane) {
+          pane.dataset.mode = "split";
+          const title = $("voiceSearchTitle");
+          if (title) title.textContent = "Search results";
+        }
+        renderSearchResults(event.results || []);
+        break;
+      }
+      case "search_info": {
+        if (searchDismissed) break;
+        const label = $("voiceSearchBottomLabel");
+        if (label) label.textContent = "Sent to Jerry";
+        const info = $("voiceSearchInfo");
+        if (info) {
+          info.textContent = event.text || "";
+          info.hidden = false;
+        }
+        const condensing = $("voiceSearchCondensing");
+        if (condensing) condensing.hidden = true;
+        break;
+      }
+      case "search_picked": {
+        if (searchDismissed) break;
+        const picked = new Set((event.indices || []).map((n) => String(n)));
+        for (const item of document.querySelectorAll("#voiceSearchResults .vs-result")) {
+          item.classList.toggle("picked", picked.has(item.dataset.index));
+        }
+        const label = $("voiceSearchBottomLabel");
+        const condensing = $("voiceSearchCondensing");
+        if (label && (!condensing || !condensing.textContent)) {
+          label.textContent = "Reading the pages Jerry picked…";
+        }
+        break;
+      }
+      case "search_page":
+        showSearchPage(event);
+        break;
+      case "search_condensing": {
+        if (searchDismissed) break;
+        const pane = $("voiceSearchPane");
+        if (pane) {
+          pane.dataset.mode = "split";
+          const title = $("voiceSearchTitle");
+          if (title) title.textContent = "Jerry is condensing the pages…";
+        }
+        const label = $("voiceSearchBottomLabel");
+        if (label) label.textContent = "Condensing…";
+        const info = $("voiceSearchInfo");
+        if (info) info.hidden = true;
+        const condensing = $("voiceSearchCondensing");
+        if (condensing) {
+          condensing.hidden = false;
+          condensing.textContent += event.text || "";
+          condensing.scrollTop = condensing.scrollHeight;
+        }
+        break;
+      }
+      case "search_notes":
+        mergeSearchPane(event.text || "");
         break;
       case "reply":
         // The sentence-level reply event still arrives (wire contract),
@@ -251,6 +609,10 @@
         } else {
           const el = $("voiceGenAnswerText");
           if (el) el.textContent += text;
+          // The answer itself means the search detail is finished: if
+          // the pane is still split (no read happened), merge it into
+          // the text Jerry was given and start the close countdown.
+          mergeSearchPaneFromBottom();
         }
         // Follow the generation: keep the newest tokens visible while
         // streaming (the panel scrolls; the user can scroll up freely
@@ -277,6 +639,7 @@
       }
       case "error":
         showError(event.message || "Something went wrong with the voice agent.");
+        closeSearchPane();
         break;
       default:
         break;
@@ -307,6 +670,7 @@
   function stopped() {
     running = false;
     booting = false;
+    closeSearchPane();
     setPhase("off");
     updateBadge();
     updateControls();
@@ -362,6 +726,55 @@
     if (ttsDownload)
       ttsDownload.addEventListener("click", () => handlers.onDownloadTts && handlers.onDownloadTts());
 
+    // Search pane: × dismisses it for this search cycle; hovering
+    // pauses the merged-notes countdown (resumed with the time that
+    // was left, so reading never races the timer).
+    const searchPane = $("voiceSearchPane");
+    const searchClose = $("voiceSearchClose");
+    if (searchClose) {
+      searchClose.addEventListener("click", () => {
+        searchDismissed = true;
+        closeSearchPane();
+      });
+    }
+    if (searchPane) {
+      searchPane.addEventListener("mouseenter", pauseCloseTimer);
+      searchPane.addEventListener("mouseleave", resumeCloseTimer);
+    }
+    const textToggle = $("voiceSearchTextToggle");
+    if (textToggle) {
+      textToggle.addEventListener("click", () => {
+        const wrap = $("voiceSearchPageTextWrap");
+        if (!wrap) return;
+        const showing = !wrap.hidden;
+        wrap.hidden = showing;
+        textToggle.textContent = showing
+          ? "Show the text Jerry read"
+          : "Hide the text Jerry read";
+        textToggle.setAttribute("aria-expanded", String(!showing));
+      });
+    }
+    const frame = $("voiceSearchFrame");
+    if (frame) {
+      frame.addEventListener("error", () => {
+        // The live page failed to load — fall back to the scraped text
+        // with the same plain-language notice the refusal path uses.
+        const page = $("voiceSearchPage");
+        if (!page || page.hidden || frame.hidden) return;
+        frame.hidden = true;
+        const notice = $("voiceSearchPageNotice");
+        if (notice) {
+          notice.hidden = false;
+          notice.textContent =
+            "The live page couldn't load — showing the text Jerry read instead.";
+        }
+        const wrap = $("voiceSearchPageTextWrap");
+        if (wrap) wrap.hidden = false;
+        const toggle = $("voiceSearchTextToggle");
+        if (toggle) toggle.hidden = true;
+      });
+    }
+
     // The generation panel folds/unfolds; a user fold is respected for
     // the session (new turns don't force it open again).
     const genToggle = $("voiceGenToggle");
@@ -391,5 +804,8 @@
     clearError,
     sttProgress,
     ttsProgress,
+    // app.js pushes the General-settings value here (2–10s); the stage
+    // never reads storage or invokes anything itself.
+    setSearchPanelSecs,
   };
 })();

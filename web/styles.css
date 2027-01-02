@@ -1408,6 +1408,9 @@ body.touring .toast { top: 16px; bottom: auto; }
 .btn-ghost:active { background: var(--active); box-shadow: var(--shadow-press); }
 .btn-ghost:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .btn-ghost[hidden] { display: none; }
+/* .btn-primary is display:inline-flex too — without this the voice
+   Talk button rendered in every phase (hidden attribute ignored). */
+.btn-primary[hidden] { display: none; }
 
 .download-link {
   display: inline-block; margin-top: 13px;
@@ -1723,6 +1726,182 @@ body.voice-mode .composer-wrap { display: none; }
   width: min(680px, 100%);
   padding: 24px;
   text-align: center;
+}
+
+/* ---- Search split view ----
+   .voice-split is a row of the stage column and the search pane.
+   Both sides animate flex-basis between 100/0 and 50/50, so the stage
+   visibly slides left as the pane opens (and back as it closes). */
+.voice-split {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.voice-split .voice-inner {
+  flex: 0 1 100%;
+  min-width: 0;
+  overflow-y: auto;
+  transition: flex-basis var(--t-split) var(--ease);
+}
+.voice-search-pane {
+  flex: 0 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 18px 18px 0;
+  transition: flex-basis var(--t-split) var(--ease), opacity 260ms var(--ease);
+}
+.voice-search-pane[hidden] { display: none; }
+.voice-stage.search-open .voice-split .voice-inner { flex-basis: 50%; }
+.voice-stage.search-open .voice-search-pane { flex-basis: 50%; opacity: 1; }
+
+.vs-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex: 0 0 auto;
+}
+.vs-title {
+  font-family: var(--font-ui); font-size: 14px; font-weight: 700; color: var(--text);
+}
+.vs-close { flex: 0 0 auto; }
+
+/* The three shapes: query (single), split (two halves), merged (one). */
+.vs-query-view, .vs-split, .vs-merged { min-height: 0; }
+.voice-search-pane[data-mode="query"] .vs-split,
+.voice-search-pane[data-mode="query"] .vs-merged,
+.voice-search-pane[data-mode="split"] .vs-query-view,
+.voice-search-pane[data-mode="split"] .vs-merged,
+.voice-search-pane[data-mode="merged"] .vs-query-view,
+.voice-search-pane[data-mode="merged"] .vs-split { display: none; }
+
+.vs-query-view {
+  flex: 1;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+}
+.vs-spinner {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid var(--border);
+  border-top-color: var(--success);
+  animation: vs-spin 0.9s linear infinite;
+}
+@keyframes vs-spin { to { transform: rotate(360deg); } }
+.vs-query-text {
+  font-family: var(--font-ui); font-size: 16px; font-weight: 600; color: var(--text);
+  margin: 0; text-align: center; overflow-wrap: anywhere;
+}
+
+.vs-split {
+  flex: 1;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+.vs-top, .vs-bottom {
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 14px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 30%, transparent) transparent;
+}
+.vs-bottom { display: flex; flex-direction: column; overflow: hidden; }
+.vs-label {
+  font-family: var(--font-ui); font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted);
+  margin: 0 0 6px; flex: 0 0 auto;
+}
+.vs-info, .vs-condensing, .vs-notes {
+  font-family: var(--font-ui); font-size: 13px; line-height: 1.55;
+  color: var(--text-2); margin: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.vs-info[hidden], .vs-condensing[hidden] { display: none; }
+.vs-info { overflow-y: auto; flex: 1; min-height: 0; }
+.vs-condensing { overflow-y: auto; flex: 1; min-height: 0; color: var(--text); }
+
+.vs-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.vs-results[hidden] { display: none; }
+.vs-result {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--surface);
+  transition: background var(--t-hover) var(--ease), border-color var(--t-hover) var(--ease);
+}
+.vs-result.picked { background: var(--accent-soft); border-color: var(--accent); }
+.vs-result-head { display: flex; align-items: baseline; gap: 8px; }
+.vs-result-index {
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  color: var(--accent); flex: 0 0 auto;
+}
+.vs-result-title { font-family: var(--font-ui); font-size: 13.5px; font-weight: 700; color: var(--text); }
+.vs-result-snippet { font-family: var(--font-ui); font-size: 12.5px; line-height: 1.45; color: var(--text-2); margin: 4px 0 0; }
+.vs-result-url {
+  font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+  margin: 4px 0 0; overflow-wrap: anywhere;
+}
+.vs-result-picked-note {
+  font-family: var(--font-ui); font-size: 11.5px; font-weight: 700; color: var(--accent);
+  margin: 4px 0 0; display: none;
+}
+.vs-result.picked .vs-result-picked-note { display: block; }
+
+.vs-page { display: flex; flex-direction: column; gap: 4px; height: 100%; min-height: 0; }
+.vs-page[hidden] { display: none; }
+.vs-page-title { font-family: var(--font-ui); font-size: 14px; font-weight: 700; color: var(--text); margin: 0; }
+.vs-page-url { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); margin: 0; overflow-wrap: anywhere; }
+.vs-page-notice {
+  font-family: var(--font-ui); font-size: 12.5px; line-height: 1.45; color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  border-radius: 9px; padding: 7px 10px; margin: 6px 0 0;
+}
+.vs-page-notice[hidden] { display: none; }
+.vs-frame {
+  width: 100%; flex: 1; min-height: 160px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); margin-top: 6px;
+}
+.vs-frame[hidden] { display: none; }
+.vs-page-text-wrap { flex: 1; min-height: 0; overflow-y: auto; margin-top: 6px; }
+.vs-page-text-wrap[hidden] { display: none; }
+.vs-page-text {
+  font-family: var(--font-ui); font-size: 13px; line-height: 1.6; color: var(--text-2);
+  margin: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.vs-text-toggle {
+  align-self: flex-start; flex: 0 0 auto;
+  font-family: var(--font-ui); font-size: 12.5px; font-weight: 600; color: var(--accent);
+  background: transparent; border: 0; cursor: pointer; padding: 4px 0 0;
+}
+.vs-text-toggle:hover { color: var(--accent-hover); text-decoration: underline; }
+.vs-text-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.vs-text-toggle[hidden] { display: none; }
+
+.vs-merged {
+  flex: 1;
+  display: flex; flex-direction: column;
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  border: 1px solid var(--border); border-radius: 14px;
+  padding: 14px 16px; min-height: 0;
+}
+.vs-notes { overflow-y: auto; flex: 1; min-height: 0; color: var(--text); }
+
+/* Narrow windows: the pane takes the lower half instead of squeezing
+   the stage column. */
+@media (max-width: 760px) {
+  .voice-split { flex-direction: column; }
+  .voice-split .voice-inner { flex-basis: 100%; width: 100%; }
+  .voice-stage.search-open .voice-split .voice-inner { flex-basis: 56%; }
+  .voice-search-pane { padding: 12px 14px 14px; }
+  .voice-stage.search-open .voice-search-pane { flex-basis: 44%; }
 }
 
 /* ---- The orb ---- */

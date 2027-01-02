@@ -83,6 +83,36 @@ pub enum VoiceAgentEvent {
     FinalTranscript { text: String },
     /// The reply asked for a web search; `query` is what's being looked up.
     Searching { query: String },
+    /// The search came back: the stage's results list. `index` is the
+    /// 1-based number the model uses to pick pages (`read([n])`).
+    SearchResults {
+        query: String,
+        results: Vec<SearchResultView>,
+    },
+    /// The exact text just handed to the model as the search tool result
+    /// (the indexed list). The stage shows it verbatim in the pane's
+    /// lower half — what Jerry was actually given, not a summary of it.
+    SearchInfo { text: String },
+    /// The model picked results to read in full. The stage marks them
+    /// and switches its lower half to the condensation view.
+    SearchPicked { indices: Vec<usize> },
+    /// One picked page, exactly as fetched (the text Jerry reads). The
+    /// stage's top half shows the live page when the site allows
+    /// embedding, else this text with a plain-language notice.
+    SearchPage {
+        index: usize,
+        title: String,
+        url: String,
+        text: String,
+        embed_refused: bool,
+    },
+    /// One streamed piece of the page-condensation notes (the ephemeral
+    /// conversation that turns fetched pages into dense notes).
+    SearchCondensing { text: String },
+    /// The finished notes — byte-for-byte what the read tool result
+    /// carries back to the main model thread. The stage merges its two
+    /// halves into this single view, then auto-closes on its timer.
+    SearchNotes { text: String },
     /// One sentence of the reply (streaming cadence — speech-sized).
     Reply { text: String },
     /// One piece of the model's generation, as it streams: `reasoning`
@@ -97,6 +127,31 @@ pub enum VoiceAgentEvent {
     Rms { value: f32 },
     /// Something went wrong; `message` is plain language, shown as-is.
     Error { message: String },
+}
+
+/// One search result as the stage renders it (title/snippet/url plus the
+/// 1-based index the model picks by).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchResultView {
+    pub index: usize,
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+impl SearchResultView {
+    fn from_results(results: &[crate::search::SearchResult]) -> Vec<Self> {
+        results
+            .iter()
+            .enumerate()
+            .map(|(index, result)| Self {
+                index: index + 1,
+                title: result.title.clone(),
+                url: result.url.clone(),
+                snippet: result.snippet.clone(),
+            })
+            .collect()
+    }
 }
 
 /// Commands from the frontend.
@@ -134,6 +189,28 @@ pub enum Signal {
     /// is looking it up (the core stays in Thinking; the stage shows
     /// the searching phase).
     Searching(String),
+    /// Search results arrived — forwarded to the stage verbatim.
+    SearchResults {
+        query: String,
+        results: Vec<crate::search::SearchResult>,
+    },
+    /// The exact tool-result text handed to the model for this search.
+    SearchInfo(String),
+    /// The model picked these 1-based results to read in full.
+    SearchPicked(Vec<usize>),
+    /// One fetched page, as Jerry will read it.
+    SearchPage {
+        index: usize,
+        title: String,
+        url: String,
+        text: String,
+        embed_refused: bool,
+    },
+    /// One streamed piece of the condensation notes.
+    SearchCondensingDelta(String),
+    /// The finished condensation notes (exactly what the read tool
+    /// result carries to the main thread).
+    SearchNotes(String),
     /// The turn finished: the full text, or a plain-language failure.
     TurnDone(Result<String, String>),
     /// A queued sentence's playback ended.
@@ -1802,6 +1879,64 @@ async fn run(
                             }
                             Vec::new()
                         }
+                        // The search-detail stages (results → picked →
+                        // pages → condensing → notes) ride the same
+                        // signal channel straight to the stage pane.
+                        // Like Searching, they never touch the core —
+                        // the turn is still in Thinking throughout, and
+                        // a stopped turn's late signals die quietly
+                        // behind the `generating` gate.
+                        Signal::SearchResults { query, results } => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchResults {
+                                    query,
+                                    results: SearchResultView::from_results(&results),
+                                });
+                            }
+                            Vec::new()
+                        }
+                        Signal::SearchInfo(text) => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchInfo { text });
+                            }
+                            Vec::new()
+                        }
+                        Signal::SearchPicked(indices) => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchPicked { indices });
+                            }
+                            Vec::new()
+                        }
+                        Signal::SearchPage {
+                            index,
+                            title,
+                            url,
+                            text,
+                            embed_refused,
+                        } => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchPage {
+                                    index,
+                                    title,
+                                    url,
+                                    text,
+                                    embed_refused,
+                                });
+                            }
+                            Vec::new()
+                        }
+                        Signal::SearchCondensingDelta(text) => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchCondensing { text });
+                            }
+                            Vec::new()
+                        }
+                        Signal::SearchNotes(text) => {
+                            if generating {
+                                (world.emit)(VoiceAgentEvent::SearchNotes { text });
+                            }
+                            Vec::new()
+                        }
                         Signal::TurnDone(result) => world.core.on_reply_done(result),
                         Signal::TtsDone { id, outcome } => {
                             // Free the speaker slot first, then let the
@@ -2129,7 +2264,7 @@ impl TurnEngine for RealTurn {
             // 1. Look it up — top results + the first page's text are the
             //    payload (Stage 18 behavior), synthesized into a short
             //    spoken answer, never a citation list read aloud.
-            let context = lookup_context(&query).await;
+            let context = lookup_context(&query, &sig_tx).await;
             // 2. Re-prompt with the results and stream the final answer.
             let state = app.state::<crate::AppState>();
             let key = state.unlocked_key()?;
@@ -2244,9 +2379,18 @@ fn explicit_search_query(transcript: &str) -> Option<String> {
 /// prompt: the top results' titles+snippets plus the first page's text,
 /// AI-overview style — several sources, synthesized into a short answer.
 /// Returns the system-role context the model answers from.
-async fn lookup_context(query: &str) -> String {
-    match crate::search::search_web(query, Some(3)).await {
+async fn lookup_context(
+    query: &str,
+    sig_tx: &tokio::sync::mpsc::UnboundedSender<Signal>,
+) -> String {
+    let context = match crate::search::search_web(query, Some(3)).await {
         Ok(response) if !response.results.is_empty() => {
+            // Same stage flow as the tool loop: results, the picked top
+            // page, then the finished context as the merged notes.
+            let _ = sig_tx.send(Signal::SearchResults {
+                query: query.to_string(),
+                results: response.results.clone(),
+            });
             let mut sources = String::new();
             for result in response.results.iter().take(3) {
                 sources.push_str(&format!(
@@ -2254,11 +2398,21 @@ async fn lookup_context(query: &str) -> String {
                     result.title, result.url, result.snippet
                 ));
             }
+            let _ = sig_tx.send(Signal::SearchPicked(vec![1]));
             // The top page's readable text, capped (fetch_page_text
             // already caps at 40k with a marker; take the first 4k
             // chars — room alongside the system prompt and history).
             let page_text = match crate::search::fetch_page_text(&response.results[0].url).await {
-                Ok(page) => page.text.chars().take(4000).collect::<String>(),
+                Ok(page) => {
+                    let _ = sig_tx.send(Signal::SearchPage {
+                        index: 1,
+                        title: page.title.clone(),
+                        url: page.url.clone(),
+                        text: page.text.clone(),
+                        embed_refused: page.embed_refused,
+                    });
+                    page.text.chars().take(4000).collect::<String>()
+                }
                 Err(_) => String::new(),
             };
             format!(
@@ -2271,7 +2425,10 @@ async fn lookup_context(query: &str) -> String {
         }
         Ok(_) => search_context_empty(query),
         Err(e) => search_context_failed(query, &e.to_string()),
-    }
+    };
+    let _ = sig_tx.send(Signal::SearchInfo(context.clone()));
+    let _ = sig_tx.send(Signal::SearchNotes(context.clone()));
+    context
 }
 
 /// Cap a voice reply's length at the engine level — the backstop that
@@ -2704,9 +2861,16 @@ async fn execute_tool(
     match call {
         ToolCall::Search { query, max_results } => {
             let _ = sig_tx.send(Signal::Searching(query.clone()));
-            match crate::search::search_web(query, Some((*max_results).clamp(1, 8))).await {
+            let out = match crate::search::search_web(query, Some((*max_results).clamp(1, 8))).await
+            {
                 Ok(response) => {
                     tool_state.last_results = response.results.clone();
+                    // The stage pane's split view: results up top, and
+                    // the exact text handed to the model below.
+                    let _ = sig_tx.send(Signal::SearchResults {
+                        query: query.clone(),
+                        results: tool_state.last_results.clone(),
+                    });
                     if tool_state.last_results.is_empty() {
                         format!("No web results found for \"{query}\".")
                     } else {
@@ -2730,10 +2894,14 @@ async fn execute_tool(
                     }
                 }
                 Err(e) => format!("The search didn't work: {e}"),
-            }
+            };
+            let _ = sig_tx.send(Signal::SearchInfo(out.clone()));
+            out
         }
         ToolCall::Read { indices } => {
-            let _ = sig_tx.send(Signal::Searching("the pages you picked".to_string()));
+            // Not a new search: the model picked from the results already
+            // on stage. The pane marks its picks and follows the pages.
+            let _ = sig_tx.send(Signal::SearchPicked(indices.clone()));
             if tool_state.last_results.is_empty() {
                 return "No search results to read yet — call search first.".to_string();
             }
@@ -2748,7 +2916,18 @@ async fn execute_tool(
             for index in indices {
                 match tool_state.last_results.get(index.saturating_sub(1)) {
                     Some(result) => match crate::search::fetch_page_text(&result.url).await {
-                        Ok(page) => pages.push((*index, page.title, page.url.clone(), page.text)),
+                        Ok(page) => {
+                            // Each page lands on stage the moment it is
+                            // fetched, before condensation even starts.
+                            let _ = sig_tx.send(Signal::SearchPage {
+                                index: *index,
+                                title: page.title.clone(),
+                                url: page.url.clone(),
+                                text: page.text.clone(),
+                                embed_refused: page.embed_refused,
+                            });
+                            pages.push((*index, page.title, page.url.clone(), page.text));
+                        }
                         Err(e) => {
                             notes.push(format!("[{index}] couldn't open {}: {e}", result.url))
                         }
@@ -2762,7 +2941,10 @@ async fn execute_tool(
             if pages.is_empty() {
                 return format!("None of those pages could be read.\n{}", notes.join("\n"));
             }
-            let condensed = condense_pages(state, model, cancel, &pages).await;
+            let condensed = condense_pages(state, model, cancel, &pages, sig_tx).await;
+            // What the read result is about to carry to the main thread —
+            // the stage merges into exactly this text.
+            let _ = sig_tx.send(Signal::SearchNotes(condensed.clone()));
             let mut out = format!(
                 "Notes condensed from the pages you picked:\n{condensed}\n\
                  Now answer the user directly in a short spoken reply using these \
@@ -2797,6 +2979,7 @@ async fn condense_pages(
     model: &str,
     cancel: &AtomicBool,
     pages: &[(usize, String, String, String)],
+    sig_tx: &tokio::sync::mpsc::UnboundedSender<Signal>,
 ) -> String {
     const CONDENSE_PROMPT: &str = "You condense web pages for another AI assistant. \
 Keep EVERY fact, name, number, date, price and detail from the pages. \
@@ -2841,17 +3024,16 @@ Organize the notes by page number. Plain text, no preamble.";
     ];
     let mut body = inference::chat_request(model, &messages);
     cap_tokens(&mut body, 900);
-    let timer = telemetry::RequestTimer::start();
-    match inference::stream_chat(port, &body, &None, cancel).await {
-        Ok(streamed) if !streamed.cancelled && !streamed.text.trim().is_empty() => {
-            let record = timer.finished_ok(
-                streamed.ttft_ms,
-                streamed.tokens,
-                streamed.text.chars().count(),
-            );
-            state.record_request(record);
-            streamed.text
-        }
+    // Streamed like a normal turn (telemetry included) — the deltas go
+    // to the stage's condensation view instead of to speech. Reasoning
+    // tokens stay sinkholed: the notes are answer text only.
+    let sig = sig_tx.clone();
+    let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
+        let _ = sig.send(Signal::SearchCondensingDelta(text));
+    });
+    let on_reasoning: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+    match stream_with_deltas(port, &body, cancel, &on_delta, &on_reasoning, state).await {
+        Ok(streamed) if !streamed.cancelled && !streamed.text.trim().is_empty() => streamed.text,
         _ => fallback(),
     }
 }
@@ -4357,6 +4539,61 @@ mod tests {
             })
             .unwrap(),
             r#"{"event":"searching","query":"cats"}"#
+        );
+        // The search-pane stages: results (1-based indices the model
+        // picks by), the exact info text, the picks, a fetched page,
+        // condensing deltas, and the final merged notes.
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchResults {
+                query: "cats".to_string(),
+                results: vec![SearchResultView {
+                    index: 1,
+                    title: "Cats".to_string(),
+                    url: "https://example.com/cats".to_string(),
+                    snippet: "All about cats".to_string(),
+                }],
+            })
+            .unwrap(),
+            r#"{"event":"search_results","query":"cats","results":[{"index":1,"title":"Cats","url":"https://example.com/cats","snippet":"All about cats"}]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchInfo {
+                text: "Results for \"cats\":\n[1] Cats".to_string()
+            })
+            .unwrap(),
+            r#"{"event":"search_info","text":"Results for \"cats\":\n[1] Cats"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchPicked {
+                indices: vec![1, 3]
+            })
+            .unwrap(),
+            r#"{"event":"search_picked","indices":[1,3]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchPage {
+                index: 2,
+                title: "Cats".to_string(),
+                url: "https://example.com/cats".to_string(),
+                text: "Meow.".to_string(),
+                embed_refused: true,
+            })
+            .unwrap(),
+            r#"{"event":"search_page","index":2,"title":"Cats","url":"https://example.com/cats","text":"Meow.","embed_refused":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchCondensing {
+                text: "Cats are…".to_string()
+            })
+            .unwrap(),
+            r#"{"event":"search_condensing","text":"Cats are…"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchNotes {
+                text: "Cats are small mammals.".to_string()
+            })
+            .unwrap(),
+            r#"{"event":"search_notes","text":"Cats are small mammals."}"#
         );
         assert_eq!(
             serde_json::to_string(&VoiceAgentEvent::Reply {

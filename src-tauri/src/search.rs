@@ -335,6 +335,37 @@ pub struct PageText {
     pub text: String,
     /// True when the page ran past `PAGE_TEXT_LIMIT`.
     pub truncated: bool,
+    /// True when the page's response headers forbid embedding it in a
+    /// frame (`X-Frame-Options` / CSP `frame-ancestors`). The voice
+    /// search pane shows the scraped text instead of a blank frame.
+    #[serde(default)]
+    pub embed_refused: bool,
+}
+
+/// Does this response refuse to be embedded in a frame? Based on the
+/// headers alone (the honest signal available before rendering):
+/// `X-Frame-Options: DENY|SAMEORIGIN` or a CSP `frame-ancestors`
+/// directive. A page that refuses merely gets its scraped text shown —
+/// this only steers the UI, never blocks the fetch.
+fn frame_refused(headers: &reqwest::header::HeaderMap) -> bool {
+    if let Some(value) = headers
+        .get(reqwest::header::HeaderName::from_static("x-frame-options"))
+        .and_then(|value| value.to_str().ok())
+    {
+        let value = value.trim().to_ascii_lowercase();
+        if value.contains("deny") || value.contains("sameorigin") {
+            return true;
+        }
+    }
+    if let Some(value) = headers
+        .get(reqwest::header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+    {
+        if value.to_ascii_lowercase().contains("frame-ancestors") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Fetch a page and return its readable text, so a picked search result
@@ -353,6 +384,9 @@ pub async fn fetch_page_text(raw_url: &str) -> Result<PageText, String> {
         .send()
         .await
         .map_err(|e| format!("Couldn't reach that page: {}", reach_reason(&e)))?;
+
+    // Read the embedding policy off the response before the body streams.
+    let embed_refused = frame_refused(response.headers());
 
     let status = response.status();
     if !status.is_success() {
@@ -405,6 +439,7 @@ pub async fn fetch_page_text(raw_url: &str) -> Result<PageText, String> {
         title,
         text,
         truncated,
+        embed_refused,
     })
 }
 
@@ -868,6 +903,55 @@ mod tests {
         let base = serve_once("application/pdf", "%PDF-1.4 not a page");
         let err = fetch_page_text(&base).await.unwrap_err();
         assert!(err.contains("file or download"), "{err}");
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                reqwest::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn frame_refusal_reads_x_frame_options() {
+        assert!(frame_refused(&headers(&[("x-frame-options", "DENY")])));
+        assert!(frame_refused(&headers(&[(
+            "X-Frame-Options",
+            "sameorigin"
+        )])));
+        assert!(!frame_refused(&headers(&[("x-frame-options", "ALLOWALL")])));
+        assert!(!frame_refused(&headers(&[])));
+    }
+
+    #[test]
+    fn frame_refusal_reads_csp_frame_ancestors() {
+        assert!(frame_refused(&headers(&[(
+            "content-security-policy",
+            "default-src 'self'; frame-ancestors 'none'",
+        )])));
+        assert!(!frame_refused(&headers(&[(
+            "content-security-policy",
+            "default-src 'self'; img-src *",
+        )])));
+    }
+
+    #[test]
+    fn page_text_serializes_the_embed_flag() {
+        // The chat flow already returns this struct to the frontend; the
+        // voice pane's fallback relies on the flag being on the wire.
+        let page = PageText {
+            url: "https://example.com/a".to_string(),
+            title: "A".to_string(),
+            text: "body".to_string(),
+            truncated: false,
+            embed_refused: true,
+        };
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(json.contains(r#""embed_refused":true"#), "{json}");
     }
 
     /// Opt-in: reads a real page off the network, the way a picked search

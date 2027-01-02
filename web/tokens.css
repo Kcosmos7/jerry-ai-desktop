@@ -113,6 +113,9 @@
   --t-dialog: 170ms;
   --t-sidebar: 180ms;
   --t-theme: 180ms;
+  /* The voice search pane slide: long enough to read as a deliberate
+     half-split opening, short enough to stay out of the way. */
+  --t-split: 450ms;
   --ease: cubic-bezier(.22, .9, .24, 1);
   --ease-out: var(--ease);  /* legacy name */
   /* Press easing: natural and settled, per designsystem.md §15

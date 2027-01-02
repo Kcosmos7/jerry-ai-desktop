@@ -544,6 +544,7 @@
     // Web search state
     webSearchEnabled: true,
     searchMax: 8,
+    searchPanelSecs: 2,
     searchResults: null,
     searchQuery: null,
     searchPanelOpen: false,
@@ -1843,6 +1844,15 @@
         break;
       }
       case "searching":
+      // The whole search-detail sequence (results → picked → page →
+      // condensing → notes) is still the machine's searching state;
+      // setAppState no-ops on a same-state re-entry.
+      case "search_results":
+      case "search_info":
+      case "search_picked":
+      case "search_page":
+      case "search_condensing":
+      case "search_notes":
         setAppState(AppState.SEARCHING);
         break;
       case "error":
@@ -2366,6 +2376,9 @@
     // default here must match what existing users already have.
     web_search_enabled: true,
     search_max: 8,
+    // How long the voice search-details pane lingers on the merged
+    // notes (2–10s). Default 2s.
+    search_panel_secs: 2,
     stats_default: true,
     ambient_enabled: true,
     ambient_intensity: "normal",
@@ -2397,12 +2410,17 @@
         ? NaN
         : Number(volumeRaw);
     const maxResults = Math.round(Number(source.search_max));
+    const panelSecs = Math.round(Number(source.search_panel_secs));
     return {
       web_search_enabled: bool(source.web_search_enabled, SETTINGS_DEFAULTS.web_search_enabled),
       search_max:
         Number.isFinite(maxResults) && maxResults >= 1 && maxResults <= 8
           ? maxResults
           : SETTINGS_DEFAULTS.search_max,
+      search_panel_secs:
+        Number.isFinite(panelSecs) && panelSecs >= 2 && panelSecs <= 10
+          ? panelSecs
+          : SETTINGS_DEFAULTS.search_panel_secs,
       stats_default: bool(source.stats_default, SETTINGS_DEFAULTS.stats_default),
       ambient_enabled: bool(source.ambient_enabled, SETTINGS_DEFAULTS.ambient_enabled),
       ambient_intensity: ["subtle", "normal", "expressive"].includes(source.ambient_intensity)
@@ -2442,6 +2460,7 @@
       }
     };
     const searchMax = parseInt(get("jerry.searchMax"), 10);
+    const searchPanelSecs = parseInt(get("jerry.searchPanelSecs"), 10);
     const volume = parseFloat(get("jerry.voiceVolume"));
     const welcomeVersion = parseInt(get("jerry.welcomeVersion"), 10);
     return sanitizeSettings({
@@ -2450,6 +2469,9 @@
           ? SETTINGS_DEFAULTS.web_search_enabled
           : get("jerry.webSearch") === "true",
       search_max: Number.isFinite(searchMax) ? searchMax : SETTINGS_DEFAULTS.search_max,
+      search_panel_secs: Number.isFinite(searchPanelSecs)
+        ? searchPanelSecs
+        : SETTINGS_DEFAULTS.search_panel_secs,
       // "off" is the historical opt-out; anything else (including a
       // legacy "false") means the sidebar default stays on.
       stats_default: get("jerry.statsDefault") !== "off",
@@ -2476,6 +2498,7 @@
     try {
       localStorage.setItem("jerry.webSearch", String(saved.web_search_enabled));
       localStorage.setItem("jerry.searchMax", String(saved.search_max));
+      localStorage.setItem("jerry.searchPanelSecs", String(saved.search_panel_secs));
       // "off" (not "false") is what storedStatsDefault() reads.
       localStorage.setItem("jerry.statsDefault", saved.stats_default ? "true" : "off");
       localStorage.setItem("jerry.ambientEnabled", String(saved.ambient_enabled));
@@ -2500,6 +2523,7 @@
     return sanitizeSettings({
       web_search_enabled: app.webSearchEnabled,
       search_max: app.searchMax,
+      search_panel_secs: app.searchPanelSecs,
       stats_default: storedStatsDefault(),
       ambient_enabled: app.ambientEnabled,
       ambient_intensity: app.ambientIntensity,
@@ -2520,6 +2544,9 @@
     const applied = sanitizeSettings(settings);
     app.webSearchEnabled = applied.web_search_enabled;
     app.searchMax = applied.search_max;
+    app.searchPanelSecs = applied.search_panel_secs;
+    // The voice stage reads the value from here (it never invokes).
+    if (window.JerryVoice) window.JerryVoice.setSearchPanelSecs(applied.search_panel_secs);
     app.ambientEnabled = applied.ambient_enabled;
     app.ambientIntensity = applied.ambient_intensity;
     app.voiceEnabled = applied.voice_enabled;
@@ -3898,6 +3925,15 @@
     }
   }
 
+  function syncSearchPanelControls() {
+    for (const button of document.querySelectorAll("#genOverlay [data-searchpanelsecs]")) {
+      button.setAttribute(
+        "aria-checked",
+        String(Number(button.dataset.searchpanelsecs) === app.searchPanelSecs)
+      );
+    }
+  }
+
   // Playback-device picker: only offered when the browser can both
   // enumerate outputs and route a context to one, and only when there
   // is actually something to choose besides the system default.
@@ -3963,6 +3999,7 @@
     // Ambient + results-per-search controls
     syncAmbientControls();
     syncSearchMaxControls();
+    syncSearchPanelControls();
 
     // Load voice settings
     loadVoiceSettings();
@@ -4421,6 +4458,17 @@
         saveUserSettings();
       });
     }
+    for (const button of document.querySelectorAll("#genOverlay [data-searchpanelsecs]")) {
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        for (const other of document.querySelectorAll("#genOverlay [data-searchpanelsecs]")) {
+          other.setAttribute("aria-checked", String(other === button));
+        }
+        app.searchPanelSecs = Number(button.dataset.searchpanelsecs);
+        if (window.JerryVoice) window.JerryVoice.setSearchPanelSecs(app.searchPanelSecs);
+        saveUserSettings();
+      });
+    }
 
     // Welcome tour controls (Stage 14)
     $("genWelcomeEnabled").addEventListener("change", () => {
@@ -4864,7 +4912,60 @@
         sendGeneration("Let me think about that. Checking the current weather…", true)
       );
       at(1100, () => send({ event: "searching", query: "weather today" }));
-      at(1400, () => send({ event: "state", state: "speaking" }));
+      // The full search-pane sequence, so the split view previews
+      // offline: results → the exact text sent to Jerry → the pick →
+      // the page (embed-refused, so the fallback text shows without a
+      // network) → condensing deltas → the merged notes.
+      at(600, () =>
+        send({
+          event: "search_results",
+          query: "weather today",
+          results: [
+            {
+              index: 1,
+              title: "Berlin weather today",
+              url: "https://example.com/berlin-weather",
+              snippet: "Sunny intervals, high of 8°C, light wind.",
+            },
+            {
+              index: 2,
+              title: "Weekend forecast Berlin",
+              url: "https://example.com/berlin-weekend",
+              snippet: "Rain moving in tomorrow afternoon.",
+            },
+          ],
+        })
+      );
+      at(300, () =>
+        send({
+          event: "search_info",
+          text:
+            'Results for "weather today":\n' +
+            "[1] Berlin weather today | Sunny intervals, high of 8°C, light wind. | https://example.com/berlin-weather\n" +
+            "[2] Weekend forecast Berlin | Rain moving in tomorrow afternoon. | https://example.com/berlin-weekend\n" +
+            "Call read with result numbers for full pages, or answer directly if snippets suffice.",
+        })
+      );
+      at(600, () => send({ event: "search_picked", indices: [1] }));
+      at(500, () =>
+        send({
+          event: "search_page",
+          index: 1,
+          title: "Berlin weather today",
+          url: "https://example.com/berlin-weather",
+          text: "Berlin weather today: sunny intervals throughout the day. High of 8°C around midday, falling to 3°C tonight. Light northerly wind, humidity near 60%.",
+          embed_refused: true,
+        })
+      );
+      at(700, () => send({ event: "search_condensing", text: "Berlin today: sunny intervals, " }));
+      at(250, () => send({ event: "search_condensing", text: "high 8°C midday, 3°C tonight, light northerly wind." }));
+      at(500, () =>
+        send({
+          event: "search_notes",
+          text: "Berlin today: sunny intervals throughout. High 8°C around midday, falling to 3°C tonight. Light northerly wind, humidity near 60%.",
+        })
+      );
+      at(900, () => send({ event: "state", state: "speaking" }));
       at(300, () => {
         sendGeneration("It's a bright, crisp day —", false);
         send({ event: "reply", text: "It's a bright, crisp day —" });

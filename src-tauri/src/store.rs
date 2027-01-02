@@ -108,6 +108,10 @@ pub struct Config {
     /// How many results a search may return (held to 1..=8 on save).
     #[serde(default = "default_search_max_results")]
     pub search_max_results: u8,
+    /// How long the voice agent's search-details pane stays open after
+    /// the merged notes appear, in seconds (held to 2..=10 on save).
+    #[serde(default = "default_search_panel_secs")]
+    pub search_panel_secs: u8,
     /// Whether the performance sidebar starts open (matches the frontend's
     /// old localStorage default: on unless the user turned it off).
     #[serde(default = "default_stats_default")]
@@ -175,6 +179,10 @@ fn default_web_search_enabled() -> bool {
 
 fn default_search_max_results() -> u8 {
     8
+}
+
+fn default_search_panel_secs() -> u8 {
+    2
 }
 
 fn default_stats_default() -> bool {
@@ -253,6 +261,11 @@ pub struct UserSettings {
     /// `search_max_results` accepted too.
     #[serde(rename = "search_max", alias = "search_max_results")]
     pub search_max_results: u8,
+    /// Seconds the voice search-details pane lingers on the merged
+    /// notes before it closes (2..=10). Carries a serde default so a
+    /// payload written before this field existed still parses.
+    #[serde(default = "default_search_panel_secs")]
+    pub search_panel_secs: u8,
     pub stats_default: bool,
     pub ambient_enabled: bool,
     pub ambient_intensity: String,
@@ -274,6 +287,7 @@ impl Config {
         UserSettings {
             web_search_enabled: self.web_search_enabled,
             search_max_results: self.search_max_results,
+            search_panel_secs: self.search_panel_secs,
             stats_default: self.stats_default,
             ambient_enabled: self.ambient_enabled,
             ambient_intensity: self.ambient_intensity.clone(),
@@ -298,6 +312,7 @@ impl UserSettings {
     /// through untouched.
     pub fn sanitized(mut self) -> UserSettings {
         self.search_max_results = self.search_max_results.clamp(1, 8);
+        self.search_panel_secs = self.search_panel_secs.clamp(2, 10);
         if !matches!(
             self.ambient_intensity.as_str(),
             "subtle" | "normal" | "expressive"
@@ -329,6 +344,7 @@ impl UserSettings {
         let settings = self.sanitized();
         config.web_search_enabled = settings.web_search_enabled;
         config.search_max_results = settings.search_max_results;
+        config.search_panel_secs = settings.search_panel_secs;
         config.stats_default = settings.stats_default;
         config.ambient_enabled = settings.ambient_enabled;
         config.ambient_intensity = settings.ambient_intensity;
@@ -477,6 +493,7 @@ impl Store {
             target_ctx: None,
             web_search_enabled: default_web_search_enabled(),
             search_max_results: default_search_max_results(),
+            search_panel_secs: default_search_panel_secs(),
             stats_default: default_stats_default(),
             ambient_enabled: default_ambient_enabled(),
             ambient_intensity: default_ambient_intensity(),
@@ -1237,6 +1254,7 @@ mod tests {
         UserSettings {
             web_search_enabled: true,
             search_max_results: 8,
+            search_panel_secs: 2,
             stats_default: true,
             ambient_enabled: true,
             ambient_intensity: "normal".to_string(),
@@ -1301,6 +1319,7 @@ mod tests {
         let settings = UserSettings {
             web_search_enabled: false,
             search_max_results: 5,
+            search_panel_secs: 6,
             stats_default: false,
             ambient_enabled: false,
             ambient_intensity: "subtle".to_string(),
@@ -1329,12 +1348,14 @@ mod tests {
         wild.ambient_intensity = "wild".to_string();
         wild.voice_volume = 1.7;
         wild.search_max_results = 99;
+        wild.search_panel_secs = 60;
         wild.voice_default = "x".to_string();
         wild.voice_sink_id = "z".repeat(300);
         let clean = wild.sanitized();
         assert_eq!(clean.ambient_intensity, "normal");
         assert_eq!(clean.voice_volume, 1.0);
         assert_eq!(clean.search_max_results, 8);
+        assert_eq!(clean.search_panel_secs, 10);
         assert_eq!(clean.voice_default, "jerryv2");
         assert_eq!(clean.voice_sink_id.chars().count(), 256);
 
@@ -1342,9 +1363,11 @@ mod tests {
         let mut low = default_settings();
         low.voice_volume = -0.2;
         low.search_max_results = 0;
+        low.search_panel_secs = 0;
         let clean = low.sanitized();
         assert_eq!(clean.voice_volume, 0.0);
         assert_eq!(clean.search_max_results, 1);
+        assert_eq!(clean.search_panel_secs, 2);
 
         let mut nan = default_settings();
         nan.voice_volume = f32::NAN;
@@ -1905,6 +1928,7 @@ mod tests {
         let from_frontend = r#"{
             "web_search_enabled": true,
             "search_max": 5,
+            "search_panel_secs": 7,
             "stats_default": false,
             "ambient_enabled": false,
             "ambient_intensity": "subtle",
@@ -1920,7 +1944,17 @@ mod tests {
         let parsed: UserSettings =
             serde_json::from_str(from_frontend).expect("frontend payload must deserialize");
         assert_eq!(parsed.search_max_results, 5);
+        assert_eq!(parsed.search_panel_secs, 7);
         assert!(parsed.welcome_tour_completed);
+
+        // A payload from before `search_panel_secs` existed (previous
+        // app version) still parses and lands on the 2s default — the
+        // serde default is what keeps an upgrade from silently losing
+        // every setting the way the missing `search_max` alias once did.
+        let preexisting = from_frontend.replace("\"search_panel_secs\": 7,\n            ", "");
+        let parsed: UserSettings =
+            serde_json::from_str(&preexisting).expect("pre-field payload must deserialize");
+        assert_eq!(parsed.search_panel_secs, 2);
 
         // And what `get_settings` returns must be readable by the same
         // frontend key, so the round trip survives a restart.
@@ -1941,6 +1975,7 @@ mod tests {
         let settings = UserSettings {
             web_search_enabled: true,
             search_max_results: 5,
+            search_panel_secs: 4,
             stats_default: true,
             ambient_enabled: true,
             ambient_intensity: "normal".to_string(),

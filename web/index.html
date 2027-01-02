@@ -187,6 +187,7 @@
        #chatScroller. All behavior lives in voice.js + app.js; the
        stage never calls invoke itself. -->
   <section id="voiceStage" class="voice-stage ambient-host" hidden aria-label="Voice agent">
+    <div class="voice-split">
     <div class="voice-inner">
       <div id="voiceOrb" class="voice-orb" data-phase="standby" aria-hidden="true">
         <span class="voice-orb-halo"></span>
@@ -249,6 +250,50 @@
         <button id="voiceNewBtn" class="btn-ghost" type="button" hidden>New voice chat</button>
         <button id="voiceStopBtn" class="btn-ghost" type="button" hidden>Turn off</button>
       </div>
+    </div>
+
+    <!-- Search details pane: slides in on the right while Jerry looks
+         something up (voice.js drives it; app.js stays the only invoke
+         caller). Three shapes by data-mode: the single "searching"
+         view, the split view (results/page over info/condensing), and
+         the merged notes Jerry is about to use. -->
+    <aside id="voiceSearchPane" class="voice-search-pane" data-mode="query" hidden aria-label="Search details">
+      <div class="vs-head">
+        <span id="voiceSearchTitle" class="vs-title">Searching the web…</span>
+        <button id="voiceSearchClose" class="icon-btn-sm vs-close" type="button" aria-label="Close search details">✕</button>
+      </div>
+
+      <div id="voiceSearchQueryView" class="vs-query-view">
+        <span class="vs-spinner" aria-hidden="true"></span>
+        <p id="voiceSearchQuery" class="vs-query-text"></p>
+      </div>
+
+      <div class="vs-split">
+        <div class="vs-top">
+          <ol id="voiceSearchResults" class="vs-results"></ol>
+          <div id="voiceSearchPage" class="vs-page" hidden>
+            <p id="voiceSearchPageTitle" class="vs-page-title"></p>
+            <p id="voiceSearchPageUrl" class="vs-page-url"></p>
+            <p id="voiceSearchPageNotice" class="vs-page-notice" hidden></p>
+            <iframe id="voiceSearchFrame" class="vs-frame" title="The page Jerry is reading" sandbox="allow-scripts allow-popups allow-forms" referrerpolicy="no-referrer" hidden></iframe>
+            <div id="voiceSearchPageTextWrap" class="vs-page-text-wrap" hidden>
+              <p id="voiceSearchPageText" class="vs-page-text"></p>
+            </div>
+            <button id="voiceSearchTextToggle" class="vs-text-toggle" type="button" hidden>Show the text Jerry read</button>
+          </div>
+        </div>
+        <div class="vs-bottom">
+          <p id="voiceSearchBottomLabel" class="vs-label">Sent to Jerry</p>
+          <p id="voiceSearchInfo" class="vs-info" hidden></p>
+          <p id="voiceSearchCondensing" class="vs-condensing" hidden></p>
+        </div>
+      </div>
+
+      <div class="vs-merged">
+        <p class="vs-label">Notes Jerry is using</p>
+        <p id="voiceSearchNotes" class="vs-notes"></p>
+      </div>
+    </aside>
     </div>
   </section>
 
@@ -445,6 +490,17 @@
           <button type="button" role="radio" data-searchmax="8" aria-checked="true">8</button>
         </div>
       </div>
+      <div class="gen-voice-row">
+        <span class="adv-label" id="genSearchPanelLabel">Search details stay open for</span>
+        <div class="seg" role="radiogroup" aria-labelledby="genSearchPanelLabel">
+          <button type="button" role="radio" data-searchpanelsecs="2" aria-checked="true">2s</button>
+          <button type="button" role="radio" data-searchpanelsecs="4" aria-checked="false">4s</button>
+          <button type="button" role="radio" data-searchpanelsecs="6" aria-checked="false">6s</button>
+          <button type="button" role="radio" data-searchpanelsecs="8" aria-checked="false">8s</button>
+          <button type="button" role="radio" data-searchpanelsecs="10" aria-checked="false">10s</button>
+        </div>
+      </div>
+      <p class="adv-hint">In Voice Agent mode, Jerry shows the search results, the pages he reads, and the notes he condenses from them. This is how long that view stays after the notes are ready.</p>
     </div>
 
     <div class="gen-group">
