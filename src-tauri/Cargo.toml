@@ -53,6 +53,8 @@ livekit-wakeword = "0.2"
 # 0.23 — same version, no extra compile. The voice agent uses cpal for
 # input, where rodio only ever used it for output.
 cpal = "0.18"
+sysinfo = "0.40.5"
+battery = "0.7.8"
 
 # Signals for the startup engine reaper (`kill`/`kill 0` on unix).
 # Already in the tree transitively; declared directly because we call

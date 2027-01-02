@@ -7,6 +7,7 @@ mod memory;
 mod palette;
 mod search;
 mod store;
+mod system;
 mod telemetry;
 mod voice;
 
@@ -1616,6 +1617,7 @@ pub fn run() {
             get_settings,
             save_settings,
             get_telemetry,
+            system::get_system_status,
             get_free_space,
             download_model,
             cancel_download,
