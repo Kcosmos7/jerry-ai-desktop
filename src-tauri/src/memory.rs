@@ -36,8 +36,10 @@
 //!   * entries may carry a reserved, optional `embedding` block
 //!     (`{ model, dim, vector }`) that round-trips untouched — a future
 //!     writer can opt into in-payload vectors with no format change;
-//!   * recall scoring lives behind one function (`score_entry`), so a
-//!     cosine term can be blended in next to the lexical one;
+//!   * recall scoring lives behind one function (`score_entry`): BM25
+//!     over the active corpus (k1 1.2, b 0.75) plus a tag boost and a
+//!     small recency boost — so a cosine term can be blended in next to
+//!     them later;
 //!   * the chat injection (`recall_for_prompt`) already funnels through
 //!     `search`, so RAG plugs into a single place.
 //!
@@ -81,8 +83,67 @@ const TAGS_MAX: usize = 16;
 /// Most hits a recall request returns by default.
 pub const RECALL_DEFAULT_LIMIT: usize = 3;
 
-/// How many query terms must hit before a memory is considered relevant.
-const MIN_RECALL_SCORE: f32 = 1.0;
+/// How much RELEVANCE (BM25 + tag boost — recency excluded) a memory
+/// must reach to be considered relevant. BM25 idfs are not on the old
+/// raw-overlap scale: a term carried by most of a small personal corpus
+/// scores ≈0.1 and must not qualify, while a moderately selective match
+/// scores ≈0.4+. The bar sits at 0.4.
+const MIN_RECALL_SCORE: f32 = 0.4;
+
+/// BM25 term saturation and length normalization (standard values).
+const BM25_K1: f32 = 1.2;
+const BM25_B: f32 = 0.75;
+/// Additive boost when a query term matches a tag (or a tag part).
+const TAG_BOOST: f32 = 1.0;
+/// Additive boost for freshness, at most this — relevance always wins.
+const RECENCY_BOOST_MAX: f32 = 0.5;
+/// Recency decay constant: full effect today, halving about every 45 days.
+const RECENCY_HALF_LIFE_DAYS: f32 = 45.0;
+
+/// Corpus-level statistics for BM25, computed once per search over the
+/// ACTIVE entries only — superseded entries neither contribute to nor
+/// compete in recall.
+struct CorpusStats {
+    /// Active documents the stats were computed from.
+    doc_count: usize,
+    /// Average document length (tokens) over the active corpus.
+    avg_doc_len: f32,
+    /// How many documents contain each term.
+    doc_freq: HashMap<String, usize>,
+}
+
+impl CorpusStats {
+    fn build<'a>(entries: impl Iterator<Item = &'a MemoryEntry>) -> Self {
+        let mut doc_freq: HashMap<String, usize> = HashMap::new();
+        let mut total_len = 0usize;
+        let mut doc_count = 0usize;
+        for entry in entries {
+            doc_count += 1;
+            let tokens = token_runs(&entry.text);
+            total_len += tokens.len();
+            let unique: HashSet<&str> = tokens.iter().map(String::as_str).collect();
+            for term in unique {
+                *doc_freq.entry(term.to_string()).or_insert(0) += 1;
+            }
+        }
+        let avg_doc_len = if doc_count == 0 {
+            0.0
+        } else {
+            total_len as f32 / doc_count as f32
+        };
+        Self {
+            doc_count,
+            avg_doc_len,
+            doc_freq,
+        }
+    }
+
+    /// Okapi BM25 inverse document frequency (the always-positive form).
+    fn idf(&self, term: &str) -> f32 {
+        let df = self.doc_freq.get(term).copied().unwrap_or(0) as f32;
+        (1.0 + (self.doc_count as f32 - df + 0.5) / (df + 0.5)).ln()
+    }
+}
 
 /// Reserved optional embedding block. v1 never writes one; it exists so a
 /// future embedder can persist vectors inside the same encrypted payload
@@ -369,24 +430,48 @@ fn token_runs(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Lexical relevance score of `entry` against the tokenized query.
-/// Deterministic; the seam for a future cosine term.
-fn score_entry(entry: &MemoryEntry, query_tokens: &[String]) -> f32 {
-    if query_tokens.is_empty() {
+/// Relevance score of `entry` against the tokenized query: BM25 over
+/// the active corpus, a tag boost per matched query term, and a small
+/// recency boost that only applies once something matched (a fresh but
+/// irrelevant memory never recalls). Deterministic given `now_ms`; the
+/// seam for a future cosine term.
+fn score_entry(
+    entry: &MemoryEntry,
+    query_tokens: &[String],
+    stats: &CorpusStats,
+    now_ms: u64,
+) -> f32 {
+    if query_tokens.is_empty() || stats.doc_count == 0 {
         return 0.0;
     }
     let text_tokens = token_runs(&entry.text);
+    let doc_len = text_tokens.len() as f32;
+    let length_norm = 1.0 - BM25_B + BM25_B * (doc_len / stats.avg_doc_len.max(1.0));
+
     let mut score = 0.0_f32;
-    for token in query_tokens {
-        let hits = text_tokens.iter().filter(|t| *t == token).count();
-        score += (hits as f32).min(3.0);
+    // BM25 sums over unique query terms.
+    let unique_terms: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
+    for token in unique_terms {
+        let freq = text_tokens.iter().filter(|t| t.as_str() == token).count() as f32;
+        if freq > 0.0 {
+            let idf = stats.idf(token);
+            let tf = (freq * (BM25_K1 + 1.0)) / (freq + BM25_K1 * length_norm);
+            score += idf * tf;
+        }
         if entry
             .tags
             .iter()
             .any(|tag| tag == token || tag.split(' ').any(|part| part == token))
         {
-            score += 2.0;
+            score += TAG_BOOST;
         }
+    }
+    // Recency is a tiebreaker, not a qualifier: it only elevates hits
+    // that already cleared the relevance bar, so freshness can never
+    // rescue a weak or absent match.
+    if score >= MIN_RECALL_SCORE {
+        let age_days = now_ms.saturating_sub(entry.updated_at_ms) as f32 / 86_400_000.0;
+        score += RECENCY_BOOST_MAX / (1.0 + age_days / RECENCY_HALF_LIFE_DAYS);
     }
     score
 }
@@ -587,13 +672,22 @@ impl MemoryStore {
         let limit = limit.clamp(1, 20);
         let tokens = tokenize(query);
         let file = self.load(master)?;
+        // Corpus stats come from the active entries only — superseded
+        // entries are audit records, not recall material.
+        let stats = CorpusStats::build(
+            file.payload
+                .entries
+                .iter()
+                .filter(|e| e.status == MemoryStatus::Active),
+        );
+        let now = now_ms();
         let mut hits: Vec<MemoryHit> = file
             .payload
             .entries
             .iter()
             .filter(|entry| entry.status == MemoryStatus::Active)
             .map(|entry| MemoryHit {
-                score: score_entry(entry, &tokens),
+                score: score_entry(entry, &tokens, &stats, now),
                 entry: entry.clone(),
             })
             .filter(|hit| hit.score >= MIN_RECALL_SCORE)
@@ -1038,7 +1132,7 @@ mod tests {
             .expect("empty")
             .is_none());
 
-        let long = format!("The user likes {}.", "very ".repeat(200));
+        let long = "The user likes dark mode. ".repeat(30);
         store.add(&master, &long, &[], None).expect("add long");
         store
             .add(&master, "The user likes dark mode.", &[], None)
@@ -1224,5 +1318,222 @@ mod tests {
         assert_eq!(list.active, 0);
         assert_eq!(list.superseded, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn search_finds_paraphrased_multi_word_memory() {
+        let (dir, master) = temp_store("paraphrase");
+        let store = MemoryStore::new(dir.clone());
+        store
+            .add(
+                &master,
+                "The user prefers dark mode everywhere.",
+                &["preferences".into()],
+                None,
+            )
+            .expect("a");
+        store
+            .add(&master, "The user drinks coffee in the morning.", &[], None)
+            .expect("b");
+        store
+            .add(
+                &master,
+                "Weekend hiking on the ridge.",
+                &["outdoors".into()],
+                None,
+            )
+            .expect("c");
+
+        // Reworded — no exact phrase; recall must still find the dark-mode
+        // memory through the shared content tokens.
+        let hits = store
+            .search(&master, "dark mode everywhere preference", 10)
+            .expect("search");
+        assert_eq!(hits[0].entry.text, "The user prefers dark mode everywhere.");
+
+        // Multi-word query about another topic.
+        let hits = store
+            .search(&master, "drinks coffee morning routine", 10)
+            .expect("search coffee");
+        assert_eq!(hits[0].entry.text, "The user drinks coffee in the morning.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_rare_term_outranks_ubiquitous_term() {
+        let (dir, master) = temp_store("bm25rare");
+        let store = MemoryStore::new(dir.clone());
+        // "user" appears in every document (ubiquitous); "lobster" in one.
+        store
+            .add(&master, "The user likes tea.", &[], None)
+            .expect("a");
+        store
+            .add(&master, "The user likes coffee.", &[], None)
+            .expect("b");
+        store
+            .add(&master, "The user had lobster for dinner.", &[], None)
+            .expect("c");
+        store
+            .add(&master, "The user enjoys quiet mornings.", &[], None)
+            .expect("d");
+
+        let hits = store.search(&master, "user lobster", 10).expect("search");
+        assert_eq!(hits[0].entry.text, "The user had lobster for dinner.");
+
+        // Inverse: a query only on the ubiquitous term recalls nothing —
+        // idf ≈ 0 must not be enough to qualify.
+        let hits = store
+            .search(&master, "user", 10)
+            .expect("search ubiquitous");
+        assert!(
+            hits.is_empty(),
+            "ubiquitous terms must not recall: {hits:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_never_returns_superseded_even_on_exact_match() {
+        let (dir, master) = temp_store("superseded");
+        let store = MemoryStore::new(dir.clone());
+        let old = store
+            .add(
+                &master,
+                "The user works at Acme Corp.",
+                &["work".into()],
+                None,
+            )
+            .expect("old");
+        store
+            .add(
+                &master,
+                "The user works at Globex.",
+                &["work".into()],
+                Some(&old.id),
+            )
+            .expect("new");
+
+        // Both entries match the query lexically; only the active one may
+        // come back — and the superseded text must never leak into recall.
+        let hits = store
+            .search(&master, "user works Acme Globex", 10)
+            .expect("search");
+        assert!(hits
+            .iter()
+            .all(|h| h.entry.text != "The user works at Acme Corp."));
+        assert!(hits.iter().all(|h| h.entry.status == MemoryStatus::Active));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.text, "The user works at Globex.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_tag_hit_recalls_when_text_does_not_match() {
+        let (dir, master) = temp_store("tagboost");
+        let store = MemoryStore::new(dir.clone());
+        store
+            .add(
+                &master,
+                "The user works with data tooling daily.",
+                &["rust".into()],
+                None,
+            )
+            .expect("tagged");
+        store
+            .add(&master, "The user owns a bicycle.", &[], None)
+            .expect("other");
+
+        // "rust" appears in no text — only the tag carries it.
+        let hits = store.search(&master, "rust", 10).expect("search tag");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].entry.text,
+            "The user works with data tooling daily."
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_recency_breaks_ties_toward_freshest() {
+        let (dir, master) = temp_store("recency");
+        let store = MemoryStore::new(dir.clone());
+        // Same length, same term frequencies — the score would be a dead
+        // tie but for the recency boost.
+        let stale = store
+            .add(&master, "Likes tea one.", &[], None)
+            .expect("stale");
+        store
+            .add(&master, "Likes tea two.", &[], None)
+            .expect("fresh");
+        // Fillers so "tea" is selective enough to clear the relevance bar.
+        store
+            .add(&master, "Enjoys hiking on weekends.", &[], None)
+            .expect("f1");
+        store
+            .add(&master, "Plays piano sometimes.", &[], None)
+            .expect("f2");
+
+        let hits = store.search(&master, "tea", 10).expect("search");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].entry.text, "Likes tea two.");
+
+        // Refresh the stale one's updated_at_ms — it now wins.
+        store
+            .update(&master, &stale.id, "Likes tea one.", &[])
+            .expect("touch stale");
+        let hits = store.search(&master, "tea", 10).expect("search again");
+        assert_eq!(hits[0].entry.text, "Likes tea one.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_fresh_but_irrelevant_memory_never_recalls() {
+        let (dir, master) = temp_store("freshgate");
+        let store = MemoryStore::new(dir.clone());
+        store
+            .add(&master, "Banking PIN is 1234.", &[], None)
+            .expect("add");
+        let hits = store.search(&master, "lobster", 10).expect("search");
+        assert!(
+            hits.is_empty(),
+            "freshness must not rescue zero-match entries"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_empty_and_stop_word_queries_recall_nothing() {
+        let (dir, master) = temp_store("stopwords");
+        let store = MemoryStore::new(dir.clone());
+        store
+            .add(&master, "Likes tea very much.", &[], None)
+            .expect("add");
+        assert!(store.search(&master, "", 10).expect("empty").is_empty());
+        assert!(store
+            .search(&master, "the a an and or of to", 10)
+            .expect("stopwords")
+            .is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bm25_idf_reflects_document_frequency() {
+        let stats = CorpusStats {
+            doc_count: 10,
+            avg_doc_len: 4.0,
+            doc_freq: HashMap::from([("rare".to_string(), 1), ("common".to_string(), 10)]),
+        };
+        assert!(stats.idf("rare") > stats.idf("common"));
+        // df == N must stay positive (the +1 form never goes negative).
+        assert!(stats.idf("common") > 0.0);
+        // Unknown term: treated as df = 0 (maximally informative).
+        assert!(stats.idf("unseen") > stats.idf("rare"));
+        // Empty corpus: no NaN, no panic.
+        let empty = CorpusStats::build(std::iter::empty());
+        assert_eq!(empty.idf("anything"), (1.0 + 1.0_f32).ln());
     }
 }
