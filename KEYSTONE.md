@@ -1,6 +1,6 @@
-# Keystone v1 — Jerry's At-Rest Encryption Protocol
+# Keystone v1.1 — Jerry's At-Rest Encryption Protocol
 
-**Version:** 1.0  
+**Version:** 1.1  
 **Status:** Implemented (Jerry 0.1.0)  
 **Author:** Original five-role architecture concept by project author; cipher core built from standard primitives by design.
 
@@ -12,7 +12,7 @@ Keystone v1 replaces the previous proprietary "Triple Weave" cipher with a proto
 
 - **Argon2id** — passcode → master key derivation
 - **XChaCha20-Poly1305** — authenticated encryption (AEAD)
-- **HKDF-SHA256** — master key expansion into five purpose-specific roles
+- **HKDF-SHA256** — master key expansion into five purpose-specific roles (plus a dedicated sentinel seal key in v1.1)
 - **OS CSPRNG** (`getrandom`) — all nonces, salts, padding bytes
 
 No custom cipher constructions. No unaudited primitives. The five-role key architecture (the project's original design decision) is preserved but each role is mapped to a legitimate cryptographic home.
@@ -32,6 +32,8 @@ One 256-bit master key (derived from the user's passcode via Argon2id) is expand
 | 5 — KDF Work Factor / Calibration | `jerry-keystone-v1:kdf-cost` | Argon2id cost parameters, calibrated at first run to ~400 ms. Metadata-bearing, not directly key material. | 32 bytes |
 
 All HKDF operations use SHA-256. Each role produces 32 bytes of output keying material (OKM); Roles 1 and 4 truncate as noted.
+
+**Sentinel seal key (Keystone v1.1).** The sentinel is no longer encrypted with Role 1. A sixth HKDF info string — `jerry-keystone-v1:sentinel-key` — derives a dedicated 32-byte seal key used only for the sentinel. Role 1 (Suite) remains reserved for the cipher-suite selector and is unused elsewhere. The five-role architecture is unchanged; the sentinel key is a sentinel concern, not a pipeline role.
 
 ---
 
@@ -73,7 +75,7 @@ The padding is **authenticated** (inside the AEAD envelope) and serves as decoy 
 | Offset | Size | Field |
 |--------|------|-------|
 | 0      | 4    | magic: `b"KSEN"` |
-| 4      | 1    | version: `0x01` |
+| 4      | 1    | version: `0x02` (`0x01` legacy — see Verification) |
 | 5      | 1    | salt_str_len (1 byte, max 255) |
 | 6      | L    | install_salt_str (UTF-8, the `SaltString` from `argon2::password_hash`) |
 | 6+L    | 24   | nonce (random, XChaCha20-Poly1305) |
@@ -83,13 +85,16 @@ The padding is **authenticated** (inside the AEAD envelope) and serves as decoy 
 
 The Argon2id parameters used at setup are appended after the ciphertext+tag. This lets the KDF cost travel with the file across machines.
 
+The sentinel is written via a temp file + rename with `0600` permissions, so a crash mid-write never leaves a half-written sentinel.
+
 ### Verification
 
 1. Read sentinel, parse `install_salt_str`, `nonce`, `tag`, `ciphertext`, and Argon2id params.
 2. Derive master key from passcode using the stored Argon2id params and `install_salt_str`.
-3. Derive Role 1 (Suite) key, decrypt sentinel ciphertext with nonce+tag.
+3. Derive the seal key **matching the stored version byte**: `0x02` → HKDF info `jerry-keystone-v1:sentinel-key`; `0x01` (legacy, Jerry ≤ 0.1.0) → the legacy Role 1 (Suite) key. Decrypt the sentinel ciphertext with nonce+tag.
 4. Verify decrypted plaintext equals `b"jerry-sentinel-v1"`.
 5. Tag mismatch = wrong passcode. No password hash is stored anywhere.
+6. On a successful unlock of a legacy (`0x01`) sentinel, Jerry transparently rewrites the file as `0x02` (same salt, params and passcode; fresh nonce) via temp file + rename. Best effort: any failure leaves the valid legacy file untouched, and unlock never fails because of this step.
 
 ---
 
@@ -117,6 +122,7 @@ All strings are ASCII, no terminating nulls.
 "jerry-keystone-v1:padding-policy"           → Role 3
 "jerry-keystone-v1:padding-volume"           → Role 4
 "jerry-keystone-v1:kdf-cost"                 → Role 5
+"jerry-keystone-v1:sentinel-key"             → sentinel seal key (Keystone v1.1)
 ```
 
 The `conv_uuid` in Role 2 is the raw 16-byte UUID (not string). This binds the per-conversation key to that specific conversation UUID.
@@ -165,7 +171,7 @@ The file format includes a version byte (currently `0x01`). Future cipher suites
 
 ---
 
-## Test Coverage (13 tests in `crypto.rs`)
+## Test Coverage (22 tests in `crypto.rs`)
 
 1. `roundtrip_encrypt_decrypt_small` — 100 bytes encrypt/decrypt.
 2. `roundtrip_encrypt_decrypt_large` — 100 KiB.
@@ -180,6 +186,15 @@ The file format includes a version byte (currently `0x01`). Future cipher suites
 11. `sentinel_params_persisted` — calibration params readable back.
 12. `role_separation` — Role 2 for UUID A ≠ Role 2 for UUID B.
 13. `legacy_file_detected` — data without `JKST` magic returns `LegacyFormat` error.
+14. `envelope_roundtrip_and_header_binding` — envelope (AAD-bound) round trip; header tampering fails AEAD; bad version refused before decrypt.
+15. `envelope_and_conversation_ciphertexts_are_not_interchangeable` — the two variants never cross-decrypt.
+16. `legacy_sentinel_unlocks_and_is_upgraded_in_place` — a v1 sentinel unlocks and is rewritten as v2; the upgraded file unlocks.
+17. `legacy_sentinel_wrong_passcode_fails_without_touching_the_file` — a failed unlock leaves the legacy sentinel byte-identical.
+18. `new_sentinel_is_written_as_current_version` — `setup_passcode` writes 0x02; stored params read back.
+19. `sentinel_with_unknown_version_is_rejected` — version 0x7F is refused.
+20. `strip_padding_rejects_hostile_lengths` — `u32::MAX` trailer, `MAX_PADDING+1` trailer, exact boundary (empty JSON legal), one-past, truncated trailers.
+21. `envelope_truncation_never_panics_and_always_errors` — every prefix of both variants errors; never a panic.
+22. `envelope_byte_flips_never_panic_and_always_error` — every single-byte flip of both variants errors; never a panic.
 
 All tests run under `cargo test` with no external dependencies.
 
@@ -190,7 +205,9 @@ All tests run under `cargo test` with no external dependencies.
 ```bash
 cd src-tauri
 cargo build          # clean build
-cargo test           # 105 passed, 0 failed, 6 ignored
+cargo test --lib     # unit tests (crypto.rs: 22)
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 node --check web/app.js  # frontend JS syntax check
 ```
 
@@ -198,4 +215,5 @@ node --check web/app.js  # frontend JS syntax check
 
 ## Changelog
 
+- **v1.1 (2027-01-02)** — Sentinel seal key separated from Role 1: new HKDF info `jerry-keystone-v1:sentinel-key`; new sentinels write version `0x02`; legacy `0x01` files still unlock and are transparently rewritten to `0x02` on the next successful unlock (best effort; the legacy file stays valid if the rewrite fails). Padding-strip bounds checks rewritten defensively (explicit `split_last_chunk` flow, no slicing before checks). New edge-case coverage: hostile padding lengths, full truncation sweeps and single-byte-flip sweeps over both decrypt variants. Sentinel writes are atomic (temp file + rename, `0600`). The five-role architecture, conversation/envelope envelope formats, and on-disk layouts are unchanged.
 - **v1.0 (2026-12-22)** — Initial Keystone v1 implementation. Replaces Triple Weave. Legacy `.jr` files unreadable by design.
