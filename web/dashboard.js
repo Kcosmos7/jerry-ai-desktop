@@ -21,7 +21,7 @@
                     prefill_done, prefill_total,
                     gen_tps, prompt_tps } | null,
        tps:       number | null,   // resolved generation speed
-       advanced:  { kv_quant, target_ctx } | null,
+       advanced:  { kv_quant, target_ctx, condense_max_tokens } | null,
        telemetry: { records: [...] } | null,
        lastError: string | null
      }
@@ -294,6 +294,7 @@
     rows.appendChild(row('Target context', advanced.target_ctx ? int(advanced.target_ctx) + ' tokens' : '—'));
     rows.appendChild(row('Effective context', stats && stats.ctx ? int(stats.ctx) + ' tokens' : '—'));
     rows.appendChild(row('Cache quality', kvLabel(advanced.kv_quant)));
+    rows.appendChild(row('Page-notes budget', advanced.condense_max_tokens ? int(advanced.condense_max_tokens) + ' tokens' : '—'));
     wrap.appendChild(rows);
     return wrap;
   }

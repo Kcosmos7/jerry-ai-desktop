@@ -2450,12 +2450,6 @@ async fn lookup_context(
 const VOICE_MAX_TOKENS: u64 = 768;
 /// The one empty-reply retry budget (see the turn loop).
 const EMPTY_RETRY_MAX_TOKENS: u64 = 2048;
-/// The condense conversation's output budget. It has to cover BOTH the
-/// model's `reasoning_content` (which counts against `max_tokens`) and
-/// the dense per-page notes it writes — 900 was routinely truncated
-/// mid-notes on LFM3-VL or starved the notes to zero chars. Still a
-/// backstop (the prompt asks for dense notes), not a target length.
-const CONDENSE_MAX_TOKENS: u64 = 4096;
 
 fn cap_voice_length(body: &mut serde_json::Value) {
     cap_tokens(body, VOICE_MAX_TOKENS);
@@ -3034,8 +3028,18 @@ Organize the notes by page number. Plain text, no preamble.";
             ts: 0,
         },
     ];
+    // The budget lives in Advanced settings (5k–18k, default 7k) and is
+    // read fresh for every condense pass, so a change applies on the
+    // very next search. It must cover BOTH the model's reasoning
+    // (`reasoning_content` counts against `max_tokens`) and the dense
+    // notes it writes.
+    let budget = state
+        .store
+        .read_config()
+        .map(|config| config.condense_budget())
+        .unwrap_or(store::CONDENSE_MAX_TOKENS_DEFAULT) as u64;
     let mut body = inference::chat_request(model, &messages);
-    cap_tokens(&mut body, CONDENSE_MAX_TOKENS);
+    cap_tokens(&mut body, budget);
     // Streamed like a normal turn (telemetry included) — the deltas go
     // to the stage's condensation view instead of to speech. The
     // conversation's own reasoning tokens ride along too: the stage

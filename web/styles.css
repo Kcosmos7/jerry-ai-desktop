@@ -966,11 +966,13 @@ body:not(.stats-on) #stats {
 .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .adv-slider-row { display: flex; align-items: center; gap: 12px; }
 #advCtx { flex: 1; accent-color: var(--accent); }
-#advCtxOut {
+#advCtxOut,
+#advCondenseOut {
   min-width: 92px; text-align: right;
   font-size: 13px; font-weight: 600; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+#advCondense { flex: 1; accent-color: var(--accent); }
 .adv-card .btn-primary { width: 100%; margin-top: 4px; }
 .adv-card #advError { text-align: center; }
 

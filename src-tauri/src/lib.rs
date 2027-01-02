@@ -673,6 +673,8 @@ pub struct AdvancedSettings {
     kv_quant: String,
     /// Always present after the first read — see `resolve_target_ctx`.
     target_ctx: Option<u32>,
+    /// Output-token budget for the voice agent's page-condensing pass.
+    condense_max_tokens: u32,
 }
 
 /// The context target the engine is sized against: the user's saved slider
@@ -713,7 +715,8 @@ fn model_footprint(config: &store::Config) -> (u64, store::GgufArch) {
 
 /// Reset the Advanced panel to the standing recommendation: target
 /// context = the first-run sizing (15% of usable RAM, held to the
-/// standing 20k–80k preferences) and KV quality = Auto.
+/// standing 20k–80k preferences), KV quality = Auto and the condense
+/// budget back to its default.
 #[tauri::command]
 fn reset_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
@@ -722,10 +725,12 @@ fn reset_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String
     let target = inference::first_run_target_ctx(inference::free_ram(), model_bytes, &arch);
     config.kv_quant = None;
     config.target_ctx = Some(target);
+    config.condense_max_tokens = store::CONDENSE_MAX_TOKENS_DEFAULT;
     state.store.save_config(&config)?;
     Ok(AdvancedSettings {
         kv_quant: "auto".to_string(),
         target_ctx: Some(target),
+        condense_max_tokens: store::CONDENSE_MAX_TOKENS_DEFAULT,
     })
 }
 
@@ -734,9 +739,11 @@ fn get_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> 
     state.unlocked_key()?;
     let mut config = state.store.read_config()?;
     let target_ctx = resolve_target_ctx(&state.store, &mut config)?;
+    let condense_max_tokens = config.condense_budget();
     Ok(AdvancedSettings {
         kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
         target_ctx: Some(target_ctx),
+        condense_max_tokens,
     })
 }
 
@@ -747,6 +754,7 @@ fn get_advanced(state: State<'_, AppState>) -> Result<AdvancedSettings, String> 
 fn save_advanced(
     kv_quant: String,
     target_ctx: Option<u32>,
+    condense_max_tokens: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<AdvancedSettings, String> {
     state.unlocked_key()?;
@@ -760,6 +768,11 @@ fn save_advanced(
             );
         }
     }
+    if let Some(tokens) = condense_max_tokens {
+        if !(store::CONDENSE_MAX_TOKENS_MIN..=store::CONDENSE_MAX_TOKENS_MAX).contains(&tokens) {
+            return Err("That condense budget is outside the range Jerry supports.".to_string());
+        }
+    }
     let mut config = state.store.read_config()?;
     config.kv_quant = if kv_quant == "auto" {
         None
@@ -767,10 +780,15 @@ fn save_advanced(
         Some(kv_quant)
     };
     config.target_ctx = target_ctx;
+    if let Some(tokens) = condense_max_tokens {
+        config.condense_max_tokens = tokens;
+    }
     state.store.save_config(&config)?;
+    let condense_max_tokens = config.condense_budget();
     Ok(AdvancedSettings {
         kv_quant: config.kv_quant.unwrap_or_else(|| "auto".to_string()),
         target_ctx: config.target_ctx,
+        condense_max_tokens,
     })
 }
 

@@ -438,6 +438,15 @@
       <p class="adv-hint">Auto picks the finest quality your memory allows. Lower settings save memory but can make replies slightly less accurate.</p>
     </div>
 
+    <div class="adv-group">
+      <label class="adv-label" for="advCondense">Detail Jerry keeps from web pages</label>
+      <div class="adv-slider-row">
+        <input id="advCondense" type="range" min="5000" max="18000" step="500" value="7000" />
+        <output id="advCondenseOut" for="advCondense">7,000 tokens</output>
+      </div>
+      <p class="adv-hint">When Jerry reads pages for you, this caps how much he writes down before answering. More detail makes richer answers, but takes more memory and time.</p>
+    </div>
+
     <div id="advError" class="gate-error" role="alert" hidden></div>
     <div class="adv-footer">
       <button id="advReset" class="btn-ghost" type="button">Reset to recommended</button>

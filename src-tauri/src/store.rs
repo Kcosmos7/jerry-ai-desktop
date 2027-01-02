@@ -96,6 +96,12 @@ pub struct Config {
     /// persists here; the dynamic-context logic reads it to size the engine.
     #[serde(default)]
     pub target_ctx: Option<u32>,
+    /// Output-token budget for the voice agent's page-condensing pass,
+    /// chosen in Advanced settings (5000..=18000, default 7000). It has
+    /// to cover BOTH the condense conversation's reasoning tokens and
+    /// the dense notes it writes.
+    #[serde(default = "default_condense_max_tokens")]
+    pub condense_max_tokens: u32,
 
     // ---- User preferences, loaded by `get_settings` (Stage 13) ----
     // Every field carries a `default` so config files written before the
@@ -234,6 +240,19 @@ fn default_welcome_tour_enabled() -> bool {
     true
 }
 
+/* ---- Page-condensing budget (Advanced settings) ---- */
+
+/// Default output-token budget for the voice agent's page-condensing pass.
+pub const CONDENSE_MAX_TOKENS_DEFAULT: u32 = 7000;
+/// Smallest budget the Advanced panel accepts.
+pub const CONDENSE_MAX_TOKENS_MIN: u32 = 5000;
+/// Largest budget the Advanced panel accepts.
+pub const CONDENSE_MAX_TOKENS_MAX: u32 = 18000;
+
+fn default_condense_max_tokens() -> u32 {
+    CONDENSE_MAX_TOKENS_DEFAULT
+}
+
 /* ---- Voice Agent defaults (Stage 16+) ---- */
 
 fn default_voice_inactivity_secs() -> u64 {
@@ -281,6 +300,14 @@ pub struct UserSettings {
 }
 
 impl Config {
+    /// The condense pass's token budget, clamped to the range the
+    /// Advanced panel exposes — a hand-edited config can never push the
+    /// request outside what the UI allows.
+    pub fn condense_budget(&self) -> u32 {
+        self.condense_max_tokens
+            .clamp(CONDENSE_MAX_TOKENS_MIN, CONDENSE_MAX_TOKENS_MAX)
+    }
+
     /// The user preferences stored in this config, as the settings
     /// screens see them.
     pub fn user_settings(&self) -> UserSettings {
@@ -491,6 +518,7 @@ impl Store {
             canary: String::new(), // Unused in Keystone v1, kept for compat.
             kv_quant: None,
             target_ctx: None,
+            condense_max_tokens: default_condense_max_tokens(),
             web_search_enabled: default_web_search_enabled(),
             search_max_results: default_search_max_results(),
             search_panel_secs: default_search_panel_secs(),
@@ -1226,16 +1254,29 @@ mod tests {
         let parsed: Config = serde_json::from_str(legacy).expect("legacy config parses");
         assert!(parsed.kv_quant.is_none());
         assert!(parsed.target_ctx.is_none());
+        assert_eq!(parsed.condense_max_tokens, CONDENSE_MAX_TOKENS_DEFAULT);
+        assert_eq!(parsed.condense_budget(), 7000);
 
         // And a config carrying them survives the save/load round trip.
         let store = temp_store("advanced");
         let (_master, mut config) = store.create_config("1234").expect("config");
+        assert_eq!(config.condense_max_tokens, 7000);
         config.kv_quant = Some("q8_0".to_string());
         config.target_ctx = Some(8192);
+        config.condense_max_tokens = 12_000;
         store.save_config(&config).expect("save");
         let reloaded = store.read_config().expect("read back");
         assert_eq!(reloaded.kv_quant.as_deref(), Some("q8_0"));
         assert_eq!(reloaded.target_ctx, Some(8192));
+        assert_eq!(reloaded.condense_max_tokens, 12_000);
+        assert_eq!(reloaded.condense_budget(), 12_000);
+
+        // Out-of-range values in a hand-edited config clamp when used.
+        let mut wild = reloaded;
+        wild.condense_max_tokens = 1;
+        assert_eq!(wild.condense_budget(), CONDENSE_MAX_TOKENS_MIN);
+        wild.condense_max_tokens = 999_999;
+        assert_eq!(wild.condense_budget(), CONDENSE_MAX_TOKENS_MAX);
 
         // Only known values may reach the engine's command line.
         assert!(valid_kv_quant("auto"));

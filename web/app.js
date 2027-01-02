@@ -3823,6 +3823,9 @@
     const ctx = advanced.target_ctx || 4096;
     $("advCtx").value = String(ctx);
     $("advCtxOut").textContent = formatTokens(ctx);
+    const condense = advanced.condense_max_tokens || 7000;
+    $("advCondense").value = String(condense);
+    $("advCondenseOut").textContent = formatTokens(condense);
     $("advError").hidden = true;
     if (advancedFromGeneral) {
       // The Advanced panel sits on its own; the General settings dialog
@@ -3847,8 +3850,9 @@
     const checked = document.querySelector('#advOverlay .seg button[aria-checked="true"]');
     const kvQuant = checked ? checked.dataset.kv : "auto";
     const targetCtx = Number($("advCtx").value);
+    const condenseMaxTokens = Number($("advCondense").value);
     try {
-      advanced = await invoke("save_advanced", { kvQuant, targetCtx });
+      advanced = await invoke("save_advanced", { kvQuant, targetCtx, condenseMaxTokens });
       stats.target = targetCtx;
       refreshStats();
       $("advError").hidden = true;
@@ -3862,7 +3866,8 @@
 
   // "Reset to recommended" in the Advanced panel: target context back to
   // the standing recommendation (first-run sizing, held to the
-  // standing 20k–80k preferences) and KV quality back to Auto.
+  // standing 20k–80k preferences), KV quality back to Auto, and the
+  // page-notes budget back to its default.
   async function resetAdvanced() {
     try {
       advanced = await invoke("reset_advanced");
@@ -3873,7 +3878,10 @@
       const ctx = advanced.target_ctx || 4096;
       $("advCtx").value = String(ctx);
       $("advCtxOut").textContent = formatTokens(ctx);
-      toast("Reset to the recommended context and memory quality.");
+      const condense = advanced.condense_max_tokens || 7000;
+      $("advCondense").value = String(condense);
+      $("advCondenseOut").textContent = formatTokens(condense);
+      toast("Reset to the recommended context, memory quality, and page-notes detail.");
     } catch (error) {
       toast(typeof error === "string" ? error : "Jerry couldn't reset the settings.");
     }
@@ -4547,6 +4555,10 @@
       $("advCtxOut").textContent = formatTokens($("advCtx").value);
     });
     $("advCtx").addEventListener("change", saveAdvanced);
+    $("advCondense").addEventListener("input", () => {
+      $("advCondenseOut").textContent = formatTokens($("advCondense").value);
+    });
+    $("advCondense").addEventListener("change", saveAdvanced);
 
     $("conversationsBtn").addEventListener("click", createConversation);
 
@@ -5151,6 +5163,7 @@
             return {
               kv_quant: (config && config.kv_quant) || "auto",
               target_ctx: (config && config.target_ctx) || null,
+              condense_max_tokens: (config && config.condense_max_tokens) || 7000,
             };
           }
           case "save_advanced": {
@@ -5158,11 +5171,18 @@
               config.kv_quant = args.kvQuant === "auto" ? null : args.kvQuant;
               config.target_ctx =
                 typeof args.targetCtx === "number" ? args.targetCtx : null;
+              if (typeof args.condenseMaxTokens === "number") {
+                config.condense_max_tokens = Math.min(
+                  18000,
+                  Math.max(5000, args.condenseMaxTokens)
+                );
+              }
               persist();
             }
             return {
               kv_quant: (config && config.kv_quant) || "auto",
               target_ctx: (config && config.target_ctx) || null,
+              condense_max_tokens: (config && config.condense_max_tokens) || 7000,
             };
           }
           case "reset_advanced": {
@@ -5172,11 +5192,13 @@
             if (config) {
               config.kv_quant = null;
               config.target_ctx = 48828;
+              config.condense_max_tokens = 7000;
             }
             persist();
             return {
               kv_quant: "auto",
               target_ctx: 48828,
+              condense_max_tokens: 7000,
             };
           }
           case "get_settings": {
