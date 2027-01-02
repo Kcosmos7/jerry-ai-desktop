@@ -584,12 +584,18 @@
 
     <div class="gen-group">
       <span class="adv-label">Privacy</span>
-      <p class="gen-note">Conversations are stored only on this computer and encrypted with your passcode. Nothing ever leaves the device.</p>
+      <p class="gen-note">Conversations and memories are stored only on this computer and encrypted with your passcode. Nothing ever leaves the device.</p>
     </div>
 
     <div class="gen-group">
       <span class="adv-label">About Jerry</span>
       <p class="gen-note">Version 0.1.0 &middot; License AGPL-3.0 &middot; A local, on-device chat client.</p>
+    </div>
+
+    <div class="gen-group">
+      <span class="adv-label">Memory</span>
+      <p class="adv-hint">What Jerry remembers about you, kept only on this computer.</p>
+      <button id="genMemoryOpen" class="btn-ghost" type="button">Your memories</button>
     </div>
 
     <div class="gen-group">
@@ -602,6 +608,40 @@
     <div id="genError" class="gate-error" role="alert" hidden></div>
     <button id="genDone" class="btn-primary" type="button">Done</button>
     <button id="genClose" class="dl-x" type="button" aria-label="Close">&times;</button>
+  </div>
+</div>
+
+<!-- Memories manager (Screen I companion) -->
+<div id="memOverlay" class="overlay mem-overlay" hidden>
+  <div class="mem-card" role="dialog" aria-modal="true" aria-labelledby="memTitle" aria-describedby="memSub">
+    <h2 id="memTitle" class="dl-title">Your memories</h2>
+    <p id="memSub" class="adv-sub">Things Jerry remembers about you. You can add, edit, or forget them.</p>
+
+    <form id="memAddForm" class="mem-add">
+      <textarea id="memAddText" class="mem-input" rows="2" maxlength="4000"
+                placeholder="Add something Jerry should remember…" aria-label="Add a memory"></textarea>
+      <input id="memAddTags" class="mem-input" type="text" maxlength="300"
+             placeholder="Tags, comma separated (optional)" aria-label="Tags for this memory" />
+      <div class="mem-add-row">
+        <label class="gen-check mem-replaced-toggle">
+          <input id="memShowSuperseded" type="checkbox" role="switch" />
+          Show replaced memories
+        </label>
+        <button id="memAddBtn" class="btn-primary mem-add-btn" type="submit">Add memory</button>
+      </div>
+    </form>
+
+    <input id="memSearch" class="mem-input mem-search" type="search" placeholder="Search memories…" aria-label="Search memories" />
+    <p id="memCount" class="adv-hint mem-count" role="status">No memories yet</p>
+    <ul id="memList" class="mem-list" aria-label="Your memories"></ul>
+    <p id="memEmpty" class="adv-hint mem-empty" hidden>Nothing here yet.</p>
+    <div id="memError" class="gate-error" role="alert" hidden></div>
+
+    <div class="mem-footer">
+      <button id="memPurge" class="btn-ghost" type="button">Forget replaced memories</button>
+      <button id="memDone" class="btn-primary" type="button">Done</button>
+    </div>
+    <button id="memClose" class="dl-x" type="button" aria-label="Close">&times;</button>
   </div>
 </div>
 

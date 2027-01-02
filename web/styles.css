@@ -2192,3 +2192,77 @@ body.voice-mode .composer-wrap { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .voice-mic-badge[data-on="true"] .voice-mic-dot { animation: none; }
 }
+
+/* ---- memories manager (Screen I companion) ---- */
+.mem-overlay {
+  background: color-mix(in srgb, var(--paper) 62%, transparent);
+  backdrop-filter: blur(3px);
+}
+.mem-card {
+  position: relative;
+  width: 100%; max-width: 560px;
+  max-height: min(88vh, 760px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-dialog);
+  box-shadow: var(--shadow-pop);
+  padding: 28px;
+  text-align: left;
+  animation: fade-in var(--t-dialog) ease-out;
+}
+.mem-add { display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
+.mem-input {
+  width: 100%; box-sizing: border-box;
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--line);
+  color: var(--ink); font-family: var(--font-ui); font-size: var(--fs-ui);
+  transition: border-color var(--t-hover) var(--ease), box-shadow var(--t-hover) var(--ease);
+  resize: vertical;
+}
+.mem-input::placeholder { color: var(--faint); }
+.mem-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+.mem-add-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mem-replaced-toggle { font-size: 13px; color: var(--muted); }
+.mem-replaced-toggle input { accent-color: var(--accent); }
+.mem-add-btn { min-width: 132px; }
+
+.mem-search { margin-bottom: 10px; }
+.mem-count { margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+.mem-empty { text-align: center; padding: 18px 0 8px; }
+
+.mem-list { list-style: none; display: flex; flex-direction: column; gap: 10px; margin: 0 0 14px; }
+.mem-entry {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 12px 12px 12px 14px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--line);
+}
+.mem-entry[data-status="superseded"] { opacity: 0.6; }
+.mem-entry-main { flex: 1; min-width: 0; }
+.mem-entry-text { font-size: var(--fs-ui); line-height: 1.55; color: var(--ink); overflow-wrap: anywhere; }
+.mem-entry-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.mem-tag {
+  display: inline-flex; align-items: center;
+  padding: 2px 9px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 11px; font-weight: 600; letter-spacing: 0.01em;
+}
+.mem-updated { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.mem-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 9px; border-radius: 999px;
+  background: var(--active); color: var(--muted);
+  font-size: 11px; font-weight: 600;
+}
+.mem-entry-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.mem-entry-actions .icon-btn-sm { width: 32px; height: 32px; }
+.mem-forget.is-confirming { background: var(--error-soft, color-mix(in srgb, var(--error) 12%, transparent)); color: var(--error, #b00020); }
+
+.mem-edit { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.mem-edit[hidden] { display: none; }
+.mem-edit-row { display: flex; justify-content: flex-end; gap: 8px; }
+
+.mem-footer { display: flex; flex-direction: column; gap: 8px; }
+.mem-footer .btn-ghost, .mem-footer .btn-primary { width: 100%; }
+#memError { text-align: center; margin-bottom: 8px; }
+

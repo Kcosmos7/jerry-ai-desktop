@@ -3864,6 +3864,275 @@
     }
   }
 
+  /* ---- persistent memories (Screen I companion) ---- */
+
+  // The loaded list stays in memory between renders; mutations re-fetch
+  // from the backend (source of truth) instead of patching locally.
+  let memories = [];
+  let memQuery = "";
+  let memShowSuperseded = false;
+  let memForgetArmed = null;
+  let memForgetTimer = null;
+  let memPurgeArmed = false;
+  let memPurgeTimer = null;
+
+  function memParseTagsInput(value) {
+    return String(value || "")
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+      .slice(0, 16);
+  }
+
+  function memFormatDate(ms) {
+    try {
+      return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(
+        new Date(ms)
+      );
+    } catch {
+      return "";
+    }
+  }
+
+  function memVisibleEntries() {
+    const query = memQuery.trim().toLowerCase();
+    const terms = query.split(/\s+/).filter(Boolean);
+    return memories.filter((entry) => {
+      if (!memShowSuperseded && entry.status !== "active") return false;
+      if (!terms.length) return true;
+      const haystack = `${entry.text} ${(entry.tags || []).join(" ")}`.toLowerCase();
+      return terms.some((term) => haystack.includes(term));
+    });
+  }
+
+  function memUpdateCount() {
+    const active = memories.filter((entry) => entry.status === "active").length;
+    const superseded = memories.length - active;
+    $("memCount").textContent =
+      memories.length === 0
+        ? "No memories yet"
+        : `${active} ${active === 1 ? "memory" : "memories"}` +
+          (superseded ? ` · ${superseded} replaced` : "");
+  }
+
+  const MEM_ICONS = {
+    edit: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4Z"/></svg>',
+    replace:
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 16V4"/><path d="M4 13l3 3 3-3"/><path d="M17 8v12"/><path d="M14 11l3-3 3 3"/></svg>',
+    forget:
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1.2 14a2 2 0 0 0 2 1.8h5.6a2 2 0 0 0 2-1.8L18 7"/></svg>',
+  };
+
+  function memClearForgetArm() {
+    memForgetArmed = null;
+    if (memForgetTimer) clearTimeout(memForgetTimer);
+    memForgetTimer = null;
+    for (const button of document.querySelectorAll('#memList [data-act="forget"]')) {
+      button.classList.remove("is-confirming");
+      button.setAttribute("aria-label", "Forget this memory");
+      button.title = "Forget";
+    }
+  }
+
+  function memClearPurgeArm() {
+    memPurgeArmed = false;
+    if (memPurgeTimer) clearTimeout(memPurgeTimer);
+    memPurgeTimer = null;
+    const button = $("memPurge");
+    button.classList.remove("is-confirming");
+    button.textContent = "Forget replaced memories";
+  }
+
+  function memShowError(message) {
+    const error = $("memError");
+    error.textContent = message;
+    error.hidden = false;
+  }
+
+  function memClearError() {
+    $("memError").hidden = true;
+  }
+
+  function memMakeButton(act, icon, label, extraClass) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `icon-btn-sm ${extraClass || ""}`.trim();
+    button.dataset.act = act;
+    button.innerHTML = MEM_ICONS[act] || icon || "";
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    return button;
+  }
+
+  function memBuildEntry(entry) {
+    const item = document.createElement("li");
+    item.className = "mem-entry";
+    item.dataset.status = entry.status;
+    item.dataset.id = entry.id;
+
+    const main = document.createElement("div");
+    main.className = "mem-entry-main";
+
+    const text = document.createElement("p");
+    text.className = "mem-entry-text";
+    text.textContent = entry.text;
+    main.appendChild(text);
+
+    const meta = document.createElement("div");
+    meta.className = "mem-entry-meta";
+    for (const tag of entry.tags || []) {
+      const chip = document.createElement("span");
+      chip.className = "mem-tag";
+      chip.textContent = tag;
+      meta.appendChild(chip);
+    }
+    const updated = document.createElement("span");
+    updated.className = "mem-updated";
+    updated.textContent = `Updated ${memFormatDate(entry.updated_at_ms)}`;
+    meta.appendChild(updated);
+    if (entry.status === "superseded") {
+      const badge = document.createElement("span");
+      badge.className = "mem-badge";
+      badge.textContent = "Replaced";
+      meta.appendChild(badge);
+    }
+    main.appendChild(meta);
+    item.appendChild(main);
+
+    const actions = document.createElement("div");
+    actions.className = "mem-entry-actions";
+    if (entry.status === "active") {
+      actions.appendChild(memMakeButton("edit", null, "Edit this memory"));
+      actions.appendChild(memMakeButton("replace", null, "Replace with a newer fact"));
+    }
+    actions.appendChild(memMakeButton("forget", null, "Forget this memory", "mem-forget"));
+    item.appendChild(actions);
+
+    // Inline edit / replace form (shared, mode decides the command).
+    const edit = document.createElement("div");
+    edit.className = "mem-edit";
+    edit.hidden = true;
+    edit.innerHTML = `
+      <textarea class="mem-input mem-edit-text" rows="2" maxlength="4000" aria-label="Memory text"></textarea>
+      <input class="mem-input mem-edit-tags" type="text" maxlength="300" placeholder="Tags, comma separated" aria-label="Tags" />
+      <div class="mem-edit-row">
+        <button type="button" class="btn-ghost mem-edit-cancel">Cancel</button>
+        <button type="button" class="btn-primary mem-edit-save">Save</button>
+      </div>`;
+    item.appendChild(edit);
+
+    return item;
+  }
+
+  function renderMemories() {
+    const list = $("memList");
+    list.textContent = "";
+    const visible = memVisibleEntries();
+    $("memEmpty").hidden = visible.length !== 0;
+    $("memEmpty").textContent = memQuery.trim()
+      ? "No memories match that search."
+      : "Jerry doesn't remember anything yet.";
+    for (const entry of visible) {
+      list.appendChild(memBuildEntry(entry));
+    }
+    memUpdateCount();
+  }
+
+  async function reloadMemories() {
+    const list = await invoke("memory_list");
+    memories = Array.isArray(list && list.entries) ? list.entries : [];
+    renderMemories();
+  }
+
+  async function openMemory() {
+    memClearError();
+    memQuery = "";
+    $("memSearch").value = "";
+    $("memShowSuperseded").checked = memShowSuperseded;
+    syncSwitch($("memShowSuperseded"));
+    try {
+      await reloadMemories();
+    } catch (error) {
+      memShowError(typeof error === "string" ? error : "Jerry couldn't read his memories.");
+    }
+    // Memories open from the settings dialog; hide it while we're on top,
+    // exactly like the Advanced panel does.
+    $("genOverlay").hidden = true;
+    $("memOverlay").hidden = false;
+    $("memAddText").focus();
+  }
+
+  function closeMemory() {
+    $("memOverlay").hidden = true;
+    memClearForgetArm();
+    memClearPurgeArm();
+    openGeneral();
+    $("genMemoryOpen").focus();
+  }
+
+  async function memHandleAction(button) {
+    const item = button.closest(".mem-entry");
+    const id = item && item.dataset.id;
+    const entry = memories.find((candidate) => candidate.id === id);
+    if (!entry) return;
+    const act = button.dataset.act;
+
+    if (act === "edit" || act === "replace") {
+      const edit = item.querySelector(".mem-edit");
+      const textArea = item.querySelector(".mem-edit-text");
+      const tagsInput = item.querySelector(".mem-edit-tags");
+      const saveButton = item.querySelector(".mem-edit-save");
+      textArea.value = entry.text;
+      tagsInput.value = (entry.tags || []).join(", ");
+      saveButton.textContent = act === "replace" ? "Replace" : "Save";
+      edit.dataset.mode = act;
+      edit.hidden = false;
+      textArea.focus();
+      return;
+    }
+
+    if (act === "forget") {
+      if (memForgetArmed !== id) {
+        memClearForgetArm();
+        memForgetArmed = id;
+        button.classList.add("is-confirming");
+        button.setAttribute("aria-label", "Click again to forget this memory");
+        button.title = "Click again to forget";
+        memForgetTimer = setTimeout(memClearForgetArm, 4000);
+        return;
+      }
+      memClearForgetArm();
+      try {
+        await invoke("memory_delete", { id });
+        await reloadMemories();
+        toast("Memory forgotten.");
+      } catch (error) {
+        memShowError(typeof error === "string" ? error : "Jerry couldn't forget that memory.");
+      }
+    }
+  }
+
+  async function memSaveInlineEdit(edit) {
+    const item = edit.closest(".mem-entry");
+    const id = item && item.dataset.id;
+    const text = item.querySelector(".mem-edit-text").value;
+    const tags = memParseTagsInput(item.querySelector(".mem-edit-tags").value);
+    const mode = edit.dataset.mode || "edit";
+    memClearError();
+    try {
+      if (mode === "replace") {
+        await invoke("memory_supersede", { oldId: id, newText: text, newTags: tags });
+        toast("Memory replaced. The old one stays in the Replaced list.");
+      } else {
+        await invoke("memory_update", { id, text, tags });
+        toast("Memory updated.");
+      }
+      await reloadMemories();
+    } catch (error) {
+      memShowError(typeof error === "string" ? error : "Jerry couldn't save that memory.");
+    }
+  }
+
   // "Reset to recommended" in the Advanced panel: target context back to
   // the standing recommendation (first-run sizing, held to the
   // standing 20k–80k preferences), KV quality back to Auto, and the
@@ -4158,7 +4427,7 @@
   // Listed in DOM order: later surfaces paint above earlier ones, so the
   // last visible entry is the one the user is actually looking at.
   // Bare ids on purpose — $() is getElementById, not querySelector.
-  const MODAL_SELECTORS = ["gate", "wizard", "dlOverlay", "advOverlay", "genOverlay", "dashOverlay"];
+  const MODAL_SELECTORS = ["gate", "wizard", "dlOverlay", "advOverlay", "genOverlay", "memOverlay", "dashOverlay"];
 
   const FOCUSABLE_SELECTOR =
     'a[href], button:not([disabled]), input:not([disabled]), ' +
@@ -4359,6 +4628,89 @@
     $("genClose").addEventListener("click", closeGeneral);
     $("genOverlay").addEventListener("click", (event) => {
       if (event.target === $("genOverlay")) closeGeneral();
+    });
+    $("genMemoryOpen").addEventListener("click", () => {
+      void openMemory();
+    });
+    $("memDone").addEventListener("click", closeMemory);
+    $("memClose").addEventListener("click", closeMemory);
+    $("memOverlay").addEventListener("click", (event) => {
+      if (event.target === $("memOverlay")) closeMemory();
+    });
+    $("memSearch").addEventListener("input", () => {
+      memQuery = $("memSearch").value;
+      memClearForgetArm();
+      renderMemories();
+    });
+    $("memShowSuperseded").addEventListener("change", () => {
+      memShowSuperseded = $("memShowSuperseded").checked;
+      syncSwitch($("memShowSuperseded"));
+      renderMemories();
+    });
+    $("memAddForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void (async () => {
+        const text = $("memAddText").value;
+        const tags = memParseTagsInput($("memAddTags").value);
+        memClearError();
+        try {
+          await invoke("memory_add", { text, tags, supersedes: null });
+          $("memAddText").value = "";
+          $("memAddTags").value = "";
+          await reloadMemories();
+          toast("Memory added.");
+        } catch (error) {
+          memShowError(typeof error === "string" ? error : "Jerry couldn't add that memory.");
+        }
+      })();
+    });
+    $("memList").addEventListener("click", (event) => {
+      const save = event.target.closest(".mem-edit-save");
+      if (save) {
+        void memSaveInlineEdit(save.closest(".mem-edit"));
+        return;
+      }
+      const cancel = event.target.closest(".mem-edit-cancel");
+      if (cancel) {
+        cancel.closest(".mem-edit").hidden = true;
+        memClearError();
+        return;
+      }
+      const button = event.target.closest("[data-act]");
+      if (!button) return;
+      if (button.closest(".mem-edit")) return;
+      void memHandleAction(button);
+    });
+    $("memPurge").addEventListener("click", () => {
+      void (async () => {
+        const button = $("memPurge");
+        const superseded = memories.filter((entry) => entry.status === "superseded").length;
+        if (!memPurgeArmed) {
+          if (superseded === 0) {
+            toast("No replaced memories to forget.");
+            return;
+          }
+          memPurgeArmed = true;
+          button.classList.add("is-confirming");
+          button.textContent = `Click again to forget ${superseded} replaced ${superseded === 1 ? "memory" : "memories"}`;
+          memPurgeTimer = setTimeout(memClearPurgeArm, 4000);
+          return;
+        }
+        memClearPurgeArm();
+        try {
+          const forgotten = await invoke("memory_purge_superseded");
+          await reloadMemories();
+          toast(
+            forgotten === 0
+              ? "No replaced memories to forget."
+              : `Forgot ${forgotten} replaced ${forgotten === 1 ? "memory" : "memories"}.`
+          );
+        } catch (error) {
+          memShowError(
+            typeof error === "string" ? error : "Jerry couldn't forget the replaced memories."
+          );
+        }
+      })();
     });
     $("advReset").addEventListener("click", resetAdvanced);
     $("advDashBtn").addEventListener("click", openAdvancedDashboard);
@@ -4636,6 +4988,8 @@
           closeAdvancedDashboard();
         } else if (!$("genOverlay").hidden) {
           closeGeneral();
+        } else if (!$("memOverlay").hidden) {
+          closeMemory();
         } else if (!$("advOverlay").hidden) {
           closeAdvanced();
         } else if (!$("dlOverlay").hidden && $("dlProgressView").hidden) {
@@ -4663,7 +5017,7 @@
       // own check because e.key is "," on this combo, not a letter.
       if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key === ",") {
         event.preventDefault();
-        if ($("genOverlay").hidden) openGeneral();
+        if ($("genOverlay").hidden && $("memOverlay").hidden) openGeneral();
       }
       if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
         event.preventDefault();
@@ -4762,6 +5116,11 @@
     let passcodeHash = saved ? saved.passcodeHash : null;
     let counter = saved ? saved.counter : 0;
     const conversations = new Map(saved ? saved.conversations : []);
+    // Preview-only mirror of the real memories.jr store: same entry shape,
+    // same status lifecycle, persisted under the mock blob like everything
+    // else here.
+    const memories = Array.isArray(saved && saved.memories) ? saved.memories : [];
+
     const persist = () => {
       try {
         localStorage.setItem(
@@ -4772,6 +5131,7 @@
             passcodeHash,
             counter,
             conversations: Array.from(conversations.entries()),
+            memories,
           }),
         );
       } catch {
@@ -4803,6 +5163,160 @@
           .sort((a, b) => b.updated - a.updated),
         llama_ready: true,
       };
+    }
+
+    /* ---- mock persistent memory (mirrors src-tauri/src/memory.rs) ---- */
+
+    const MEMORY_TEXT_MAX = 4000;
+
+    function memNormalizeText(raw) {
+      const text = String(raw || "").trim();
+      if (!text) throw "A memory can't be empty.";
+      if ([...text].length > MEMORY_TEXT_MAX) {
+        throw `That memory is too long — keep it under ${MEMORY_TEXT_MAX} characters.`;
+      }
+      return text;
+    }
+
+    function memNormalizeTags(tags) {
+      const seen = new Set();
+      const out = [];
+      for (const raw of Array.isArray(tags) ? tags : []) {
+        const collapsed = String(raw || "").split(/\s+/).filter(Boolean).join(" ");
+        if (!collapsed) continue;
+        const tag = [...collapsed.toLowerCase()].slice(0, 64).join("");
+        if (seen.has(tag)) continue;
+        seen.add(tag);
+        out.push(tag);
+        if (out.length === 16) break;
+      }
+      return out;
+    }
+
+    const memTokenRuns = (text) =>
+      String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+
+    const memDuplicateKey = (text) => memTokenRuns(text).join(" ");
+
+    function memScore(entry, terms) {
+      if (!terms.length) return 0;
+      const textTokens = memTokenRuns(entry.text);
+      let score = 0;
+      for (const term of terms) {
+        const hits = textTokens.filter((token) => token === term).length;
+        score += Math.min(hits, 3);
+        if ((entry.tags || []).some((tag) => tag === term || tag.split(" ").includes(term))) {
+          score += 2;
+        }
+      }
+      return score;
+    }
+
+    const memStopWords = new Set([
+      "the", "a", "an", "to", "of", "and", "or", "is", "are", "was", "were", "be", "been",
+      "i", "me", "my", "you", "your", "it", "its", "that", "this", "for", "with", "on",
+      "in", "at", "by", "from", "as", "do", "does", "did", "about", "what", "who",
+    ]);
+
+    const memTokenize = (query) =>
+      String(query || "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t && !memStopWords.has(t));
+
+    function memSortEntries(entries) {
+      return [...entries].sort((a, b) => {
+        const rank = (a.status === "active" ? 0 : 1) - (b.status === "active" ? 0 : 1);
+        return rank !== 0 ? rank : b.updated_at_ms - a.updated_at_ms;
+      });
+    }
+
+    function memListImpl() {
+      const active = memories.filter((entry) => entry.status === "active").length;
+      return {
+        entries: memSortEntries(memories),
+        active,
+        superseded: memories.length - active,
+      };
+    }
+
+    function memAddImpl(text, tags, supersedes) {
+      const norm = memNormalizeText(text);
+      const key = memDuplicateKey(norm);
+      if (memories.some((entry) => entry.status === "active" && memDuplicateKey(entry.text) === key)) {
+        throw "Jerry already remembers that.";
+      }
+      let old = null;
+      if (supersedes) {
+        old = memories.find((entry) => entry.id === supersedes);
+        if (!old) throw "That memory could not be found.";
+        if (old.status !== "active") throw "That memory was already replaced.";
+      }
+      counter += 1;
+      const entry = {
+        id: "mem-" + counter + "-" + Math.random().toString(16).slice(2, 8),
+        text: norm,
+        tags: memNormalizeTags(tags),
+        created_at_ms: now(),
+        updated_at_ms: now(),
+        status: "active",
+        superseded_by: null,
+      };
+      memories.push(entry);
+      if (old) {
+        old.status = "superseded";
+        old.superseded_by = entry.id;
+        old.updated_at_ms = now();
+      }
+      persist();
+      return entry;
+    }
+
+    function memUpdateImpl(id, text, tags) {
+      const norm = memNormalizeText(text);
+      const key = memDuplicateKey(norm);
+      const entry = memories.find((candidate) => candidate.id === id);
+      if (!entry) throw "That memory could not be found.";
+      if (entry.status !== "active") {
+        throw "That memory was already replaced — edit the newer one instead.";
+      }
+      if (memories.some((candidate) => candidate.status === "active" && candidate.id !== id && memDuplicateKey(candidate.text) === key)) {
+        throw "Jerry already remembers that.";
+      }
+      entry.text = norm;
+      entry.tags = memNormalizeTags(tags);
+      entry.updated_at_ms = now();
+      persist();
+      return entry;
+    }
+
+    function memDeleteImpl(id) {
+      const index = memories.findIndex((entry) => entry.id === id);
+      if (index === -1) throw "That memory is already gone.";
+      memories.splice(index, 1);
+      for (const entry of memories) {
+        if (entry.superseded_by === id) entry.superseded_by = null;
+      }
+      persist();
+      return null;
+    }
+
+    function memSearchImpl(query, limit) {
+      const cap = Math.min(20, Math.max(1, Number(limit) || 3));
+      const terms = memTokenize(query);
+      return memories
+        .filter((entry) => entry.status === "active")
+        .map((entry) => ({ entry, score: memScore(entry, terms) }))
+        .filter((hit) => hit.score >= 1)
+        .sort((a, b) => (b.score - a.score) || (b.entry.updated_at_ms - a.entry.updated_at_ms))
+        .slice(0, cap);
+    }
+
+    function memPurgeImpl() {
+      const before = memories.length;
+      for (let index = memories.length - 1; index >= 0; index -= 1) {
+        if (memories[index].status === "superseded") memories.splice(index, 1);
+      }
+      const purged = before - memories.length;
+      if (purged > 0) persist();
+      return purged;
     }
 
     // ---- stats sidebar preview: a fake engine ticking into the UI ----
@@ -5153,6 +5667,20 @@
             tickStats();
             return undefined;
           }
+          case "memory_list":
+            return memListImpl();
+          case "memory_add":
+            return memAddImpl(args.text, args.tags, args.supersedes || null);
+          case "memory_update":
+            return memUpdateImpl(args.id, args.text, args.tags);
+          case "memory_delete":
+            return memDeleteImpl(args.id);
+          case "memory_supersede":
+            return memAddImpl(args.newText, args.newTags, args.oldId);
+          case "memory_search":
+            return memSearchImpl(args.query, args.limit);
+          case "memory_purge_superseded":
+            return memPurgeImpl();
           case "get_advanced": {
             // Mirror the real backend: the first read computes and persists
             // a plausible RAM-derived target instead of leaving it null.
