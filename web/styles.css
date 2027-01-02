@@ -1834,14 +1834,23 @@ body.voice-mode .composer-wrap { display: none; }
   text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted);
   margin: 0 0 6px; flex: 0 0 auto;
 }
-.vs-info, .vs-condensing, .vs-notes {
+.vs-info, .vs-condensing, .vs-notes, .vs-answer {
   font-family: var(--font-ui); font-size: 13px; line-height: 1.55;
   color: var(--text-2); margin: 0;
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.vs-info[hidden], .vs-condensing[hidden] { display: none; }
+.vs-info[hidden], .vs-condensing[hidden], .vs-answer[hidden], .vs-notes[hidden] { display: none; }
 .vs-info { overflow-y: auto; flex: 1; min-height: 0; }
 .vs-condensing { overflow-y: auto; flex: 1; min-height: 0; color: var(--text); }
+/* The condense conversation's thinking: muted, italic, capped so a long
+   reasoning streak never squeezes the notes it is writing. */
+.vs-reasoning {
+  font-family: var(--font-ui); font-size: 12.5px; line-height: 1.5;
+  color: var(--text-muted); font-style: italic; margin: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  overflow-y: auto; flex: 0 1 auto; max-height: 42%; min-height: 0;
+}
+.vs-reasoning[hidden] { display: none; }
 
 .vs-results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .vs-results[hidden] { display: none; }
@@ -1910,6 +1919,30 @@ body.voice-mode .composer-wrap { display: none; }
   padding: 14px 16px; min-height: 0;
 }
 .vs-notes { overflow-y: auto; flex: 1; min-height: 0; color: var(--text); }
+/* The merged pane is now the live answer: the main conversation's
+   reasoning sits muted above (capped + scrollable, same reasoning-first
+   order as the center panel), the exact answer streams below and owns
+   the remaining height. */
+.vs-answer-reasoning {
+  flex: 0 1 auto; max-height: 40%; min-height: 0;
+  overflow-y: auto; margin-bottom: 8px;
+}
+.vs-answer-reasoning[hidden] { display: none; }
+.vs-answer-reasoning .vs-label { margin-bottom: 4px; color: var(--text-muted); }
+.vs-answer-reasoning .vs-answer {
+  color: var(--text-muted); font-style: italic;
+  overflow: visible; flex: none;
+}
+.vs-answer { overflow-y: auto; flex: 1; min-height: 0; color: var(--text); }
+/* The merge is a smooth hand-off (split halves → one answer view), not
+   a jump cut. */
+.voice-search-pane[data-mode="merged"] .vs-merged {
+  animation: vs-merge-in 320ms var(--ease);
+}
+@keyframes vs-merge-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
 
 /* Narrow windows: the pane takes the lower half instead of squeezing
    the stage column. */

@@ -47,16 +47,27 @@
 
   /* ---- Search-details pane state ----
    * The pane follows one search cycle: query → split (results/page over
-   * info/condensing) → merged notes → auto-close. `searchDismissed`
-   * remembers a manual × for the rest of the cycle — late events from
-   * that search don't reopen it; the next `searching` event starts a
-   * fresh cycle and clears the flag. The close countdown only runs in
-   * the merged shape, and hovering the pane pauses it (the remaining
-   * time is kept, not reset). */
+   * info / condense-reasoning / notes) → merged live answer →
+   * auto-close. `searchDismissed` remembers a manual × for the rest of
+   * the cycle — late events from that search don't reopen it; the next
+   * `searching` event starts a fresh cycle and clears the flag. The
+   * close countdown only runs once the reply finished streaming
+   * (`answerDone`, armed at the `reply_done` event — the speaking
+   * state fires mid-stream, too early) and only in the merged shape;
+   * hovering the pane pauses it (the remaining time is kept, not
+   * reset). An interrupted turn never sends `reply_done` — the
+   * `listening` state arms it instead. */
   let searchPanelSecs = 2;
   let searchDismissed = false;
   let paneOpen = false;
   let notesShown = false;
+  let answerShown = false; // the merged pane is showing the live answer
+  let answerDone = false;  // the reply finished — the countdown may run
+  // Reasoning that streamed while the pane was still split: it may be
+  // the final stream's thinking (rendered when the merge happens) or a
+  // tool round's (dropped the moment the next tool event lands — that
+  // round turned out not to be the answer).
+  let pendingAnswerReasoning = "";
   let searchTimer = null;
   let searchTimerStartedAt = 0;
   let searchTimerRemaining = 0;
@@ -188,6 +199,12 @@
     clearSearchTimer();
     searchTimerRemaining = searchPanelSecs * 1000;
     searchTimerStartedAt = Date.now();
+    // Already hovering (the pointer sat on the pane while the answer
+    // streamed): start paused — no mouseenter will fire to pause it,
+    // so schedule only when the pointer is elsewhere. mouseleave
+    // resumes with the full remaining time.
+    const pane = $("voiceSearchPane");
+    if (pane && pane.matches(":hover")) return;
     searchTimer = setTimeout(() => {
       searchTimer = null;
       closeSearchPane();
@@ -203,7 +220,9 @@
   }
 
   function resumeCloseTimer() {
-    if (searchTimer !== null || !paneOpen || !notesShown) return;
+    // The countdown exists only once the reply finished streaming —
+    // a hover that ends mid-generation must not open the gate early.
+    if (searchTimer !== null || !paneOpen || !notesShown || !answerDone) return;
     if (searchTimerRemaining <= 0) {
       closeSearchPane();
       return;
@@ -251,13 +270,30 @@
       info.hidden = true;
       info.textContent = "";
     }
+    const reasoning = $("voiceSearchReasoning");
+    if (reasoning) {
+      reasoning.hidden = true;
+      reasoning.textContent = "";
+    }
     const condensing = $("voiceSearchCondensing");
     if (condensing) {
       condensing.hidden = true;
       condensing.textContent = "";
     }
     const notes = $("voiceSearchNotes");
-    if (notes) notes.textContent = "";
+    if (notes) {
+      notes.textContent = "";
+      notes.hidden = true;
+    }
+    const answerBlock = $("voiceSearchAnswerReasoningBlock");
+    if (answerBlock) answerBlock.hidden = true;
+    const answerReasoning = $("voiceSearchAnswerReasoning");
+    if (answerReasoning) answerReasoning.textContent = "";
+    const answer = $("voiceSearchAnswer");
+    if (answer) {
+      answer.textContent = "";
+      answer.hidden = true;
+    }
     const label = $("voiceSearchBottomLabel");
     if (label) label.textContent = "Sent to Jerry";
   }
@@ -268,6 +304,9 @@
     if (!pane || !stage) return;
     searchDismissed = false;
     notesShown = false;
+    answerShown = false;
+    answerDone = false;
+    pendingAnswerReasoning = "";
     clearSearchTimer();
     if (searchHideTimer !== null) {
       clearTimeout(searchHideTimer);
@@ -307,34 +346,107 @@
     }
   }
 
+  // Fallback merge: the reply reached speech without a single streamed
+  // token landing here (or the answer view never opened) — show
+  // whatever the lower half already holds (the exact text the model
+  // was given, or the notes). The close countdown is armed by
+  // finishSearchCycle, never here.
   function mergeSearchPane(finalText) {
     const pane = $("voiceSearchPane");
     if (!pane || searchDismissed) return;
     pane.dataset.mode = "merged";
     const title = $("voiceSearchTitle");
     if (title) title.textContent = "Notes Jerry is using";
+    const label = $("voiceSearchMergedLabel");
+    if (label) label.textContent = "Notes Jerry is using";
+    const answerBlock = $("voiceSearchAnswerReasoningBlock");
+    if (answerBlock) answerBlock.hidden = true;
+    const answerReasoning = $("voiceSearchAnswerReasoning");
+    if (answerReasoning) answerReasoning.textContent = "";
+    const answer = $("voiceSearchAnswer");
+    if (answer) {
+      answer.hidden = true;
+      answer.textContent = "";
+    }
     const notes = $("voiceSearchNotes");
     if (notes) {
+      notes.hidden = false;
       notes.textContent = finalText || "";
       notes.scrollTop = 0;
     }
     stopFrame();
     notesShown = true;
-    startCloseTimer();
+    answerShown = false;
   }
 
-  // If Jerry answers without a read (snippets-only), no SearchNotes
-  // event ever arrives: the pane merges into whatever the lower half
-  // already holds — the exact text the model was given, or the notes
-  // streamed so far.
+  // The main thread's stream has begun: the two halves become one live
+  // answer view — the conversation's reasoning muted above (any
+  // thinking stashed while split — the final stream's, never a tool
+  // round's, which the tool events already dropped), the exact answer
+  // below, streaming token by token beside the center panel.
+  function mergeSearchPaneForAnswer(reasoningText) {
+    const pane = $("voiceSearchPane");
+    if (!pane || searchDismissed || pane.dataset.mode !== "split") return;
+    pane.dataset.mode = "merged";
+    const title = $("voiceSearchTitle");
+    if (title) title.textContent = "Jerry's reply";
+    const label = $("voiceSearchMergedLabel");
+    if (label) label.textContent = "Jerry's reply";
+    const notes = $("voiceSearchNotes");
+    if (notes) {
+      notes.hidden = true;
+      notes.textContent = "";
+    }
+    const answerBlock = $("voiceSearchAnswerReasoningBlock");
+    const answerReasoning = $("voiceSearchAnswerReasoning");
+    if (answerReasoning) answerReasoning.textContent = reasoningText || "";
+    if (answerBlock) answerBlock.hidden = !reasoningText;
+    const answer = $("voiceSearchAnswer");
+    if (answer) {
+      answer.hidden = true;
+      answer.textContent = "";
+    }
+    stopFrame();
+    notesShown = true;
+    answerShown = true;
+  }
+
+  // Fallback: the pane reaches speech with its lower half still split
+  // (a snippets-only answer whose tokens never arrived here) — merge
+  // into whatever that half holds. Returns whether the pane now shows
+  // something worth reading.
   function mergeSearchPaneFromBottom() {
     const pane = $("voiceSearchPane");
-    if (!pane || !paneOpen || notesShown || pane.dataset.mode !== "split") return;
+    if (!pane || !paneOpen || notesShown) return true;
+    if (pane.dataset.mode !== "split") return pane.dataset.mode === "merged";
     const condensing = $("voiceSearchCondensing");
     const info = $("voiceSearchInfo");
     const text =
       (condensing && condensing.textContent) || (info && info.textContent) || "";
-    if (text) mergeSearchPane(text);
+    if (!text) return false;
+    mergeSearchPane(text);
+    return true;
+  }
+
+  // The reply finished streaming (the agent is speaking now): merge
+  // anything still split, then arm the auto-close countdown. This is
+  // the single place the countdown starts — the pane lives exactly as
+  // long as the user needs to read the answer.
+  function finishSearchCycle() {
+    if (!paneOpen || searchDismissed) return;
+    const pane = $("voiceSearchPane");
+    if (!pane) return;
+    const mode = pane.dataset.mode;
+    if (mode === "split" && !mergeSearchPaneFromBottom()) {
+      closeSearchPane(); // nothing worth showing — don't linger
+      return;
+    }
+    if (mode === "query") {
+      closeSearchPane(); // the search never produced anything to merge
+      return;
+    }
+    answerDone = true;
+    startCloseTimer();
   }
 
   function renderSearchResults(results) {
@@ -481,15 +593,24 @@
         } else if (event.state === "listening") {
           setPhase("listening");
           clearError();
+          // An interrupted turn (Esc mid-stream) never sends
+          // reply_done — the turn just ends. Close the cycle here if
+          // it is still open; the normal path already armed the
+          // countdown at reply_done and skips this.
+          if (paneOpen && !answerDone) finishSearchCycle();
         } else if (event.state === "thinking") {
           setPhase("thinking");
-          // A new turn: last turn's generation makes way for this one's.
+          // A new turn: last turn's generation makes way for this one's —
+          // and any pane still open belongs to the previous turn (its
+          // auto-close may not have fired yet), so it must never catch
+          // this turn's answer.
+          closeSearchPane();
           clearGeneration();
         } else if (event.state === "speaking") {
+          // Mid-stream: the first sentence started playing while the
+          // answer is still generating. Nothing to settle yet — the
+          // countdown arms at reply_done (stream complete).
           setPhase("speaking");
-          // Backstop: if Jerry started speaking with the pane still in
-          // its split shape (snippets-only answer), merge now.
-          mergeSearchPaneFromBottom();
         }
         break;
       }
@@ -523,6 +644,7 @@
         openSearchPane(event.query || "");
         break;
       case "search_results": {
+        pendingAnswerReasoning = "";
         if (searchDismissed) break;
         const pane = $("voiceSearchPane");
         if (pane) {
@@ -534,6 +656,7 @@
         break;
       }
       case "search_info": {
+        pendingAnswerReasoning = "";
         if (searchDismissed) break;
         const label = $("voiceSearchBottomLabel");
         if (label) label.textContent = "Sent to Jerry";
@@ -547,6 +670,9 @@
         break;
       }
       case "search_picked": {
+        // A tool round is executing — reasoning that streamed before
+        // it belonged to that round, not to the answer.
+        pendingAnswerReasoning = "";
         if (searchDismissed) break;
         const picked = new Set((event.indices || []).map((n) => String(n)));
         for (const item of document.querySelectorAll("#voiceSearchResults .vs-result")) {
@@ -560,9 +686,11 @@
         break;
       }
       case "search_page":
+        pendingAnswerReasoning = "";
         showSearchPage(event);
         break;
       case "search_condensing": {
+        pendingAnswerReasoning = "";
         if (searchDismissed) break;
         const pane = $("voiceSearchPane");
         if (pane) {
@@ -570,10 +698,24 @@
           const title = $("voiceSearchTitle");
           if (title) title.textContent = "Jerry is condensing the pages…";
         }
-        const label = $("voiceSearchBottomLabel");
-        if (label) label.textContent = "Condensing…";
         const info = $("voiceSearchInfo");
         if (info) info.hidden = true;
+        if (event.reasoning) {
+          // The condense conversation's own thinking, streamed live
+          // above the notes it is writing (the second generation
+          // panel) — muted and italic, like the center's reasoning.
+          const label = $("voiceSearchBottomLabel");
+          if (label) label.textContent = "Thinking…";
+          const reasoning = $("voiceSearchReasoning");
+          if (reasoning) {
+            reasoning.hidden = false;
+            reasoning.textContent += event.text || "";
+            reasoning.scrollTop = reasoning.scrollHeight;
+          }
+          break;
+        }
+        const label = $("voiceSearchBottomLabel");
+        if (label) label.textContent = "Condensing…";
         const condensing = $("voiceSearchCondensing");
         if (condensing) {
           condensing.hidden = false;
@@ -582,9 +724,25 @@
         }
         break;
       }
-      case "search_notes":
-        mergeSearchPane(event.text || "");
+      case "search_notes": {
+        // The tool round is complete: the exact notes are what the main
+        // model was handed — keep them in the lower half (filling it if
+        // the condense pass failed over to plain excerpts with no
+        // streamed deltas). The pane itself merges into the final
+        // answer when that stream begins; nothing closes yet.
+        pendingAnswerReasoning = "";
+        if (searchDismissed) break;
+        const label = $("voiceSearchBottomLabel");
+        if (label) label.textContent = "Notes ready — Jerry is writing the reply…";
+        const condensing = $("voiceSearchCondensing");
+        if (condensing && !condensing.textContent) {
+          const info = $("voiceSearchInfo");
+          if (info) info.hidden = true;
+          condensing.hidden = false;
+          condensing.textContent = event.text || "";
+        }
         break;
+      }
       case "reply":
         // The sentence-level reply event still arrives (wire contract),
         // but the generation panel is the stage's text view now — the
@@ -609,10 +767,50 @@
         } else {
           const el = $("voiceGenAnswerText");
           if (el) el.textContent += text;
-          // The answer itself means the search detail is finished: if
-          // the pane is still split (no read happened), merge it into
-          // the text Jerry was given and start the close countdown.
-          mergeSearchPaneFromBottom();
+        }
+        // The search pane is the second generation panel on a search
+        // turn. While the pane is split, REASONING is only stashed —
+        // it might be a tool round's thinking (dropped when that
+        // round's tool event lands) or the final stream's (rendered at
+        // the merge). PROSE proves the answer has begun: that first
+        // answer token merges the halves — reasoning first, then the
+        // exact answer — and every later token streams in beside the
+        // center panel.
+        if (paneOpen && !searchDismissed) {
+          const pane = $("voiceSearchPane");
+          const mode = pane ? pane.dataset.mode : "";
+          if (mode === "split") {
+            if (event.reasoning) {
+              pendingAnswerReasoning += text;
+            } else {
+              const stash = pendingAnswerReasoning;
+              pendingAnswerReasoning = "";
+              mergeSearchPaneForAnswer(stash);
+              const el = $("voiceSearchAnswer");
+              if (el && answerShown) {
+                el.hidden = false;
+                el.textContent += text;
+                el.scrollTop = el.scrollHeight;
+              }
+            }
+          } else if (mode === "merged" && answerShown) {
+            if (event.reasoning) {
+              const block = $("voiceSearchAnswerReasoningBlock");
+              const el = $("voiceSearchAnswerReasoning");
+              if (block) {
+                block.hidden = false;
+                el.textContent += text;
+                block.scrollTop = block.scrollHeight;
+              }
+            } else {
+              const el = $("voiceSearchAnswer");
+              if (el) {
+                el.hidden = false;
+                el.textContent += text;
+                el.scrollTop = el.scrollHeight;
+              }
+            }
+          }
         }
         // Follow the generation: keep the newest tokens visible while
         // streaming (the panel scrolls; the user can scroll up freely
@@ -623,8 +821,12 @@
         break;
       }
       case "reply_done":
-        // The text is complete; the orb keeps speaking until the
-        // state event says otherwise.
+        // The answer finished streaming (exactly once per turn, after
+        // the final stream — never after the SEARCH: divergence): the
+        // pane's close countdown starts now, and anything still split
+        // merges into what the lower half holds. The orb keeps
+        // speaking until the state event says otherwise.
+        finishSearchCycle();
         break;
       case "rms": {
         // Loudness drives the orb's pulse while Jerry speaks. Written

@@ -4915,7 +4915,8 @@
       // The full search-pane sequence, so the split view previews
       // offline: results → the exact text sent to Jerry → the pick →
       // the page (embed-refused, so the fallback text shows without a
-      // network) → condensing deltas → the merged notes.
+      // network) → the condense conversation thinking + writing → the
+      // final answer merging in over it.
       at(600, () =>
         send({
           event: "search_results",
@@ -4946,6 +4947,11 @@
             "Call read with result numbers for full pages, or answer directly if snippets suffice.",
         })
       );
+      // Round 2 of the tool loop: the model reasons about WHICH page
+      // to read. The pane holds it (split shape), then drops it —
+      // search_picked below proves it was a tool round's thinking,
+      // never the answer's.
+      at(300, () => sendGeneration("I should read the first result.", true));
       at(600, () => send({ event: "search_picked", indices: [1] }));
       at(500, () =>
         send({
@@ -4957,18 +4963,32 @@
           embed_refused: true,
         })
       );
-      at(700, () => send({ event: "search_condensing", text: "Berlin today: sunny intervals, " }));
+      // The condense conversation thinks first (reasoning: true), then
+      // writes its notes — the lower half's second generation panel.
+      at(700, () =>
+        send({
+          event: "search_condensing",
+          text: "The page gives current conditions and the day's forecast.",
+          reasoning: true,
+        })
+      );
+      at(350, () => send({ event: "search_condensing", text: "Berlin today: sunny intervals, " }));
       at(250, () => send({ event: "search_condensing", text: "high 8°C midday, 3°C tonight, light northerly wind." }));
-      at(500, () =>
+      at(400, () =>
         send({
           event: "search_notes",
           text: "Berlin today: sunny intervals throughout. High 8°C around midday, falling to 3°C tonight. Light northerly wind, humidity near 60%.",
         })
       );
-      at(900, () => send({ event: "state", state: "speaking" }));
-      at(300, () => {
+      // The final stream begins: its FIRST delta merges the pane into
+      // the live answer view (notes first, then the main thread's
+      // answer — the real backend's order), and the first sentence
+      // starts speech mid-stream. reply_done arms the auto-close.
+      at(600, () => {
+        sendGeneration("Sunny intervals, high near 8.", true);
         sendGeneration("It's a bright, crisp day —", false);
         send({ event: "reply", text: "It's a bright, crisp day —" });
+        send({ event: "state", state: "speaking" });
       });
       for (let i = 0; i < 16; i++) {
         at(60, () => send({ event: "rms", value: 0.2 + Math.random() * 0.5 }));

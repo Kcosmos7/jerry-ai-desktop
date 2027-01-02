@@ -108,10 +108,14 @@ pub enum VoiceAgentEvent {
     },
     /// One streamed piece of the page-condensation notes (the ephemeral
     /// conversation that turns fetched pages into dense notes).
-    SearchCondensing { text: String },
+    /// `reasoning` marks the condense conversation's own thinking tokens
+    /// — the stage shows them muted above the notes as they arrive.
+    SearchCondensing { text: String, reasoning: bool },
     /// The finished notes — byte-for-byte what the read tool result
-    /// carries back to the main model thread. The stage merges its two
-    /// halves into this single view, then auto-closes on its timer.
+    /// carries back to the main model thread. The stage keeps them in
+    /// its lower half as the exact context; the pane itself merges into
+    /// the final answer when the main thread's stream begins, and
+    /// auto-closes on its timer once the reply has finished.
     SearchNotes { text: String },
     /// One sentence of the reply (streaming cadence — speech-sized).
     Reply { text: String },
@@ -206,8 +210,10 @@ pub enum Signal {
         text: String,
         embed_refused: bool,
     },
-    /// One streamed piece of the condensation notes.
-    SearchCondensingDelta(String),
+    /// One streamed piece of the condensation notes — `reasoning` marks
+    /// the condense conversation's thinking (shown muted, above the
+    /// notes); `false` marks the notes themselves.
+    SearchCondensingDelta { text: String, reasoning: bool },
     /// The finished condensation notes (exactly what the read tool
     /// result carries to the main thread).
     SearchNotes(String),
@@ -1925,9 +1931,9 @@ async fn run(
                             }
                             Vec::new()
                         }
-                        Signal::SearchCondensingDelta(text) => {
+                        Signal::SearchCondensingDelta { text, reasoning } => {
                             if generating {
-                                (world.emit)(VoiceAgentEvent::SearchCondensing { text });
+                                (world.emit)(VoiceAgentEvent::SearchCondensing { text, reasoning });
                             }
                             Vec::new()
                         }
@@ -3025,13 +3031,24 @@ Organize the notes by page number. Plain text, no preamble.";
     let mut body = inference::chat_request(model, &messages);
     cap_tokens(&mut body, 900);
     // Streamed like a normal turn (telemetry included) — the deltas go
-    // to the stage's condensation view instead of to speech. Reasoning
-    // tokens stay sinkholed: the notes are answer text only.
+    // to the stage's condensation view instead of to speech. The
+    // conversation's own reasoning tokens ride along too: the stage
+    // shows them muted above the notes, so the user watches the
+    // condense model think before it writes.
     let sig = sig_tx.clone();
     let on_delta: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
-        let _ = sig.send(Signal::SearchCondensingDelta(text));
+        let _ = sig.send(Signal::SearchCondensingDelta {
+            text,
+            reasoning: false,
+        });
     });
-    let on_reasoning: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|_| {});
+    let sig = sig_tx.clone();
+    let on_reasoning: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text: String| {
+        let _ = sig.send(Signal::SearchCondensingDelta {
+            text,
+            reasoning: true,
+        });
+    });
     match stream_with_deltas(port, &body, cancel, &on_delta, &on_reasoning, state).await {
         Ok(streamed) if !streamed.cancelled && !streamed.text.trim().is_empty() => streamed.text,
         _ => fallback(),
@@ -4583,10 +4600,19 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&VoiceAgentEvent::SearchCondensing {
-                text: "Cats are…".to_string()
+                text: "Cats are…".to_string(),
+                reasoning: false,
             })
             .unwrap(),
-            r#"{"event":"search_condensing","text":"Cats are…"}"#
+            r#"{"event":"search_condensing","text":"Cats are…","reasoning":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VoiceAgentEvent::SearchCondensing {
+                text: "Looking at the pages…".to_string(),
+                reasoning: true,
+            })
+            .unwrap(),
+            r#"{"event":"search_condensing","text":"Looking at the pages…","reasoning":true}"#
         );
         assert_eq!(
             serde_json::to_string(&VoiceAgentEvent::SearchNotes {

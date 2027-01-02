@@ -285,13 +285,25 @@
         <div class="vs-bottom">
           <p id="voiceSearchBottomLabel" class="vs-label">Sent to Jerry</p>
           <p id="voiceSearchInfo" class="vs-info" hidden></p>
+          <!-- The condense conversation's own thinking, streamed live
+               above the notes it is writing (second generation panel). -->
+          <p id="voiceSearchReasoning" class="vs-reasoning" hidden></p>
           <p id="voiceSearchCondensing" class="vs-condensing" hidden></p>
         </div>
       </div>
 
       <div class="vs-merged">
-        <p class="vs-label">Notes Jerry is using</p>
-        <p id="voiceSearchNotes" class="vs-notes"></p>
+        <p class="vs-label" id="voiceSearchMergedLabel">Jerry's reply</p>
+        <!-- The main conversation's generation, streamed live once the
+             pane merges: reasoning muted above, the exact answer below.
+             `#voiceSearchNotes` is the fallback content for the rare
+             turn that speaks without any streamed token. -->
+        <div id="voiceSearchAnswerReasoningBlock" class="vs-answer-reasoning" hidden>
+          <p class="vs-label">Reasoning</p>
+          <p id="voiceSearchAnswerReasoning" class="vs-answer"></p>
+        </div>
+        <p id="voiceSearchAnswer" class="vs-answer" hidden></p>
+        <p id="voiceSearchNotes" class="vs-notes" hidden></p>
       </div>
     </aside>
     </div>
