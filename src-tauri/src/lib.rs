@@ -2,6 +2,7 @@ mod crypto;
 mod download;
 mod inference;
 mod llama;
+mod memory;
 #[cfg(test)]
 mod palette;
 mod search;
@@ -50,6 +51,9 @@ pub struct AppState {
     history: Mutex<VecDeque<telemetry::RequestRecord>>,
     /// Set by `stop_generation` to cut the in-flight chat stream short.
     generation_cancel: AtomicBool,
+    /// Serializes read-modify-write on memories.jr so concurrent commands
+    /// can't interleave a load with another command's save.
+    memory_lock: Mutex<()>,
     /// The running Voice Agent, if any. One at a time: `start_voice_agent`
     /// reserves the slot, `stop_voice_agent` takes it and sends the
     /// runner's Stop command.
@@ -71,6 +75,12 @@ impl AppState {
             .map_err(|_| "Jerry's internal state hiccuped. Please try again.".to_string())?;
         *guard = Some(key);
         Ok(())
+    }
+
+    fn lock_memory(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.memory_lock
+            .lock()
+            .map_err(|_| "Jerry's memory is busy. Please try again.".to_string())
     }
 
     fn llama_ready(&self) -> bool {
@@ -413,7 +423,37 @@ async fn run_chat_reply_loaded(
             },
         ));
     }
-    let body = inference::chat_request(&model, &history.messages);
+    // Persistent memory: recall a few memories relevant to the latest user
+    // message and slip them in as an ephemeral system message for THIS
+    // request only — never persisted, gone with the response. Zero hits (or
+    // a recall failure) leaves the request byte-identical to one without
+    // memory; it can never break a reply.
+    let mut request_messages = history.messages.clone();
+    let query = history
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone());
+    if let Some(query) = query {
+        match memory::MemoryStore::new(state.store.data_dir.clone()).recall_for_prompt(
+            key,
+            &query,
+            memory::RECALL_DEFAULT_LIMIT,
+        ) {
+            Ok(Some(block)) => request_messages.insert(
+                0,
+                store::Message {
+                    role: "system".to_string(),
+                    content: block,
+                    ts: 0,
+                },
+            ),
+            Ok(None) => {}
+            Err(error) => eprintln!("memory: recall failed (continuing without it): {error}"),
+        }
+    }
+    let body = inference::chat_request(&model, &request_messages);
     let streamed = inference::stream_chat(port, &body, channel, &state.generation_cancel).await?;
     if streamed.cancelled {
         // Stopped. A normal send keeps whatever arrived — there is
@@ -790,6 +830,105 @@ fn save_advanced(
         target_ctx: config.target_ctx,
         condense_max_tokens,
     })
+}
+
+/* ---- memory ------------------------------------------------------------
+ * Jerry's persistent memory: a single Keystone-v1-encrypted memories.jr at
+ * the data-dir root. Entries are indexed (id / tags / active↔superseded);
+ * embeddings are derived data and never persisted — see memory.rs's module
+ * docs. Exact JSON shapes (snake_case, so the frontend can wire a mock):
+ *
+ *   MemoryEntry {
+ *     "id": "uuid-v4",
+ *     "text": "Prefers dark mode.",
+ *     "tags": ["preferences"],
+ *     "created_at_ms": 1797742361000,
+ *     "updated_at_ms": 1797742361000,
+ *     "status": "active" | "superseded",
+ *     "superseded_by": "uuid-v4" | null     (absent when active)
+ *   }
+ *   MemoryList { "entries": [MemoryEntry], "active": 3, "superseded": 1 }
+ *   MemoryHit  { "entry": MemoryEntry, "score": 4.0 }
+ *
+ * Every command gates on the app being unlocked and serializes against the
+ * memory lock; every error is plain language.
+ * ------------------------------------------------------------------------ */
+
+#[tauri::command]
+fn memory_list(state: State<'_, AppState>) -> Result<memory::MemoryList, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).list(&key)
+}
+
+#[tauri::command]
+fn memory_add(
+    state: State<'_, AppState>,
+    text: String,
+    tags: Vec<String>,
+    supersedes: Option<String>,
+) -> Result<memory::MemoryEntry, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).add(
+        &key,
+        &text,
+        &tags,
+        supersedes.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn memory_update(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    tags: Vec<String>,
+) -> Result<memory::MemoryEntry, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).update(&key, &id, &text, &tags)
+}
+
+#[tauri::command]
+fn memory_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).delete(&key, &id)
+}
+
+/// Supersede `old_id` — add a replacement memory and mark the old one
+/// superseded, atomically, in the same write.
+#[tauri::command]
+fn memory_supersede(
+    state: State<'_, AppState>,
+    old_id: String,
+    new_text: String,
+    new_tags: Vec<String>,
+) -> Result<memory::MemoryEntry, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone())
+        .supersede(&key, &old_id, &new_text, &new_tags)
+}
+
+#[tauri::command]
+fn memory_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<memory::MemoryHit>, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).search(&key, &query, limit.unwrap_or(3))
+}
+
+/// Hard-forget every superseded entry. Returns how many were forgotten.
+#[tauri::command]
+fn memory_purge_superseded(state: State<'_, AppState>) -> Result<u64, String> {
+    let key = state.unlocked_key()?;
+    let _guard = state.lock_memory()?;
+    memory::MemoryStore::new(state.store.data_dir.clone()).purge_superseded(&key)
 }
 
 /// The preferences behind the settings screens (web search, performance
@@ -1442,6 +1581,7 @@ pub fn run() {
                 stats_started: AtomicBool::new(false),
                 history: Mutex::new(VecDeque::new()),
                 generation_cancel: AtomicBool::new(false),
+                memory_lock: Mutex::new(()),
                 voice_agent: Mutex::new(None),
             });
             Ok(())
@@ -1466,6 +1606,13 @@ pub fn run() {
             get_advanced,
             save_advanced,
             reset_advanced,
+            memory_list,
+            memory_add,
+            memory_update,
+            memory_delete,
+            memory_supersede,
+            memory_search,
+            memory_purge_superseded,
             get_settings,
             save_settings,
             get_telemetry,

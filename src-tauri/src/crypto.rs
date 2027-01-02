@@ -17,6 +17,17 @@
 //!   45      N      ciphertext (encrypted padded JSON)
 //!   45+N    16     Poly1305 tag
 //!   AAD = bytes [0..21] (magic + version + conv_uuid).
+//!   (Bound as AEAD associated data by the envelope variant only; the
+//!   conversation path documents it but does not yet pass it.)
+//!
+//! ENVELOPE VARIANT (`encrypt_envelope` / `decrypt_envelope`)
+//! ==========================================================
+//! Byte-identical layout, the same five roles (Role 2, with the file's own
+//! random UUID v4 mixed into the HKDF info), the same Role 4 padding —
+//! but the 21-byte header IS passed as the AEAD associated data, so the
+//! magic/version/uuid are cryptographically bound to the ciphertext rather
+//! than checked after the fact. Used by memories.jr.
+//! (The conversation path predates the AAD binding and is untouched.)
 //!
 //! PLAINTEXT FORMAT (before encryption)
 //! ====================================
@@ -38,7 +49,7 @@
 //! HKDF INFO STRINGS (exact, versioned)
 //! ====================================
 //!   "jerry-keystone-v1:suite"              → Role 1 (suite version tag)
-//!   "jerry-keystone-v1:conv-key" || uuid   → Role 2 (per-conversation AEAD key)
+//!   "jerry-keystone-v1:conv-key" || uuid   → Role 2 (per-file AEAD key)
 //!   "jerry-keystone-v1:padding-policy"     → Role 3 (padding bucket size selector)
 //!   "jerry-keystone-v1:padding-volume"     → Role 4 (padding byte count 0..4096)
 //!   "jerry-keystone-v1:kdf-cost"           → Role 5 (Argon2id cost calibration)
@@ -576,13 +587,16 @@ pub fn verify_passcode(
     Ok(master)
 }
 
-/// Encrypt a conversation payload.
-pub fn encrypt_conversation(
+/// Pad, seal, and package a plaintext payload. `bind_header` selects
+/// between the conversation encryption (header checked after the fact)
+/// and the envelope variant (header passed as AEAD associated data).
+fn seal_envelope(
     master: &MasterKey,
     uuid: &Uuid,
     json: &[u8],
+    bind_header: bool,
 ) -> Result<Vec<u8>, CryptoError> {
-    // Derive per-conversation AEAD key (Role 2).
+    // Derive the per-file AEAD key (Role 2, uuid mixed into the HKDF info).
     let conv_key = derive_role(master, Role::ConvKey, Some(uuid));
     let cipher = XChaCha20Poly1305::new_from_slice(&conv_key)?;
 
@@ -605,37 +619,79 @@ pub fn encrypt_conversation(
     plaintext.extend_from_slice(&padding);
     plaintext.extend_from_slice(&(volume as u32).to_le_bytes());
 
-    // Encrypt.
-    let ciphertext = cipher
-        .encrypt(&nonce, plaintext.as_ref())
-        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+    // Build the 21-byte header first: it is the AEAD associated data for
+    // the envelope variant (and AAD only — conversation output is
+    // byte-identical to before this refactor).
+    let mut header = Vec::with_capacity(HEADER_SIZE);
+    header.extend_from_slice(JKST_MAGIC);
+    header.push(FORMAT_VERSION);
+    header.extend_from_slice(uuid.as_bytes());
 
-    // Build file format: magic + version + uuid + nonce + ciphertext + tag
+    // Encrypt.
+    let ciphertext = if bind_header {
+        cipher
+            .encrypt(
+                &nonce,
+                chacha20poly1305::aead::Payload {
+                    msg: plaintext.as_ref(),
+                    aad: header.as_ref(),
+                },
+            )
+            .map_err(|e| CryptoError::Aead(e.to_string()))?
+    } else {
+        cipher
+            .encrypt(&nonce, plaintext.as_ref())
+            .map_err(|e| CryptoError::Aead(e.to_string()))?
+    };
+
+    // File format: magic + version + uuid + nonce + ciphertext || tag
     let mut output = Vec::with_capacity(HEADER_SIZE + NONCE_SIZE + ciphertext.len());
-    output.extend_from_slice(JKST_MAGIC);
-    output.push(FORMAT_VERSION);
-    output.extend_from_slice(uuid.as_bytes());
+    output.extend_from_slice(&header);
     output.extend_from_slice(nonce.as_ref());
     output.extend_from_slice(&ciphertext);
 
     Ok(output)
 }
 
-/// Decrypt a conversation payload.
-pub fn decrypt_conversation(
+/// Encrypt a conversation payload.
+pub fn encrypt_conversation(
     master: &MasterKey,
     uuid: &Uuid,
-    data: &[u8],
+    json: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
+    seal_envelope(master, uuid, json, false)
+}
+
+/// Encrypt a payload with Keystone v1's envelope variant: identical bytes
+/// on disk, but the header is bound as AEAD associated data. Used by
+/// memories.jr; the conversation path stays on `encrypt_conversation`.
+pub fn encrypt_envelope(
+    master: &MasterKey,
+    uuid: &Uuid,
+    json: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    seal_envelope(master, uuid, json, true)
+}
+
+/// The split of an envelope into its parts, after the common checks.
+type EnvelopeParts<'a> = (Uuid, &'a [u8], &'a [u8], &'a [u8]);
+
+/// Split an envelope into (uuid, header, nonce, ciphertext) after the
+/// common checks. `expected` pins the uuid for conversation files
+/// (the file name and header must agree); the envelope variant passes
+/// `None` and takes the uuid from the header itself.
+fn split_envelope<'a>(
+    data: &'a [u8],
+    expected: Option<&Uuid>,
+    too_short: &str,
+) -> Result<EnvelopeParts<'a>, CryptoError> {
     // Check for legacy format (no JKST magic).
     if data.len() < 4 || &data[0..4] != JKST_MAGIC {
         return Err(CryptoError::LegacyFormat);
     }
 
     if data.len() < HEADER_SIZE + NONCE_SIZE + TAG_SIZE {
-        return Err(CryptoError::InvalidFormat(
-            "Conversation file too short".into(),
-        ));
+        return Err(CryptoError::InvalidFormat(too_short.into()));
     }
 
     // Parse header.
@@ -648,24 +704,21 @@ pub fn decrypt_conversation(
     }
 
     let file_uuid = Uuid::from_slice(&data[5..21])?;
-    if file_uuid != *uuid {
-        return Err(CryptoError::InvalidFormat("UUID mismatch".into()));
+    if let Some(expected) = expected {
+        if file_uuid != *expected {
+            return Err(CryptoError::InvalidFormat("UUID mismatch".into()));
+        }
     }
 
-    let nonce = XNonce::from_slice(&data[21..45]);
-    let ciphertext = &data[45..];
+    let header = &data[..HEADER_SIZE];
+    let nonce = &data[HEADER_SIZE..HEADER_SIZE + NONCE_SIZE];
+    let ciphertext = &data[HEADER_SIZE + NONCE_SIZE..];
 
-    // Derive per-conversation AEAD key (Role 2).
-    let conv_key = derive_role(master, Role::ConvKey, Some(uuid));
-    let cipher = XChaCha20Poly1305::new_from_slice(&conv_key)
-        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+    Ok((file_uuid, header, nonce, ciphertext))
+}
 
-    // Decrypt.
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|e| CryptoError::Aead(e.to_string()))?;
-
-    // Strip padding: last 4 bytes = padding length.
+/// Strip the padding from a successfully opened plaintext.
+fn strip_padding(plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     if plaintext.len() < 4 {
         return Err(CryptoError::InvalidFormat(
             "Decrypted plaintext too short".into(),
@@ -688,9 +741,67 @@ pub fn decrypt_conversation(
     }
 
     let json_len = plaintext.len() - 4 - padding_len;
-    let json = &plaintext[..json_len];
+    Ok(plaintext[..json_len].to_vec())
+}
 
-    Ok(json.to_vec())
+/// Decrypt an envelope produced by `seal_envelope`.
+fn open_envelope(
+    master: &MasterKey,
+    data: &[u8],
+    expected: Option<&Uuid>,
+    bind_header: bool,
+    too_short: &str,
+) -> Result<(Uuid, Vec<u8>), CryptoError> {
+    let (file_uuid, header, nonce, ciphertext) = split_envelope(data, expected, too_short)?;
+
+    // Derive the per-file AEAD key (Role 2, uuid mixed into the HKDF info).
+    let conv_key = derive_role(master, Role::ConvKey, Some(&file_uuid));
+    let cipher = XChaCha20Poly1305::new_from_slice(&conv_key)
+        .map_err(|e| CryptoError::Aead(e.to_string()))?;
+
+    let nonce = XNonce::from_slice(nonce);
+
+    // Decrypt.
+    let plaintext = if bind_header {
+        cipher
+            .decrypt(
+                nonce,
+                chacha20poly1305::aead::Payload {
+                    msg: ciphertext,
+                    aad: header,
+                },
+            )
+            .map_err(|e| CryptoError::Aead(e.to_string()))?
+    } else {
+        cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|e| CryptoError::Aead(e.to_string()))?
+    };
+
+    Ok((file_uuid, strip_padding(&plaintext)?))
+}
+
+/// Decrypt a conversation payload.
+pub fn decrypt_conversation(
+    master: &MasterKey,
+    uuid: &Uuid,
+    data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let (_, json) = open_envelope(
+        master,
+        data,
+        Some(uuid),
+        false,
+        "Conversation file too short",
+    )?;
+    Ok(json)
+}
+
+/// Decrypt a payload produced by `encrypt_envelope`: the uuid is read
+/// from the file's own header (the caller does not need to know it), and
+/// the header is required to verify the AEAD tag.
+pub fn decrypt_envelope(master: &MasterKey, data: &[u8]) -> Result<(Uuid, Vec<u8>), CryptoError> {
+    open_envelope(master, data, None, true, "Memories file too short")
 }
 
 /// Derive a role key — test-only accessor used by the key-separation test.
@@ -892,6 +1003,67 @@ mod tests {
         let key_b = derive_role_key(&master, Role::ConvKey, Some(&uuid_b));
 
         assert_ne!(key_a, key_b, "ConvKey for different UUIDs must differ");
+    }
+
+    #[test]
+    fn envelope_roundtrip_and_header_binding() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"entries":[{"id":"abc","text":"hello"}]}"#;
+
+        let encrypted = encrypt_envelope(&master, &uuid, json).unwrap();
+        // The file carries its own random uuid in the header, so the
+        // decrypt side never needs to be told it out of band.
+        let (opened_uuid, decrypted) = decrypt_envelope(&master, &encrypted).unwrap();
+        assert_eq!(opened_uuid, uuid);
+        assert_eq!(decrypted, json);
+
+        // Tampering with the header (uuid byte) fails AEAD verification,
+        // not just the after-the-fact checks — the header is the AAD.
+        let mut tampered = encrypted.clone();
+        tampered[5] ^= 0xFF;
+        assert!(matches!(
+            decrypt_envelope(&master, &tampered),
+            Err(CryptoError::Aead(_))
+        ));
+
+        // Tampering with the version byte is refused before decryption.
+        let mut bad_version = encrypted.clone();
+        bad_version[4] = 0x7F;
+        assert!(matches!(
+            decrypt_envelope(&master, &bad_version),
+            Err(CryptoError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn envelope_and_conversation_ciphertexts_are_not_interchangeable() {
+        let dir = tempdir().unwrap();
+        let _ = std::fs::remove_file(dir.path().join(SENTINEL_FILE_NAME));
+        setup_passcode(dir.path(), "test-passcode").unwrap();
+        let master = verify_passcode(dir.path(), "test-passcode").unwrap();
+
+        let uuid = Uuid::new_v4();
+        let json = br#"{"same":"bytes"}"#;
+
+        let envelope = encrypt_envelope(&master, &uuid, json).unwrap();
+        // A conversation decrypt of envelope bytes must fail (the envelope
+        // was sealed with AAD; the conversation open passes none).
+        assert!(matches!(
+            decrypt_conversation(&master, &uuid, &envelope),
+            Err(CryptoError::Aead(_))
+        ));
+
+        let conversation = encrypt_conversation(&master, &uuid, json).unwrap();
+        // An envelope decrypt of conversation bytes must fail likewise.
+        assert!(matches!(
+            decrypt_envelope(&master, &conversation),
+            Err(CryptoError::Aead(_))
+        ));
     }
 
     #[test]
