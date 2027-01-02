@@ -4980,10 +4980,10 @@
           text: "Berlin today: sunny intervals throughout. High 8°C around midday, falling to 3°C tonight. Light northerly wind, humidity near 60%.",
         })
       );
-      // The final stream begins: its FIRST delta merges the pane into
-      // the live answer view (notes first, then the main thread's
-      // answer — the real backend's order), and the first sentence
-      // starts speech mid-stream. reply_done arms the auto-close.
+      // The final stream begins — its answer streams in the CENTER
+      // Generation panel only (the right pane already merged into the
+      // exact notes and runs its own countdown). The first sentence
+      // starts speech mid-stream; reply_done ends the turn.
       at(600, () => {
         sendGeneration("Sunny intervals, high near 8.", true);
         sendGeneration("It's a bright, crisp day —", false);
